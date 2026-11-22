@@ -228,6 +228,7 @@ the selected isolated fixture. [Native Activity example](../../crates/cec-wallet
 | S06 Manual staking actions | `dpos_owner` and `pndr_owner_backend` own selected local actions. A8 membership and B04 recovery/action evidence are independently scoped. Unstake all needs an exact eligible cut and separate native approval per original. |
 | S07 External swap custody | [Protected external accounts and paired recovery](#s07-external-swap-custody-and-recovery) keep the selected BTC regtest and local EVM accounts and original journals in the native owner's scope. |
 | S08 Quotes | [Native fixed swap quotes](#s08-fixed-swap-quotes) verify direct offers and support deliberate discovery from one independently enrolled disposable source. Public discovery is unavailable. |
+| S09 Swap actions | [Native swap actions and originals](#s09-native-swap-actions-and-originals) bind the selected protected account to one local Bitcoin and CEC swap owner. |
 | S09 Swap actions | `swap_owner` and [S18 integration](../swaps/s18-integration.md) own the selected local BTC/CEC lifecycle. The amended cooperative window passed and the original window fit failed. A passive host observation must avoid effectful reconciliation. |
 | S10 Node | `cec-node` runtime and [B07](../dpos-b07-operator-service.md) own selected local service lifecycle. Deliberate installation and operation require their own owner checks. Resource and closed-wallet policy remain open. |
 | S11 Signer | `tools/engine-guard` owns independent keys and durable signing history. Recovery needs original private signer custody and its qualified guard. |
@@ -724,7 +725,7 @@ Selection, CURRENT, Lock, Hide Amounts, source replacement, cancellation,
 expiry and a superseding review revoke display or lookup approval. Clear old
 values in the renderer on those changes and use a fresh preview for changed
 terms, price or fees. The review and Find-approval handles carry no spending
-authority. S09 will own explicit financial approval and its own fresh checks.
+authority. S09 owns explicit financial approval and fresh checks at its selected local scope.
 Continue to preserve any existing original and its locks during uncertainty.
 
 The [native quote handoff example](../../crates/cec-wallet/examples/native_swap_quote_handoff.rs)
@@ -732,3 +733,77 @@ uses the `wallet-accounts-candidate,pndr-local-network-candidate` features.
 The [S08 verifier](../../scripts/cec-wallet-w21-s08-verify.py) runs the
 selected binary by SHA-256 in a disposable namespace. It checks socket
 destinations, the allowed request fields and the protected fixture inventory.
+
+
+## S09 native swap actions and originals
+
+The selected Linux Derived account uses the S07 Bitcoin signer and the existing
+resident swap owner. The authenticated local permit and the installed Bitcoin
+policy identify the native history, the Bitcoin regtest chain and its Core
+process, the participant role, the escrow policy and the selected Bitcoin
+funding and fee inputs. The managed runtime opens the original encrypted S07
+signer record when signing is needed. Recovery of a whole funded trade on
+another device requires additional authority and history.
+
+1. Authenticate the protected account, attach its network selection and open
+   the S08 quote context. Start the selected owner with
+   `NativeWallet::start_native_bitcoin_swaps`. Obtain `NativeSwapActions` from
+   the returned runtime and the same wallet, account and network selection.
+2. Verify a complete and current fixed quote. The native owner must also hold
+   the completed private offer and its whole-fill association. Show
+   `preview_terms` and approve the exact handle to retain the bilateral Terms.
+   Then use `preview_fund` with that approval and the signed recipient and fee.
+   This rechecks the CEC note selection and actual selected Bitcoin funding and
+   fee inputs. It shows the deadline and the duties assumed by funding.
+3. For each new action, call `publish_preview` and keep the opaque handle
+   associated with the values actually displayed. Call `approve` after the
+   deliberate action and current native factor, and deliver the returned
+   one-use action. The owner verifies the same funds, destination, Terms, fee
+   and receiving policy before retaining the operation. Fund records its trade
+   and workflow atomically. The selected note set is checked again at
+   reservation.
+4. `preview_import_escrow` checks the exact protected handoff through the
+   existing owner on approval and delivery. `preview_bitcoin_action` reviews
+   the selected funding, signing or submission step against the original.
+   The Bitcoin owner checks and binds the actual inputs, fee, destination,
+   candidate and signed policy. `preview_claim` requires authenticated public
+   Bitcoin preimage evidence and the native Fund. `preview_refund` requires
+   verified CEC consensus time and authenticated Bitcoin history that rules out
+   unresolved exposure. Review each new resolution, with its own exact target
+   and fee, using the current native factor.
+
+Use `timeline` for ongoing reads while the wallet is open, connected and
+permitted. The typed CEC cut, signed successor, protection and separately
+checked output eligibility are distinct from the Bitcoin tip, MTP,
+confirmation and miner fees. A retained public preimage is data that stays
+known after reorganization. Current settlement still requires canonical
+confirmation. The timeline retains unknown and partial coverage, including
+when Core is unavailable. Historical protection describes the confirmed
+publication obligation of that transaction. The recipient's current
+spendability is checked separately.
+
+The CEC cut may be cached. When preparing a new action requires fresher CEC
+history, request the normal protected owner's Sync and wait for authenticated
+history and the private scan to cover the required cut. Refresh the action
+preview after synchronization completes.
+
+Remember the original ID before delivery. If the reply is missing, make
+`query_original` the first action after reopening on the same protected
+account and selection. The resident matches the immutable request hash to
+its original workflow and returns the signed evidence it has. A missing or
+unknown result keeps the original guarded. Use `preview_reconcile` only for
+the exact retained original. The owning adapter preserves the existing
+proof, inputs, fees, deadlines and dispatch history. For a selected local
+Claim with an already protected candidate, the owner checks current signed
+history and the original consumption lock. An authenticated submission
+acknowledgment supplies observation. A pending exact candidate can enter
+the owner's fresh protection and release checks with the retained bytes.
+Bitcoin attempt queries,
+status reconciliation and observation that retains a public preimage require
+an explicit owning action through `preview_external_observation`.
+
+Lock, account and network changes and CURRENT revoke access. Minimized
+windows may still read if the wallet stays open and permitted. Show known
+funded duties and deadlines before deliberate close. Deadline clocks keep
+running while the wallet is offline, and timely cooperation is required.
+Public routes, automatic resolution and background monitoring are unavailable.

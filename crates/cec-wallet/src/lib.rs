@@ -160,6 +160,10 @@ pub mod native_restore_staging;
 pub mod native_retained_activity;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_session;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod native_swap_action_review;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod native_swap_timeline;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 mod native_swap_original;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]

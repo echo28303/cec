@@ -94,11 +94,10 @@ fn selected_endpoint_scope(endpoint: &Path) -> bool {
                 .into_iter()
                 .any(|role| endpoint.as_os_str() == Path::new(route.root).join(role).as_os_str())
         })
-        || ["p", "q", "r"].into_iter().any(|role| {
-            endpoint.as_os_str()
-                == Path::new(cec_core::pndr_swaps_s09_binding::RUN_ROOT)
-                    .join(role)
-                    .as_os_str()
+        || cec_core::pndr_swaps_s09_binding::ROOTS.into_iter().any(|root| {
+            ["p", "q", "r"].into_iter().any(|role| {
+                endpoint.as_os_str() == Path::new(root).join(role).as_os_str()
+            })
         })
     {
         return true;
@@ -464,7 +463,7 @@ mod workspace_tests {
     }
     #[test]
     fn swaps_s09_workspace_selects_exact_original_endpoints() {
-        for root in [cec_core::pndr_swaps_s09_binding::RUN_ROOT]
+        for root in cec_core::pndr_swaps_s09_binding::ROOTS
             .into_iter()
             .chain(cec_core::pndr_swaps_s18_binding::ROUTES.map(|route| route.root))
         {

@@ -86,6 +86,19 @@ pub enum ReleaseSettings {
     },
 }
 
+#[cfg(all(
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+pub(crate) use crate::native_session::swap_custody::SelectedBitcoinRuntime;
+#[cfg(not(all(
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+)))]
+pub(crate) type SelectedBitcoinRuntime = std::convert::Infallible;
+
 /// Optional in-process scheduling only; no serialized financial authority.
 pub(crate) type NativeReadyHook = Arc<dyn Fn() -> cec_api::Result<()> + Send + Sync>;
 pub(crate) type NativeResponseHook =
@@ -2590,7 +2603,7 @@ impl OwnerRuntimeHandle {
         deadline: Instant,
         authority: Arc<crate::interactive_authority::InteractiveAuthority>,
     ) -> Result<Self> {
-        Self::start_protected_selected(config, selected, deadline, authority, None)
+        Self::start_protected_selected(config, selected, deadline, authority, None, None)
     }
 
     #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -2601,7 +2614,34 @@ impl OwnerRuntimeHandle {
         authority: Arc<crate::interactive_authority::InteractiveAuthority>,
         ready: NativeReadyHook,
     ) -> Result<Self> {
-        Self::start_protected_selected(config, selected, deadline, authority, Some(ready))
+        Self::start_protected_selected(config, selected, deadline, authority, Some(ready), None)
+    }
+
+    #[cfg(all(
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate",
+        target_os = "linux"
+    ))]
+    pub(crate) fn start_protected_swap(
+        config: OwnerRuntimeConfig,
+        selected: &dyn ProtectedRuntimeCustody,
+        deadline: Instant,
+        authority: Arc<crate::interactive_authority::InteractiveAuthority>,
+        bitcoin: SelectedBitcoinRuntime,
+        ready: Option<NativeReadyHook>,
+    ) -> Result<Self> {
+        if config.swap_external.is_some()
+            || config.swap_claim_continuation.is_some()
+            || config.swap_fund_continuation.is_some()
+            || config.receive_only
+            || config.receive_only_external_abort_trade_hex.is_some()
+            || config.restored_indexed_directory.is_some()
+            || selected.restored_inputs().is_some()
+            || !matches!(config.release, ReleaseSettings::Local { .. })
+        {
+            return Err(Error::Configuration);
+        }
+        Self::start_protected_selected(config, selected, deadline, authority, ready, Some(bitcoin))
     }
 
     #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -2611,6 +2651,7 @@ impl OwnerRuntimeHandle {
         deadline: Instant,
         authority: Arc<crate::interactive_authority::InteractiveAuthority>,
         ready: Option<NativeReadyHook>,
+        bitcoin: Option<SelectedBitcoinRuntime>,
     ) -> Result<Self> {
         if !authority.has_configuration_check() || !selected.recovered_start_admitted() {
             return Err(Error::Configuration);
@@ -2626,6 +2667,7 @@ impl OwnerRuntimeHandle {
             None,
             Some(selected),
             Some(authority),
+            bitcoin,
         )
     }
     pub fn start_file(configuration: &Path) -> Result<Self> {
@@ -2804,6 +2846,7 @@ impl OwnerRuntimeHandle {
             restored,
             None,
             None,
+            None,
         )
     }
 
@@ -2818,8 +2861,9 @@ impl OwnerRuntimeHandle {
         restored: Option<&dyn RestoredIdentity>,
         protected: Option<&dyn ProtectedRuntimeCustody>,
         authority: Option<Arc<crate::interactive_authority::InteractiveAuthority>>,
+        bitcoin: Option<SelectedBitcoinRuntime>,
     ) -> Result<Self> {
-        if protected.is_some() != authority.is_some() {
+        if protected.is_some() != authority.is_some() || (bitcoin.is_some() && protected.is_none()) {
             return Err(Error::Configuration);
         }
         if let Some(selected) = protected {
@@ -3211,6 +3255,19 @@ impl OwnerRuntimeHandle {
                 None => genesis,
             };
         let genesis = Arc::new(genesis);
+        #[cfg(all(
+            feature = "wallet-accounts-candidate",
+            feature = "pndr-local-network-candidate",
+            target_os = "linux"
+        ))]
+        if let Some(bitcoin) = &bitcoin {
+            if genesis.operational_extension().is_some() {
+                return Err(Error::Configuration);
+            }
+            bitcoin
+                .check_runtime(genesis.ledger().descriptor(), &config.owner_root)
+                .map_err(|_| Error::Configuration)?;
+        }
         let ComposedConfiguration {
             receive_only_external_abort_trade,
             contact,
@@ -3426,6 +3483,7 @@ impl OwnerRuntimeHandle {
                 owner_directory: backend_owner_directory,
             },
             protected,
+            bitcoin,
         )
         .map_err(|_error| {
             #[cfg(test)]

@@ -5,8 +5,8 @@ use super::{
 use crate::{
     Id, WalletError,
     native_swap_quote::{
-        SwapQuote, SwapQuoteError, SwapQuotePolicy, check_installed_context,
-        verify_discovered_quote, verify_quote,
+        CheckedSwapAgreement, CheckedSwapQuote, FixedSwapQuote, SwapQuote, SwapQuoteError,
+        SwapQuotePolicy, check_installed_context, verify_discovered_quote, verify_quote,
     },
     native_swap_quote_source::{
         LocalSwapQuoteSource, SwapQuoteSelector, SwapQuoteSourceDisclosure, SwapQuoteSourceError,
@@ -54,8 +54,15 @@ pub struct NativeSwapQuoteContext {
 /// Opaque renderer handle. Release its projection with the current scope.
 pub struct SwapQuoteReview {
     stamp: ReviewStamp,
-    quote: SwapQuote,
+    quote: CheckedSwapQuote,
     discovered: bool,
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+impl SwapQuoteReview {
+    pub(crate) fn valid_until(&self) -> u64 {
+        self.quote.display.valid_until()
+    }
 }
 
 /// One exact shown disclosure. Approving consumes it even on failure.
@@ -132,7 +139,7 @@ impl NativeSwapQuoteContext {
         account: &AccountRoute,
         read: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        wallet.check_external_swap_owner()?;
+        wallet.check_account_capability_scope()?;
         let _current = current_read_lease(&wallet.directory)?;
         let (source, owner) = network.external_swap_cached_binding(
             &self.selection,
@@ -236,6 +243,59 @@ impl NativeSwapQuoteContext {
         acceptance: Option<&[u8]>,
         cancellation: Option<&[u8]>,
     ) -> Result<SwapQuoteReview> {
+        self.preview_direct_for_party(
+            wallet,
+            network,
+            account,
+            selector,
+            policy,
+            advertisement,
+            acceptance,
+            cancellation,
+            false,
+        )
+    }
+
+    /// Retain the local issuer's exact completed offer only. The resident owner
+    /// independently checks the persisted agreement and local offer identity.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn preview_own_direct(
+        &mut self,
+        wallet: &NativeWallet,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+        selector: &SwapQuoteSelector,
+        policy: &SwapQuotePolicy,
+        advertisement: &[u8],
+        acceptance: &[u8],
+    ) -> Result<SwapQuoteReview> {
+        self.preview_direct_for_party(
+            wallet,
+            network,
+            account,
+            selector,
+            policy,
+            advertisement,
+            Some(acceptance),
+            None,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn preview_direct_for_party(
+        &mut self,
+        wallet: &NativeWallet,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+        selector: &SwapQuoteSelector,
+        policy: &SwapQuotePolicy,
+        advertisement: &[u8],
+        acceptance: Option<&[u8]>,
+        cancellation: Option<&[u8]>,
+        own_listing: bool,
+    ) -> Result<SwapQuoteReview> {
         let stamp = self.advance_and_stamp()?;
         let now = self.with_current(wallet, network, account, || {
             policy.check_scope(selector, &self.native, &self.accounts)?;
@@ -249,9 +309,10 @@ impl NativeSwapQuoteContext {
             policy,
             &self.accounts,
             now,
+            own_listing,
         )?;
         self.with_current(wallet, network, account, || {
-            self.check_quote(&stamp, &quote)
+            self.check_quote(&stamp, &quote.display)
         })?;
         Ok(SwapQuoteReview {
             stamp,
@@ -330,8 +391,8 @@ impl NativeSwapQuoteContext {
         let quote = response
             .map(|(acceptance, expiry)| {
                 let mut quote =
-                    verify_discovered_quote(&acceptance, selector, &policy, &self.accounts, now)?;
-                quote.bind_local_source(&disclosure, expiry)?;
+                    verify_discovered_quote(acceptance, selector, &policy, &self.accounts, now)?;
+                quote.display.bind_local_source(&disclosure, expiry)?;
                 Ok::<_, SwapQuoteError>(quote)
             })
             .transpose()?;
@@ -339,7 +400,7 @@ impl NativeSwapQuoteContext {
             source.check_current()?;
             policy.check_find_time(self.review_time(&stamp)?)?;
             if let Some(quote) = &quote {
-                self.check_quote(&stamp, quote)?;
+                self.check_quote(&stamp, &quote.display)?;
             }
             Ok(())
         })?;
@@ -361,15 +422,35 @@ impl NativeSwapQuoteContext {
         show: impl FnOnce(&SwapQuote) -> T,
     ) -> Result<T> {
         self.with_current(wallet, network, account, || {
-            self.check_quote(&review.stamp, &review.quote)?;
+            self.check_quote(&review.stamp, &review.quote.display)?;
             if review.discovered {
                 self.source
                     .as_ref()
                     .ok_or(SwapQuoteReadError::SourceUnavailable)?
                     .check_current()?;
             }
-            Ok(show(&review.quote))
+            Ok(show(&review.quote.display))
         })
+    }
+
+    /// Recheck the current native scope and source before an exact financial
+    /// review can consume the independently checked S08 agreement.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn with_fixed_agreement<T>(
+        &self,
+        wallet: &NativeWallet,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+        review: &SwapQuoteReview,
+        check: impl FnOnce(&FixedSwapQuote, &CheckedSwapAgreement) -> Result<T>,
+    ) -> Result<T> {
+        self.publish_preview(wallet, network, account, review, |quote| {
+            let (SwapQuote::Fixed(quote), Some(agreement)) = (quote, &review.quote.agreement)
+            else {
+                return Err(SwapQuoteReadError::InvalidReview);
+            };
+            check(quote, agreement)
+        })?
     }
 
     /// Cancel the current read review by advancing its revision.

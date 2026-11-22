@@ -34,6 +34,22 @@ thread_local! {
     static DROP_CONTACT_REPLY_AFTER_WORKFLOW: std::cell::RefCell<Option<(String, Arc<std::sync::Mutex<Option<RuntimeResponse>>>)>> = const { std::cell::RefCell::new(None) };
     static DROP_CONTACT_REPLY_AFTER_RESERVATION: std::cell::RefCell<Option<(String, Arc<std::sync::atomic::AtomicBool>)>> = const { std::cell::RefCell::new(None) };
 }
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+thread_local! {
+    static DROP_NATIVE_SWAP_REPLY: std::cell::Cell<Option<[u8; 16]>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+pub(crate) fn test_drop_native_swap_reply(original: [u8; 16]) -> Result<()> {
+    DROP_NATIVE_SWAP_REPLY.with(|slot| {
+        if slot.get().is_some() {
+            return Err(ClientError::Busy);
+        }
+        slot.set(Some(original));
+        Ok(())
+    })
+}
+
 /// R3 loses only an acknowledged, durably retained original workflow reply.
 /// This does not claim an input reservation: a separate approved recovered
 /// Continue must acquire and demonstrate that stage before cold observation.
@@ -2889,6 +2905,9 @@ impl RuntimeClient {
                     | crate::pndr_api::Command::Protection { .. }
                     | crate::pndr_api::Command::PassiveActivity { .. },
             } | TypedRuntimeCommand::OrdinaryBalances
+                | TypedRuntimeCommand::Swap { operation: crate::swap_owner::Command::Timeline { .. }
+                    | crate::swap_owner::Command::NativeOriginal { .. }
+                    | crate::swap_owner::Command::ReviewNativeAction { .. } }
                 | TypedRuntimeCommand::Assets { .. }
                 | TypedRuntimeCommand::DisclosurePreview { .. }
                 | TypedRuntimeCommand::DisclosureExport { .. }
@@ -3016,6 +3035,9 @@ impl RuntimeClient {
                     | crate::pndr_api::Command::Protection { .. }
                     | crate::pndr_api::Command::PassiveActivity { .. },
             } | TypedRuntimeCommand::OrdinaryBalances
+                | TypedRuntimeCommand::Swap { operation: crate::swap_owner::Command::Timeline { .. }
+                    | crate::swap_owner::Command::NativeOriginal { .. }
+                    | crate::swap_owner::Command::ReviewNativeAction { .. } }
                 | TypedRuntimeCommand::Assets { .. }
                 | TypedRuntimeCommand::DisclosurePreview { .. }
                 | TypedRuntimeCommand::DisclosureExport { .. }
@@ -3181,6 +3203,24 @@ impl RuntimeClient {
             // remains byte-for-byte unchanged; no observed reply is persisted.
             self.check_live()?;
             return Ok(unknown(retained.command_id()));
+        }
+        #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+        {
+            let selected = DROP_NATIVE_SWAP_REPLY.with(|slot| slot.take());
+            if selected.is_some_and(|original| retained.command_id() == Some(hex::encode(original).as_str()))
+                && matches!(retained.command(), TypedRuntimeCommand::Swap {
+                    operation: crate::swap_owner::Command::Fund { .. }
+                        | crate::swap_owner::Command::ProtectiveClaim { .. },
+                })
+                && response.command_id.as_deref() == retained.command_id()
+                && matches!(response.status, ResponseStatus::Accepted | ResponseStatus::Observed)
+                && response.swap.as_ref().is_some_and(|value| value["native_command_hex"].is_string())
+            {
+                // The exact owner acknowledged its committed original. Discard
+                // only the authentic reply, preserving the synced UNKNOWN.
+                self.check_live()?;
+                return Ok(unknown(retained.command_id()));
+            }
         }
         #[cfg(feature = "pndr-local-network-candidate")]
         if let Some(plan) = confirmation_lookup {
@@ -4591,6 +4631,116 @@ impl RuntimeClient {
             _ => {}
         }
         Ok(response)
+    }
+
+    /// Read exact retained swap facts through the selected protected host.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn swap_timeline(
+        &self,
+        trade: crate::Id,
+    ) -> Result<crate::native_swap_timeline::SwapTimeline> {
+        if self.managed.is_none() || trade == [0; 32] {
+            return Err(ClientError::Authorization);
+        }
+        let response = self.call_runtime(TypedRuntimeCommand::Swap {
+            operation: crate::swap_owner::Command::Timeline {
+                trade_id_hex: hex::encode(trade),
+            },
+        })?;
+        match response.status {
+            ResponseStatus::Observed => {
+                let timeline: crate::native_swap_timeline::SwapTimeline =
+                    serde_json::from_value(response.swap.ok_or(ClientError::Invalid)?)
+                        .map_err(|_| ClientError::Invalid)?;
+                if response.command_id.is_some() || !timeline.valid_for(trade) {
+                    return Err(ClientError::Invalid);
+                }
+                Ok(timeline)
+            }
+            ResponseStatus::Deferred => Err(ClientError::Deferred),
+            ResponseStatus::Unknown => Err(ClientError::UnknownQueryOriginal),
+            _ => Err(ClientError::RuntimeRefused),
+        }
+    }
+
+    /// Match the original canonical request in the protected owner. This read
+    /// does not consult a cached delivery reply or reconcile private state.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn query_native_swap_original(
+        &self,
+        retained: &RetainedCommand,
+    ) -> Result<RuntimeResponse> {
+        use crate::native_swap_timeline::{CecSwapAction, NativeOriginalObservation};
+        use crate::swap_owner::Command as Swap;
+
+        if self.managed.is_none() {
+            return Err(ClientError::Authorization);
+        }
+        let current = self.load(retained.local_request_id())?;
+        if current.request_sha256_hex() != retained.request_sha256_hex() {
+            return Err(ClientError::Context);
+        }
+        let (command_id, action) = match current.command() {
+            TypedRuntimeCommand::Swap {
+                operation: Swap::Fund { command_id, .. },
+            } => (command_id, CecSwapAction::Fund),
+            TypedRuntimeCommand::Swap {
+                operation: Swap::ProtectiveClaim { command_id, .. },
+            } => (command_id, CecSwapAction::Claim),
+            TypedRuntimeCommand::Swap {
+                operation: Swap::Refund { command_id, .. },
+            } => (command_id, CecSwapAction::Refund),
+            _ => return Err(ClientError::Invalid),
+        };
+        let request_sha256_hex = current.request_sha256_hex();
+        let response = self.call_runtime(TypedRuntimeCommand::Swap {
+            operation: Swap::NativeOriginal {
+                command_id: command_id.clone(),
+                request_sha256_hex: request_sha256_hex.into(),
+            },
+        })?;
+        if response.status == ResponseStatus::Observed {
+            let observation: NativeOriginalObservation =
+                serde_json::from_value(response.swap.clone().ok_or(ClientError::Invalid)?)
+                    .map_err(|_| ClientError::Invalid)?;
+            if response.command_id.as_deref() != Some(command_id.as_str())
+                || response.error_code.is_some()
+                || observation.original.action != action
+                || !observation.valid_for(command_id, request_sha256_hex)
+            {
+                return Err(ClientError::Invalid);
+            }
+        } else if response.swap.is_some() || response.status == ResponseStatus::Accepted {
+            return Err(ClientError::Invalid);
+        }
+        Ok(response)
+    }
+
+    /// Ask the selected resident owner to check an exact prospective action.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn review_native_swap_action(
+        &self,
+        request: crate::native_swap_action_review::Request,
+    ) -> Result<crate::native_swap_action_review::Review> {
+        if self.managed.is_none() || !request.valid() {
+            return Err(ClientError::Authorization);
+        }
+        let response = self.call_runtime(TypedRuntimeCommand::Swap {
+            operation: crate::swap_owner::Command::ReviewNativeAction { request: request.clone() },
+        })?;
+        direct_disclosure_status(&response)?;
+        let review: crate::native_swap_action_review::Review =
+            serde_json::from_value(response.swap.ok_or(ClientError::Context)?)
+                .map_err(|_| ClientError::Context)?;
+        if response.command_id.is_some()
+            || review.request != request
+            || review.fee_atoms != request.fee()
+            || review.fee_atoms > review.fee_ceiling_atoms
+            || review.role != review.fee_payer
+        {
+            return Err(ClientError::Context);
+        }
+        Ok(review)
     }
 
     /// Retain the complete owner-private swap request before its first delivery.

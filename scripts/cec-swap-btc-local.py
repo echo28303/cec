@@ -44,8 +44,10 @@ def sats(value):
     return int(exact)
 
 class LocalCore:
+    def allowed_root(self, root):
+        return root == ROOT
     def __init__(self,root=ROOT):
-        need(root == ROOT and not root.is_symlink(),'BTC_EXACT_ROOT')
+        need(self.allowed_root(root) and not root.is_symlink(),'BTC_EXACT_ROOT')
         self.root, self.directory = root, root/'core'
         self.datadir, self.wallet = self.directory/'data', WALLET
         self.cli, self.daemon = TOOLS/'bitcoin-cli', TOOLS/'bitcoind'
@@ -135,9 +137,12 @@ class LocalCore:
         return setup
     def preflight_scope(self):
         return not (self.root/'runtime.json').exists()
+    def selected_actor_keys(self):
+        return None
     def preflight(self):
         need(not (self.directory/'setup.json').exists() and self.preflight_scope()
              and self.rpc('getblockcount') == 0,'BTC_FRESH_PREFLIGHT_ONCE')
+        selected_keys = self.selected_actor_keys()
         self.rpc('createwallet',[self.wallet])
         mine = self.rpc('getnewaddress',['mining','bech32'],self.wallet)
         self.rpc('generatetoaddress',['101',mine])
@@ -147,16 +152,20 @@ class LocalCore:
         from cryptography.hazmat.primitives.asymmetric import ec
         from cryptography.hazmat.primitives import serialization
         for name in ('carol','bob'):
-            key = ec.generate_private_key(ec.SECP256K1())
-            raw = key.private_numbers().private_value.to_bytes(32,'big')
-            public = key.public_key().public_bytes(serialization.Encoding.X962,serialization.PublicFormat.CompressedPoint).hex()
-            path = self.directory/'actors'/name/'key'
-            save_new(path,raw)
+            if selected_keys is None:
+                key = ec.generate_private_key(ec.SECP256K1())
+                raw = key.private_numbers().private_value.to_bytes(32,'big')
+                public = key.public_key().public_bytes(serialization.Encoding.X962,serialization.PublicFormat.CompressedPoint).hex()
+                path = self.directory/'actors'/name/'key'
+                save_new(path,raw)
+            else:
+                public = selected_keys[name]
             descriptor = self.rpc('getdescriptorinfo',[f'wpkh({public})'])['descriptor']
             address = self.rpc('deriveaddresses',[descriptor])[0]
             script = self.rpc('validateaddress',[address])['scriptPubKey']
-            actors[name] = dict(pubkey=public,address=address,script=script,
-                signer_key=dict(path=str(path),sha256_hex=sha(path)))
+            actors[name] = dict(pubkey=public,address=address,script=script)
+            if selected_keys is None:
+                actors[name]['signer_key'] = dict(path=str(path),sha256_hex=sha(path))
         bob,carol = actors['bob']['address'],actors['carol']['address']
         # Exact decimal literals remain decimal RPC bytes, without binary float.
         # Two Bob outputs share a script but have distinct tracked outpoints.

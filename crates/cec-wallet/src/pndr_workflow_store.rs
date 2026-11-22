@@ -5061,6 +5061,7 @@ impl WalletStore {
         command: [u8; 16],
         approval: &crate::swap_owner::SwapApproval,
         native_command: Id,
+        funding: Option<&super::swap_owner_store::PreparedSwapFunding>,
     ) -> Result<(WorkflowOperation, bool)> {
         self.ensure_committed()?;
         let value = WorkflowOperation {
@@ -5070,8 +5071,13 @@ impl WalletStore {
             intent: WorkflowIntent::Swap(approval.clone()),
         };
         self.check_workflow_operation(&value)?;
-        self.swap_trade(&approval.trade)?;
+        if funding.is_none() {
+            self.swap_trade(&approval.trade)?;
+        }
         if let Some(old) = self.pndr_workflow_operation(&command)? {
+            if funding.is_some() {
+                return Err(WalletError::RecoveryGuarded);
+            }
             return if old == value {
                 Ok((old, false))
             } else {
@@ -5090,6 +5096,13 @@ impl WalletStore {
             return Err(WalletError::Request);
         }
         let mut batch = self.batch();
+        match funding {
+            Some(funding) if approval.branch == 1 && approval.reviewed_inputs.is_some() => {
+                funding.stage(&mut batch, native_command, approval.trade)?;
+            }
+            None if approval.branch != 1 || approval.reviewed_inputs.is_none() => {}
+            _ => return Err(WalletError::RecoveryGuarded),
+        }
         put(&mut batch, command_key(OPERATION, &command)?, &value)?;
         put(&mut batch, current_key(NATIVE, &native_command)?, &command)?;
         self.commit(batch)?;

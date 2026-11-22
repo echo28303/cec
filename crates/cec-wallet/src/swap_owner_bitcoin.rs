@@ -1,7 +1,11 @@
 //! Closed Bitcoin route inside the existing resident owner. This module shares
 //! native approval and external-history registration with the EVM route.
 use super::*;
-use crate::wallet_store::swap_owner_store::{ExternalHistoryData, TradeData};
+use crate::{
+    pndr_owner_runtime::PinnedFile,
+    wallet_store::swap_owner_store::{ExternalHistoryData, LEGACY_EXTERNAL_HISTORY, TradeData},
+};
+use cec_swap_btc::nam::{LocalNamAdapter, SelectedLocalPolicy};
 use cec_swap_core::{nam_intent::ApprovedNativeIntent, nam_terms};
 use std::path::Path;
 
@@ -12,6 +16,48 @@ pub(super) struct ExternalOwnerInputs {
     pub(super) expected: nam_terms::ExpectedTerms,
     pub(super) selection: crate::swap_owner::ExternalSelection,
     pub(super) selection_pin: crate::pndr_owner_runtime::PinnedFile,
+}
+
+struct ExternalTradeInputs {
+    actual: nam_terms::NativeContext,
+    approved: ApprovedNativeIntent,
+    signed: nam_terms::SignedTerms,
+    expected: nam_terms::ExpectedTerms,
+}
+
+struct BitcoinInputs {
+    trade: ExternalTradeInputs,
+    policy: SelectedLocalPolicy,
+    selection: Id,
+    selection_path: PathBuf,
+    signer: BitcoinSignerSelection,
+}
+
+enum BitcoinSignerSelection {
+    Legacy(PinnedFile),
+    #[cfg(all(
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate",
+        target_os = "linux"
+    ))]
+    Protected(PathBuf),
+}
+
+impl BitcoinInputs {
+    fn history_source(&self) -> (&'static str, &Path) {
+        match &self.signer {
+            BitcoinSignerSelection::Legacy(pin) => (LEGACY_EXTERNAL_HISTORY, &pin.path),
+            #[cfg(all(
+                feature = "wallet-accounts-candidate",
+                feature = "pndr-local-network-candidate",
+                target_os = "linux"
+            ))]
+            BitcoinSignerSelection::Protected(path) => (
+                crate::wallet_store::swap_owner_store::PROTECTED_EXTERNAL_HISTORY,
+                path,
+            ),
+        }
+    }
 }
 
 /// No environment value authorizes a process. The exact S18 protected restored
@@ -142,10 +188,7 @@ impl PndrOwnerBackend {
         Ok(Some(zeroize::Zeroizing::new(key)))
     }
 
-    pub(super) fn external_owner_inputs(
-        &mut self,
-        trade: &TradeData,
-    ) -> Result<ExternalOwnerInputs> {
+    fn external_trade_inputs(&mut self, trade: &TradeData) -> Result<ExternalTradeInputs> {
         let actual = crate::swap_owner::native_context(&self.view)?;
         let (approved, _) = trade.restore(&actual, self.wallet.nam_owner()?.bytes())?;
         let signed = nam_terms::SignedTerms::from_canonical(
@@ -158,9 +201,31 @@ impl PndrOwnerBackend {
             trade.identity,
         )
         .map_err(|_| WalletError::History)?;
+        Ok(ExternalTradeInputs {
+            actual,
+            approved,
+            signed,
+            expected,
+        })
+    }
+
+    pub(super) fn external_owner_inputs(
+        &mut self,
+        trade: &TradeData,
+    ) -> Result<ExternalOwnerInputs> {
+        let ExternalTradeInputs {
+            actual,
+            approved,
+            signed,
+            expected,
+        } = self.external_trade_inputs(trade)?;
         let (selection, selection_pin) = self.selected_external()?;
         if let crate::swap_owner::ExternalSelection::Bitcoin(selected) = &selection {
-            let scopes = bitcoin_approval_scopes(&signed, selected, trade.role)?;
+            selected
+                .policy
+                .check(&signed.offer.terms)
+                .map_err(external_boundary_error)?;
+            let scopes = bitcoin_approval_scopes(&signed, &selected.policy, trade.role)?;
             self.wallet.store.require_bitcoin_approval(
                 &trade.approval_data(),
                 full_id(&selection_pin.sha256_hex)?,
@@ -177,12 +242,104 @@ impl PndrOwnerBackend {
         })
     }
 
+    fn bitcoin_inputs(&mut self, trade: &TradeData) -> Result<BitcoinInputs> {
+        if !self.view.network_descriptor().swaps_s07_local()
+            && !self.view.network_descriptor().swaps_s08_local()
+            && !self.view.network_descriptor().swaps_s09_local()
+            && !self.view.network_descriptor().swaps_s18_local()
+        {
+            return Err(WalletError::Network);
+        }
+        let inputs = self.external_trade_inputs(trade)?;
+        let (policy, selection, selection_path, signer) =
+            self.bitcoin_selection(&inputs.signed, trade.role)?;
+        self.wallet.store.require_bitcoin_approval(
+            &trade.approval_data(),
+            selection,
+            &bitcoin_approval_scopes(&inputs.signed, &policy, trade.role)?,
+        )?;
+        Ok(BitcoinInputs {
+            trade: inputs,
+            policy,
+            selection,
+            selection_path,
+            signer,
+        })
+    }
+
+    fn bitcoin_selection(
+        &self,
+        signed: &nam_terms::SignedTerms,
+        role: nam_terms::Role,
+    ) -> Result<(SelectedLocalPolicy, Id, PathBuf, BitcoinSignerSelection)> {
+        #[cfg(all(
+            feature = "wallet-accounts-candidate",
+            feature = "pndr-local-network-candidate",
+            target_os = "linux"
+        ))]
+        if let Some(selected) = &self.selected_bitcoin {
+            selected.check_terms(&signed.offer.terms, role)?;
+            return Ok((
+                selected.policy().clone(),
+                selected.selection(),
+                selected.policy_path().to_owned(),
+                BitcoinSignerSelection::Protected(selected.custody_path()),
+            ));
+        }
+        #[cfg(not(all(
+            feature = "wallet-accounts-candidate",
+            feature = "pndr-local-network-candidate",
+            target_os = "linux"
+        )))]
+        let _ = role;
+        let (selection, pin) = self.selected_external()?;
+        let crate::swap_owner::ExternalSelection::Bitcoin(selection) = selection else {
+            return Err(WalletError::Network);
+        };
+        let _ = &selection.backend;
+        selection
+            .policy
+            .check(&signed.offer.terms)
+            .map_err(external_boundary_error)?;
+        Ok((
+            selection.policy,
+            full_id(&pin.sha256_hex)?,
+            pin.path,
+            BitcoinSignerSelection::Legacy(selection.signer_key),
+        ))
+    }
+
     pub(super) fn external_history(
         &mut self,
         trade: &TradeData,
-        signer: &crate::pndr_owner_runtime::PinnedFile,
-        selection: &crate::pndr_owner_runtime::PinnedFile,
+        signer: &PinnedFile,
+        selection: &PinnedFile,
     ) -> Result<(PathBuf, PathBuf, ExternalHistoryData, bool)> {
+        let dependency = self.external_history_dependency(
+            trade,
+            LEGACY_EXTERNAL_HISTORY,
+            full_id(&selection.sha256_hex)?,
+            &selection.path,
+            &signer.path,
+        );
+        let registered = self.external_history_registered(&dependency, true)?;
+        Ok((
+            dependency.directory.clone(),
+            dependency.keyring.clone(),
+            dependency,
+            registered,
+        ))
+    }
+
+    fn external_history_registered(
+        &mut self,
+        dependency: &ExternalHistoryData,
+        create_parent: bool,
+    ) -> Result<bool> {
+        let registered = self.wallet.store.swap_external_history(dependency)?;
+        if !create_parent {
+            return Ok(registered);
+        }
         let parent = self.config.owner_directory.join("swap-external");
         if !parent.exists() {
             use std::os::unix::fs::DirBuilderExt;
@@ -199,22 +356,45 @@ impl PndrOwnerBackend {
         {
             return Err(WalletError::Permissions);
         }
-        let directory = parent.join(hex::encode(trade.id));
-        let keyring = parent.join(format!("{}-keyring", hex::encode(trade.id)));
-        let dependency = ExternalHistoryData {
-            schema: "cec-swap-external-history-dependency-v1".into(),
+        Ok(registered)
+    }
+
+    fn external_history_dependency(
+        &self,
+        trade: &TradeData,
+        schema: &str,
+        selection: Id,
+        selection_path: &Path,
+        signer_path: &Path,
+    ) -> ExternalHistoryData {
+        let parent = self.config.owner_directory.join("swap-external");
+        ExternalHistoryData {
+            schema: schema.into(),
             trade: trade.id,
             approval: trade.approval,
             owner: trade.owner,
             role: trade.role,
-            selection: full_id(&selection.sha256_hex)?,
-            selection_path: selection.path.clone(),
-            signer_key_path: signer.path.clone(),
-            directory: directory.clone(),
-            keyring: keyring.clone(),
-        };
-        let registered = self.wallet.store.swap_external_history(&dependency)?;
-        Ok((directory, keyring, dependency, registered))
+            selection,
+            selection_path: selection_path.to_owned(),
+            signer_key_path: signer_path.to_owned(),
+            directory: parent.join(hex::encode(trade.id)),
+            keyring: parent.join(format!("{}-keyring", hex::encode(trade.id))),
+        }
+    }
+
+    fn bitcoin_history_dependency(
+        &self,
+        trade: &TradeData,
+        inputs: &BitcoinInputs,
+    ) -> ExternalHistoryData {
+        let (schema, signer) = inputs.history_source();
+        self.external_history_dependency(
+            trade,
+            schema,
+            inputs.selection,
+            &inputs.selection_path,
+            signer,
+        )
     }
 
     pub(super) fn bitcoin_trade(trade: &TradeData) -> Result<bool> {
@@ -226,6 +406,59 @@ impl PndrOwnerBackend {
             signed.offer.terms.external,
             nam_terms::External::Bitcoin { .. }
         ))
+    }
+
+    /// Only an authenticated, already associated journal supplies retained
+    /// external facts. No signer or journal creation occurs on this path.
+    fn bitcoin_retained_adapter(&mut self, trade: &TradeData) -> Result<Option<LocalNamAdapter>> {
+        let inputs = self.bitcoin_inputs(trade)?;
+        let dependency = self.bitcoin_history_dependency(trade, &inputs);
+        if !self.external_history_registered(&dependency, false)? {
+            return Ok(None);
+        }
+        let adapter = self.open_bitcoin_adapter(&inputs, &dependency, None, true)?;
+        self.check_external_checkpoint(trade, &adapter)?;
+        Ok(Some(adapter))
+    }
+
+    pub(super) fn read_bitcoin_swap_status(
+        &mut self,
+        trade: &TradeData,
+        sample_chain: bool,
+    ) -> Result<Option<cec_swap_btc::nam::BitcoinStatus>> {
+        self.bitcoin_retained_adapter(trade)?
+            .map(|adapter| {
+                adapter
+                    .read_status(sample_chain)
+                    .map_err(external_boundary_error)
+            })
+            .transpose()
+    }
+
+    pub(super) fn read_bitcoin_native_refund(
+        &mut self,
+        trade: &TradeData,
+    ) -> Result<Option<cec_swap_btc::nam::ExternalAbortObservation>> {
+        self.bitcoin_retained_adapter(trade)?
+            .map(|adapter| {
+                adapter
+                    .read_native_refund()
+                    .map_err(external_boundary_error)
+            })
+            .transpose()
+    }
+
+    pub(super) fn read_bitcoin_swap_preimage(
+        &mut self,
+        trade: &TradeData,
+    ) -> Result<Option<zeroize::Zeroizing<Id>>> {
+        let Some(adapter) = self.bitcoin_retained_adapter(trade)? else {
+            return Ok(None);
+        };
+        adapter
+            .read_public_preimage()
+            .map(|preimage| preimage.map(zeroize::Zeroizing::new))
+            .map_err(external_boundary_error)
     }
 
     /// The independently pinned local signer and policy are checked before
@@ -253,55 +486,192 @@ impl PndrOwnerBackend {
         {
             return Err(WalletError::Network);
         }
-        let (selection, selection_pin) = self.selected_external()?;
-        let crate::swap_owner::ExternalSelection::Bitcoin(selection) = selection else {
-            return Err(WalletError::Network);
-        };
-        let _ = &selection.backend;
-        selection
-            .policy
-            .check(&signed.offer.terms)
-            .map_err(external_boundary_error)?;
-        let key = self
-            .external_signing_key(&selection.signer_key, true)?
-            .ok_or(WalletError::Artifact)?;
-        let signer = bitcoin_signer(&key)?;
-        let expected = match role {
-            nam_terms::Role::NativeContributor => selection.policy.escrow.claim_key,
-            nam_terms::Role::ExternalContributor => selection.policy.escrow.refund_key,
-        };
-        if signer.public_key() != expected {
-            return Err(WalletError::RecoveryGuarded);
+        let _lease = self.lease_bitcoin_selection()?;
+        let (policy, selection, _, signer) = self.bitcoin_selection(signed, role)?;
+        match signer {
+            BitcoinSignerSelection::Legacy(key) => {
+                let key = self
+                    .external_signing_key(&key, true)?
+                    .ok_or(WalletError::Artifact)?;
+                let expected = match role {
+                    nam_terms::Role::NativeContributor => policy.escrow.claim_key,
+                    nam_terms::Role::ExternalContributor => policy.escrow.refund_key,
+                };
+                if bitcoin_signer(&key)?.public_key() != expected {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
+            #[cfg(all(
+                feature = "wallet-accounts-candidate",
+                feature = "pndr-local-network-candidate",
+                target_os = "linux"
+            ))]
+            BitcoinSignerSelection::Protected(_) => {}
         }
         Ok(Some((
-            full_id(&selection_pin.sha256_hex)?,
-            bitcoin_approval_scopes(signed, &selection, role)?,
+            selection,
+            bitcoin_approval_scopes(signed, &policy, role)?,
         )))
+    }
+
+    /// The signed quote independently binds the execution and finality
+    /// policies. Use the selected Core's read-only current cut to establish
+    /// availability of the original funding candidate and both fee reserves.
+    pub(super) fn check_bitcoin_new_exposure(
+        &self,
+        signed: &nam_terms::SignedTerms,
+        role: nam_terms::Role,
+    ) -> Result<()> {
+        #[cfg(all(
+            feature = "wallet-accounts-candidate",
+            feature = "pndr-local-network-candidate",
+            target_os = "linux"
+        ))]
+        {
+            let selected = self
+                .selected_bitcoin
+                .as_ref()
+                .ok_or(WalletError::RecoveryGuarded)?;
+            let _lease = selected.lease()?;
+            let terms = &signed.offer.terms;
+            selected.check_terms(terms, role)?;
+            let policy = selected.policy();
+            let (funding_input, funding_fee_sats) = selected.funding_candidate();
+            let rpc = cec_swap_btc::rpc::CoreRpc {
+                bitcoin_cli: policy.bitcoin_cli.clone(),
+                datadir: policy.datadir.clone(),
+                port: policy.port,
+            };
+            LocalNamAdapter::verify_new_exposure(
+                &rpc,
+                policy,
+                terms,
+                funding_input,
+                funding_fee_sats,
+            )
+            .map_err(external_boundary_error)
+        }
+        #[cfg(not(all(
+            feature = "wallet-accounts-candidate",
+            feature = "pndr-local-network-candidate",
+            target_os = "linux"
+        )))]
+        {
+            let _ = (signed, role);
+            Err(WalletError::RecoveryGuarded)
+        }
+    }
+
+    fn check_selected_bitcoin_funding(
+        &self,
+        inputs: &[cec_swap_btc::FundingCoin],
+        fee_sats: u64,
+    ) -> Result<()> {
+        #[cfg(all(
+            feature = "wallet-accounts-candidate",
+            feature = "pndr-local-network-candidate",
+            target_os = "linux"
+        ))]
+        if let Some(selected) = &self.selected_bitcoin {
+            let (funding_input, funding_fee_sats) = selected.funding_candidate();
+            if !matches!(inputs, [coin] if coin.outpoint() == funding_input)
+                || fee_sats != funding_fee_sats
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        let _ = (inputs, fee_sats);
+        Ok(())
+    }
+
+    pub(super) fn lease_bitcoin_selection(&self) -> Result<Option<(std::fs::File, std::fs::File)>> {
+        #[cfg(all(
+            feature = "wallet-accounts-candidate",
+            feature = "pndr-local-network-candidate",
+            target_os = "linux"
+        ))]
+        return self
+            .selected_bitcoin
+            .as_ref()
+            .map(|selected| selected.lease())
+            .transpose();
+
+        #[cfg(not(all(
+            feature = "wallet-accounts-candidate",
+            feature = "pndr-local-network-candidate",
+            target_os = "linux"
+        )))]
+        Ok(None)
     }
 
     fn bitcoin_external_adapter(
         &mut self,
         trade: &TradeData,
-    ) -> Result<(cec_swap_btc::nam::LocalNamAdapter, ApprovedNativeIntent)> {
-        if !self.view.network_descriptor().swaps_s07_local()
-            && !self.view.network_descriptor().swaps_s08_local()
-            && !self.view.network_descriptor().swaps_s09_local()
-            && !self.view.network_descriptor().swaps_s18_local()
-        {
-            return Err(WalletError::Network);
+        initialize: bool,
+        sign: bool,
+    ) -> Result<(LocalNamAdapter, ApprovedNativeIntent)> {
+        #[cfg(not(all(
+            feature = "wallet-accounts-candidate",
+            feature = "pndr-local-network-candidate",
+            target_os = "linux"
+        )))]
+        let _ = sign;
+        let inputs = self.bitcoin_inputs(trade)?;
+        let dependency = self.bitcoin_history_dependency(trade, &inputs);
+        let legacy = dependency.schema == LEGACY_EXTERNAL_HISTORY;
+        let registered = self.external_history_registered(&dependency, legacy || initialize)?;
+        if !legacy && !initialize && !registered {
+            return Err(WalletError::RecoveryGuarded);
         }
-        let inputs = self.external_owner_inputs(trade)?;
-        let crate::swap_owner::ExternalSelection::Bitcoin(selection) = inputs.selection else {
-            return Err(WalletError::Network);
+        let retained = registered || dependency.directory.exists() || dependency.keyring.exists();
+        let signer = match &inputs.signer {
+            BitcoinSignerSelection::Legacy(key) => self
+                .external_signing_key(key, !registered)?
+                .as_deref()
+                .map(bitcoin_signer)
+                .transpose()?,
+            #[cfg(all(
+                feature = "wallet-accounts-candidate",
+                feature = "pndr-local-network-candidate",
+                target_os = "linux"
+            ))]
+            BitcoinSignerSelection::Protected(_) if sign || !retained => Some(
+                self.selected_bitcoin
+                    .as_ref()
+                    .ok_or(WalletError::RecoveryGuarded)?
+                    .signer()?,
+            ),
+            #[cfg(all(
+                feature = "wallet-accounts-candidate",
+                feature = "pndr-local-network-candidate",
+                target_os = "linux"
+            ))]
+            BitcoinSignerSelection::Protected(_) => None,
         };
-        let (directory, keyring, dependency, registered) =
-            self.external_history(trade, &selection.signer_key, &inputs.selection_pin)?;
-        let key = self.external_signing_key(&selection.signer_key, !registered)?;
-        let signer = key.as_deref().map(bitcoin_signer).transpose()?;
+        let adapter = self.open_bitcoin_adapter(&inputs, &dependency, signer, retained)?;
+        self.check_external_checkpoint(trade, &adapter)?;
+        if self
+            .wallet
+            .store
+            .retain_swap_external_history(&dependency)?
+        {
+            self.wallet.refresh_view(&mut self.view)?;
+        }
+        Ok((adapter, inputs.trade.approved))
+    }
+
+    fn open_bitcoin_adapter(
+        &self,
+        inputs: &BitcoinInputs,
+        dependency: &ExternalHistoryData,
+        signer: Option<cec_swap_btc::SoftwareSigner>,
+        retained: bool,
+    ) -> Result<LocalNamAdapter> {
+        let policy = &inputs.policy;
         let rpc = cec_swap_btc::rpc::CoreRpc {
-            bitcoin_cli: selection.policy.bitcoin_cli.clone(),
-            datadir: selection.policy.datadir.clone(),
-            port: selection.policy.port,
+            bitcoin_cli: policy.bitcoin_cli.clone(),
+            datadir: policy.datadir.clone(),
+            port: policy.port,
         };
         let restored_scope = if self.view.network_descriptor().swaps_s18_local()
             && self.services.record_key().is_some()
@@ -328,71 +698,44 @@ impl PndrOwnerBackend {
         } else {
             false
         };
-        let core_process = s18_current_core_process(&selection.policy, restored_scope)?;
-        let retained = registered || directory.exists() || keyring.exists();
-        let adapter = if let Some(process) = core_process {
-            if retained {
-                cec_swap_btc::nam::LocalNamAdapter::open_retained_with_core_process(
-                    rpc,
-                    &inputs.signed,
-                    &inputs.expected,
-                    &inputs.actual,
-                    selection.policy,
-                    signer,
-                    &directory,
-                    &keyring,
-                    process,
-                )
-            } else {
-                cec_swap_btc::nam::LocalNamAdapter::create_with_core_process(
-                    rpc,
-                    &inputs.signed,
-                    &inputs.expected,
-                    &inputs.actual,
-                    selection.policy,
-                    signer,
-                    &directory,
-                    &keyring,
-                    process,
-                )
-            }
-        } else if retained {
-            cec_swap_btc::nam::LocalNamAdapter::open_retained(
-                rpc,
-                &inputs.signed,
-                &inputs.expected,
-                &inputs.actual,
-                selection.policy,
-                signer,
-                &directory,
-                &keyring,
-            )
-        } else {
-            cec_swap_btc::nam::LocalNamAdapter::create(
-                rpc,
-                &inputs.signed,
-                &inputs.expected,
-                &inputs.actual,
-                selection.policy,
-                signer,
-                &directory,
-                &keyring,
-            )
+        let core_process = s18_current_core_process(policy, restored_scope)?;
+        let ExternalTradeInputs {
+            signed,
+            expected,
+            actual,
+            ..
+        } = &inputs.trade;
+        let directory = &dependency.directory;
+        let keyring = &dependency.keyring;
+        let policy = policy.clone();
+        match (core_process, retained) {
+            (Some(process), true) => LocalNamAdapter::open_retained_with_core_process(
+                rpc, signed, expected, actual, policy, signer, directory, keyring, process,
+            ),
+            (Some(process), false) => LocalNamAdapter::create_with_core_process(
+                rpc, signed, expected, actual, policy, signer, directory, keyring, process,
+            ),
+            (None, true) => LocalNamAdapter::open_retained(
+                rpc, signed, expected, actual, policy, signer, directory, keyring,
+            ),
+            (None, false) => LocalNamAdapter::create(
+                rpc, signed, expected, actual, policy, signer, directory, keyring,
+            ),
         }
-        .map_err(external_boundary_error)?;
+        .map_err(external_boundary_error)
+    }
+
+    fn check_external_checkpoint(
+        &mut self,
+        trade: &TradeData,
+        adapter: &LocalNamAdapter,
+    ) -> Result<()> {
         if let Some(relocation) = self.wallet.store.swap_external_recovery(&trade.id)? {
             adapter
                 .require_recovery_checkpoint(&relocation.external_checkpoint)
                 .map_err(external_boundary_error)?;
         }
-        if self
-            .wallet
-            .store
-            .retain_swap_external_history(&dependency)?
-        {
-            self.wallet.refresh_view(&mut self.view)?;
-        }
-        Ok((adapter, inputs.approved))
+        Ok(())
     }
 
     /// One coherent due-tick observation under the existing sole writer.
@@ -400,7 +743,8 @@ impl PndrOwnerBackend {
     /// reconciliation fails; failures never create external signing authority.
     pub(super) fn monitor_external_observation(&mut self, trade: &TradeData) -> Result<bool> {
         if Self::bitcoin_trade(trade)? {
-            let (mut adapter, _) = self.bitcoin_external_adapter(trade)?;
+            let _lease = self.lease_bitcoin_selection()?;
+            let (mut adapter, _) = self.bitcoin_external_adapter(trade, true, false)?;
             let scan = adapter.scan_preimages();
             let reconcile = adapter.reconcile();
             if adapter.observed_preimage().is_some() {
@@ -426,7 +770,8 @@ impl PndrOwnerBackend {
         use crate::wallet_store::swap_owner_store::CheckedPublicPreimage;
         let monitor = self.wallet.store.swap_monitor(&trade.id)?;
         let (preimage, checked) = if Self::bitcoin_trade(trade)? {
-            let (mut adapter, _) = self.bitcoin_external_adapter(trade)?;
+            let _lease = self.lease_bitcoin_selection()?;
+            let (mut adapter, _) = self.bitcoin_external_adapter(trade, true, false)?;
             if adapter.observed_preimage().is_none() {
                 adapter.scan_preimages().map_err(external_boundary_error)?;
             }
@@ -436,17 +781,13 @@ impl PndrOwnerBackend {
                 .secret();
             let checked = match monitor.as_ref() {
                 Some(monitor) => {
-                    let inputs = self.external_owner_inputs(trade)?;
-                    let crate::swap_owner::ExternalSelection::Bitcoin(selection) = inputs.selection
-                    else {
-                        return Err(WalletError::Network);
-                    };
+                    let inputs = self.bitcoin_inputs(trade)?;
                     Some(CheckedPublicPreimage::bitcoin(
                         trade,
                         monitor,
                         &adapter,
-                        full_id(&inputs.selection_pin.sha256_hex)?,
-                        &selection.policy.escrow,
+                        inputs.selection,
+                        &inputs.policy.escrow,
                     )?)
                 }
                 None => None,
@@ -489,7 +830,25 @@ impl PndrOwnerBackend {
         operation: crate::swap_owner::ExternalCommand,
     ) -> Result<RuntimeResponse> {
         use crate::swap_owner::ExternalCommand as External;
-        let (mut adapter, approved) = self.bitcoin_external_adapter(trade)?;
+        if let External::PrepareBitcoin {
+            action:
+                cec_swap_btc::nam::ExternalAction::Fund {
+                    inputs, fee_sats, ..
+                },
+        } = &operation
+        {
+            self.check_selected_bitcoin_funding(inputs, *fee_sats)?;
+        }
+        let _lease = self.lease_bitcoin_selection()?;
+        let initialize = matches!(
+            &operation,
+            External::PrepareBitcoin { .. }
+                | External::TrackFunding { .. }
+                | External::Observe
+                | External::Abort
+        );
+        let sign = matches!(&operation, External::SignBitcoin { .. });
+        let (mut adapter, approved) = self.bitcoin_external_adapter(trade, initialize, sign)?;
         let original_attempt = match &operation {
             External::SignBitcoin { attempt_id_hex, .. }
             | External::Submit { attempt_id_hex }
@@ -1357,20 +1716,13 @@ fn bitcoin_outpoint_scope(outpoint: &cec_swap_btc::bitcoin::OutPoint) -> Id {
 }
 fn bitcoin_approval_scopes(
     signed: &nam_terms::SignedTerms,
-    selected: &crate::swap_owner::BitcoinSelection,
+    policy: &SelectedLocalPolicy,
     role: nam_terms::Role,
 ) -> Result<Vec<Id>> {
-    selected
-        .policy
-        .check(&signed.offer.terms)
-        .map_err(external_boundary_error)?;
-    let script = selected
-        .policy
-        .script_template()
-        .map_err(external_boundary_error)?;
+    let script = policy.script_template().map_err(external_boundary_error)?;
     let fee = match role {
-        nam_terms::Role::NativeContributor => selected.policy.claim_fee_reserve,
-        nam_terms::Role::ExternalContributor => selected.policy.refund_fee_reserve,
+        nam_terms::Role::NativeContributor => policy.claim_fee_reserve,
+        nam_terms::Role::ExternalContributor => policy.refund_fee_reserve,
     };
     Ok(vec![
         cec_nam::digest(b"CEC/SWAP/bitcoin-script/v1", &[&script]),

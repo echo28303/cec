@@ -661,6 +661,10 @@ impl ChainDispatch {
 }
 
 pub(crate) enum OwnerProofJob {
+    NativeSwapSelected {
+        gate: Arc<crate::interactive_authority::InteractiveAuthority>,
+        job: Box<OwnerProofJob>,
+    },
     Guarded {
         chain: ChainDispatch,
         job: Box<OwnerProofJob>,
@@ -706,6 +710,10 @@ impl Drop for SealPart {
     }
 }
 pub(crate) enum OwnerNetworkJob {
+    NativeSwapSelected {
+        gate: Arc<crate::interactive_authority::InteractiveAuthority>,
+        job: Box<OwnerNetworkJob>,
+    },
     SelectedS18Deadline {
         deadline: Instant,
         job: Box<OwnerNetworkJob>,
@@ -804,6 +812,12 @@ pub(crate) struct PndrOwnerBackend {
     // The budget is owned only by actual protected custody with one enrolled
     // provider writer. A standalone or offline runtime cannot opt in.
     contribution_custody: bool,
+    #[cfg(all(
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate",
+        target_os = "linux"
+    ))]
+    selected_bitcoin: Option<crate::pndr_owner_runtime::SelectedBitcoinRuntime>,
     // Process-local generation of admitted queued effects. Fresh chain trust
     // cannot revive their old approval; restart retains original durable duties.
     chain_work_epoch: Option<u64>,
@@ -814,6 +828,7 @@ pub(crate) struct PndrOwnerBackend {
     recovered_original: Option<[u8; 16]>,
     recovered_tail: Option<(Instant, Instant)>,
     authorization: Option<crate::interactive_authority::WireAuthorization>,
+    admitted_native_swap_review: Option<Id>,
     wallet: WalletV2,
     view: VerifiedIncremental,
     contact: ContactRuntime,
@@ -2434,7 +2449,11 @@ impl PndrOwnerBackend {
         services: Arc<PndrOwnerServices>,
         config: PndrOwnerBackendConfig,
         custody: Option<&dyn crate::pndr_owner_runtime::ProtectedRuntimeCustody>,
+        bitcoin: Option<crate::pndr_owner_runtime::SelectedBitcoinRuntime>,
     ) -> Result<Self> {
+        if bitcoin.is_some() && custody.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
         if let Some(custody) = custody {
             custody.check_effect_capable_start_with_genesis(
                 &mut wallet.store,
@@ -2482,6 +2501,14 @@ impl PndrOwnerBackend {
         let mut backend = Self::new(wallet, view, contact, services, config)?;
         backend.recovered_observation = observation_only;
         backend.contribution_custody = custody.is_some();
+        #[cfg(all(
+            feature = "wallet-accounts-candidate",
+            feature = "pndr-local-network-candidate",
+            target_os = "linux"
+        ))]
+        {
+            backend.selected_bitcoin = bitcoin;
+        }
         Ok(backend)
     }
 
@@ -2618,6 +2645,12 @@ impl PndrOwnerBackend {
         Ok(Self {
             authority: None,
             contribution_custody: false,
+            #[cfg(all(
+                feature = "wallet-accounts-candidate",
+                feature = "pndr-local-network-candidate",
+                target_os = "linux"
+            ))]
+            selected_bitcoin: None,
             chain_work_epoch: None,
             #[cfg(feature = "pndr-local-network-candidate")]
             staking_reconciled: None,
@@ -2625,6 +2658,7 @@ impl PndrOwnerBackend {
             recovered_original: None,
             recovered_tail: None,
             authorization: None,
+            admitted_native_swap_review: None,
             wallet,
             view,
             contact,
@@ -4022,6 +4056,9 @@ impl PndrOwnerBackend {
                     | Command::IncomingActivity { .. }
                     | Command::PassiveActivity { .. }
             } | TypedRuntimeCommand::CommandStatus { .. }
+                | TypedRuntimeCommand::Swap {
+                    operation: crate::swap_owner::Command::ReviewNativeAction { .. },
+                }
         ) {
             self.queried_contact = None;
         }
@@ -5570,6 +5607,8 @@ impl PndrOwnerBackend {
         preimage: Option<Id>,
         recipient_root: Id,
         admission: Option<crate::WalletAdmissionPolicy>,
+        reviewed_inputs: Option<Id>,
+        funding: Option<&crate::wallet_store::swap_owner_store::PreparedSwapFunding>,
     ) -> Result<RuntimeResponse> {
         let command = local(&command_id)?;
         if branch == 2 {
@@ -5602,8 +5641,13 @@ impl PndrOwnerBackend {
             preimage,
             recipient_root,
             admission,
+            reviewed_inputs,
+            funding,
             self.services.trusted_now()?,
         )?;
+        if funding.is_some() {
+            self.wallet.refresh_view(&mut self.view)?;
+        }
         if previously_accepted
             && self
                 .wallet
@@ -7252,6 +7296,8 @@ impl PndrOwnerBackend {
             Some(preimage),
             self.contact.own_root,
             None,
+            None,
+            None,
         )?;
         row.complete(Observation::OriginalOperation);
         Ok(())
@@ -7354,6 +7400,700 @@ impl PndrOwnerBackend {
         review.native = Some(observed);
         Ok(())
     }
+
+    fn swap_timeline_cut(&mut self, height: u64) -> Result<crate::native_swap_timeline::CecCut> {
+        let (state_hash, block_hash, consensus_seconds) = if height == 0 {
+            (
+                self.view
+                    .state_hash_at(0)
+                    .map_err(|_| WalletError::History)?,
+                None,
+                None,
+            )
+        } else {
+            let (state, block, time) = self
+                .view
+                .native_block_anchor_at(height)
+                .map_err(|_| WalletError::History)?;
+            (state, Some(block), time.and_then(|time| u64::try_from(time.seconds).ok()))
+        };
+        Ok(crate::native_swap_timeline::CecCut {
+            height,
+            state_hash,
+            block_hash,
+            consensus_seconds,
+        })
+    }
+
+    fn swap_timeline_inclusion(
+        &mut self,
+        transaction: Id,
+        height: u64,
+    ) -> Result<crate::native_swap_timeline::CecInclusion> {
+        let cut = self.swap_timeline_cut(height)?;
+        let successor = if height < self.view.height() {
+            Some(
+                self.view
+                    .native_block_hash_at(height + 1)
+                    .map_err(|_| WalletError::History)?,
+            )
+        } else {
+            None
+        };
+        Ok(crate::native_swap_timeline::CecInclusion {
+            transaction,
+            cut,
+            successor,
+        })
+    }
+
+    fn project_swap_original(
+        &mut self,
+        operation: &WorkflowOperation,
+        guarded: bool,
+    ) -> Result<crate::native_swap_timeline::CecOriginal> {
+        use crate::native_swap_timeline::{CecOriginal, CecSwapAction, Receiving};
+        let swap = operation.swap().ok_or(WalletError::History)?;
+        let command = operation.native_command;
+        let action = match swap.branch {
+            1 => CecSwapAction::Fund,
+            2 => CecSwapAction::Claim,
+            3 => CecSwapAction::Refund,
+            _ => return Err(WalletError::History),
+        };
+        let outbox = self.wallet.store.pndr_outbox(&command)?;
+        let (inclusion, receiving) = if let Some(outbox) = &outbox {
+            if let Some(height) = self
+                .wallet
+                .pndr_retained_inclusion_height(&mut self.view, outbox)?
+            {
+                let inclusion = self.swap_timeline_inclusion(outbox.tx, height)?;
+                let receiving = if guarded || action == CecSwapAction::Fund {
+                    None
+                } else {
+                    match self.wallet.received_spendability(
+                        &mut self.view,
+                        &self.config.crypto,
+                        outbox.tx,
+                    ) {
+                        Ok(data) if data.included => Some(Receiving {
+                            height: data.verified_height,
+                            owned_outputs: data.owned_output_count,
+                            unlocked_witness_verified_outputs: data.witness_verified_output_count,
+                        }),
+                        Ok(_)
+                        | Err(WalletError::NotSynchronized | WalletError::RecoveryGuarded) => None,
+                        Err(error) => return Err(error),
+                    }
+                };
+                (Some(inclusion), receiving)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        Ok(CecOriginal {
+            command: operation.command,
+            native_command: command,
+            action,
+            fee_atoms: swap.fee.to_string(),
+            prepared: self.wallet.store.pndr_send_request(&command)?.is_some(),
+            proof_dispatched: self.wallet.pndr_owner_proof_dispatched(command)?,
+            transaction: outbox.as_ref().map(|outbox| outbox.tx),
+            acknowledged: self
+                .wallet
+                .store
+                .pndr_submission_acknowledgment(&command, outbox.as_ref())?
+                .is_some(),
+            historical_protection: self
+                .wallet
+                .store
+                .pndr_workflow_initial_protection(&command)?,
+            possibly_exposed: action == CecSwapAction::Claim
+                && self.wallet.store.swap_exposed(&command)?,
+            inclusion,
+            receiving,
+        })
+    }
+
+    fn read_native_swap_original(
+        &mut self,
+        command_id: String,
+        request_sha256_hex: String,
+    ) -> Result<RuntimeResponse> {
+        use crate::{native_swap_timeline::NativeOriginalObservation, swap_owner::Command as Swap};
+
+        if !self.has_native_swap_selection() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let selection = self.view.selection_hash();
+        self.wallet.store.check_joint_selection(selection)?;
+        let operation =
+            match self
+                .contact
+                .retained_original(&mut self.wallet, &self.view, &command_id)
+            {
+                Ok(operation) => operation,
+                Err(WalletError::UnknownOperation) => {
+                    self.wallet.store.check_joint_selection(selection)?;
+                    let mut response = RuntimeResponse::new(ResponseStatus::Unknown);
+                    response.command_id = Some(command_id);
+                    response.error_code = Some(ResponseCode::QueryCommand);
+                    return Ok(response);
+                }
+                Err(error) => return Err(error),
+            };
+        let swap = operation.swap().ok_or(WalletError::Request)?;
+        // This host only admits reviewed originals. Historical plain Claim rows
+        // do not establish that a ProtectiveClaim request was retained.
+        if swap.reviewed_inputs.is_none()
+            || operation.native_command != self.swap_native_command(&operation.command)
+        {
+            return Err(WalletError::Request);
+        }
+        let trade = self.wallet.store.swap_trade(&swap.trade)?;
+        let context = crate::swap_owner::native_context(&self.view)?;
+        trade.restore(&context, self.wallet.nam_owner()?.bytes())?;
+        let trade_id_hex = hex::encode(trade.id);
+        let exact = match swap.branch {
+            1 => Swap::Fund {
+                admission: swap.admission,
+                command_id: command_id.clone(),
+                approval_id_hex: hex::encode(trade.approval),
+                claimant_root_hex: swap
+                    .delivery
+                    .legs
+                    .first()
+                    .ok_or(WalletError::History)?
+                    .payment
+                    .root_hex
+                    .clone(),
+                fee: swap.fee,
+            },
+            2 => Swap::ProtectiveClaim {
+                admission: swap.admission,
+                command_id: command_id.clone(),
+                trade_id_hex: trade_id_hex.clone(),
+                fee: swap.fee,
+            },
+            3 => Swap::Refund {
+                admission: swap.admission,
+                command_id: command_id.clone(),
+                trade_id_hex: trade_id_hex.clone(),
+                fee: swap.fee,
+            },
+            _ => return Err(WalletError::History),
+        };
+        let request = RuntimeRequest {
+            schema: crate::runtime_ipc::SCHEMA.into(),
+            command: TypedRuntimeCommand::Swap { operation: exact },
+        };
+        let raw = serde_json::to_vec(&request).map_err(|_| WalletError::Artifact)?;
+        if hex::encode(Sha256::digest(&raw)) != request_sha256_hex {
+            return Err(WalletError::Request);
+        }
+        let original =
+            self.project_swap_original(&operation, self.frozen() || self.policy.paused)?;
+        let observation = NativeOriginalObservation {
+            retained: true,
+            trade_id_hex,
+            native_command_hex: hex::encode(operation.native_command),
+            transaction_id_hex: original.transaction.map(hex::encode),
+            original_stage: original.stage(),
+            cut: self.swap_timeline_cut(self.view.height())?,
+            original,
+            request_sha256_hex,
+        };
+        self.wallet.store.check_joint_selection(selection)?;
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        response.command_id = Some(command_id);
+        response.swap = Some(serde_json::to_value(observation).map_err(|_| WalletError::Artifact)?);
+        Ok(response)
+    }
+
+    fn read_swap_timeline(&mut self, id: Id) -> Result<RuntimeResponse> {
+        use crate::native_swap_timeline::*;
+        use cec_swap_core::nam_terms::{External, SignedTerms};
+
+        if self.authority.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let selection = self.view.selection_hash();
+        self.wallet.store.check_joint_selection(selection)?;
+        let trade = self.wallet.store.swap_trade(&id)?;
+        let context = crate::swap_owner::native_context(&self.view)?;
+        let (approved, _) = trade.restore(&context, self.wallet.nam_owner()?.bytes())?;
+        let agreement = SignedTerms::from_canonical(
+            &cec_api::decode(&trade.agreement, 32768).map_err(|_| WalletError::History)?,
+        )
+        .map_err(|_| WalletError::History)?;
+        let terms = &agreement.offer.terms;
+        let External::Bitcoin {
+            genesis,
+            script_template,
+        } = &terms.external
+        else {
+            return Err(WalletError::Network);
+        };
+        let guarded = self.frozen() || self.policy.paused;
+        let signed_cut = self.swap_timeline_cut(self.view.height())?;
+        let mut originals = Vec::new();
+        let mut after = None;
+        let mut originals_complete = false;
+        'pages: for _ in 0..32 {
+            let (operations, more) = self.wallet.store.pndr_workflow_operation_page(after, 32)?;
+            after = operations.last().map(|operation| operation.command);
+            for operation in operations {
+                if !operation.swap().is_some_and(|swap| swap.trade == id) {
+                    continue;
+                }
+                if originals.len() == 32 {
+                    break 'pages;
+                }
+                originals.push(self.project_swap_original(&operation, guarded)?);
+            }
+            if !more {
+                originals_complete = true;
+                break;
+            }
+            if after.is_none() {
+                return Err(WalletError::History);
+            }
+        }
+        let participant_fund = if let Some(handoff) = self.wallet.store.swap_handoff(&id)? {
+            let applied = self
+                .view
+                .applied(&handoff.tx)
+                .map_err(|_| WalletError::History)?;
+            if applied != Some((handoff.height, handoff.index)) {
+                return Err(WalletError::History);
+            }
+            Some(self.swap_timeline_inclusion(handoff.tx, handoff.height)?)
+        } else {
+            None
+        };
+        let resolution_transaction = self
+            .view
+            .spend(&trade.consumption)
+            .map_err(|_| WalletError::History)?;
+        let refund_time_reached = self
+            .view
+            .consensus_time()
+            .map(|time| !time.before_second(approved.intent().refund_after));
+        let bitcoin = match self.read_bitcoin_swap_status(&trade, !guarded) {
+            Ok(Some(status)) if &status.genesis == genesis => BitcoinTimeline::Retained(status),
+            _ => BitcoinTimeline::Unknown,
+        };
+        let cec = CecTimeline {
+            context,
+            cut: signed_cut,
+            observed_at: self.services.trusted_now().ok(),
+            action_guarded: guarded,
+            originals_complete,
+            originals,
+            participant_fund,
+            resolution_transaction,
+            refund_time_reached,
+        };
+        let timeline = SwapTimeline {
+            trade: id,
+            approval: trade.approval,
+            offer: trade.s09_origin.as_ref().map(|origin| origin.offer),
+            terms: approved.intent().terms,
+            role: trade.role,
+            native_asset: terms.native_asset,
+            native_atoms: terms.native_atoms.to_string(),
+            bitcoin_genesis: *genesis,
+            bitcoin_script_template: *script_template,
+            bitcoin_sats: terms.external_atoms.to_string(),
+            fees: terms.fees.clone(),
+            deadlines: SwapDeadlines {
+                quote_expiry: terms.timing.quote_expiry,
+                last_new_exposure: terms.timing.last_new_exposure,
+                reveal_before: terms
+                    .timing
+                    .reveal_before(&terms.external)
+                    .map_err(|_| WalletError::History)?,
+                cec_refund_at: terms.timing.native_refund,
+                bitcoin_refund_after_mtp: terms.timing.external_refund,
+            },
+            scope: ObservationScope::LocalOnlyCooperativeAvailability,
+            cec,
+            bitcoin,
+        };
+        self.wallet.store.check_joint_selection(selection)?;
+        if !timeline.valid_for(id) {
+            return Err(WalletError::History);
+        }
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        response.swap = Some(serde_json::to_value(timeline).map_err(|_| WalletError::Artifact)?);
+        Ok(response)
+    }
+
+    fn has_native_swap_selection(&self) -> bool {
+        self.authority
+            .as_ref()
+            .is_some_and(|gate| gate.has_native_swap_selection())
+    }
+
+    fn check_fresh_swap_resolution(&mut self, trade: Id) -> Result<()> {
+        let mut after = None;
+        loop {
+            let (operations, more) = self.wallet.store.pndr_workflow_operation_page(after, 32)?;
+            if operations.iter().any(|operation| {
+                operation
+                    .swap()
+                    .is_some_and(|swap| swap.trade == trade && matches!(swap.branch, 2 | 3))
+            }) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            if !more {
+                return Ok(());
+            }
+            after = Some(operations.last().ok_or(WalletError::History)?.command);
+        }
+    }
+
+    fn check_native_swap_action(
+        &mut self,
+        request: crate::native_swap_action_review::Request,
+        command: Option<[u8; 16]>,
+    ) -> Result<(
+        crate::native_swap_action_review::Review,
+        Option<zeroize::Zeroizing<Id>>,
+    )> {
+        use crate::native_swap_action_review::*;
+        use cec_nam::{
+            note::{FieldBytes, NATIVE},
+            swap::Branch,
+        };
+        use cec_swap_core::nam_terms::{External, Role, SignedTerms};
+
+        if !request.valid()
+            || !self.view.network_descriptor().swaps_s09_local()
+            || !self.has_native_swap_selection()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.check_payment_lane(command.unwrap_or([0; 16]))?;
+        if self.policy.paused || self.frozen() || self.recovered_observation {
+            return Err(WalletError::Busy);
+        }
+        self.wallet.store.check_native_writable()?;
+        let native_command = command.map(|command| self.swap_native_command(&command));
+        let selection = self.view.selection_hash();
+        self.wallet.store.check_joint_selection(selection)?;
+        let native = crate::swap_owner::native_context(&self.view)?;
+        let height = self.view.height();
+        let (state, block, time) = self
+            .view
+            .native_block_anchor_at(height)
+            .map_err(|_| WalletError::History)?;
+        let time = time.ok_or(WalletError::History)?;
+        if state != self.view.state_hash() || self.view.consensus_time() != Some(time) {
+            return Err(WalletError::History);
+        }
+        let cut = NativeCut {
+            height,
+            state,
+            block,
+            time,
+        };
+        self.wallet.pndr_context(&mut self.view)?;
+        let now = self.services.trusted_now()?;
+        let fee = request.fee();
+
+        let (approval, trade, branch, recipient_root) = match &request {
+            Request::Fund {
+                approval,
+                claimant_root,
+                ..
+            } => (
+                self.wallet.store.swap_approval(approval)?,
+                None,
+                Branch::Funding,
+                *claimant_root,
+            ),
+            Request::Claim { trade, .. } | Request::Refund { trade, .. } => {
+                let trade = self.wallet.store.swap_trade(trade)?;
+                let branch = if matches!(&request, Request::Claim { .. }) {
+                    Branch::Claim
+                } else {
+                    Branch::Refund
+                };
+                (
+                    trade.approval_data(),
+                    Some(trade),
+                    branch,
+                    self.contact.own_root,
+                )
+            }
+        };
+        let origin = approval
+            .s09_origin
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let checked = approval.restore(&native, self.wallet.nam_owner()?.bytes())?;
+        let intent = checked.intent();
+        let signed = SignedTerms::from_canonical(
+            &cec_api::decode(&approval.agreement, 32768).map_err(|_| WalletError::History)?,
+        )
+        .map_err(|_| WalletError::History)?;
+        let terms = &signed.offer.terms;
+        let External::Bitcoin {
+            genesis,
+            script_template,
+        } = &terms.external
+        else {
+            return Err(WalletError::Network);
+        };
+        if intent.asset != NATIVE {
+            return Err(WalletError::Network);
+        }
+        let (payer, signed_fee) = match branch {
+            Branch::Funding => (Role::NativeContributor, &terms.fees.native_funding),
+            Branch::Claim => (Role::ExternalContributor, &terms.fees.native_claim),
+            Branch::Refund => (Role::NativeContributor, &terms.fees.native_refund),
+        };
+        if approval.role != payer || signed_fee.payer != payer || fee > signed_fee.ceiling {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let (btc_selection, scopes) = self
+            .check_bitcoin_approval(&signed, approval.role)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        self.wallet
+            .store
+            .require_bitcoin_approval(&approval, btc_selection, &scopes)?;
+        if branch == Branch::Funding {
+            self.wallet.store.require_s09_funding(&approval)?;
+            self.wallet.store.check_fresh_swap_funding(approval.id)?;
+            checked
+                .check_new_funding(intent, now)
+                .map_err(external_boundary_error)?;
+            self.check_bitcoin_new_exposure(&signed, approval.role)?;
+        }
+        if branch == Branch::Claim {
+            // This stock command still obeys the first-disclosure deadline at
+            // proof and release. A monitor-bound recovery stays on its original.
+            checked
+                .check_new_reveal(intent, now)
+                .map_err(external_boundary_error)?;
+        }
+        if branch == Branch::Refund && cut.time.before_second(intent.refund_after) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let (delivery, recipient) = crate::swap_owner::checked_swap_delivery(
+            &mut self.wallet,
+            &self.view,
+            &self.contact,
+            intent,
+            branch == Branch::Refund,
+            fee,
+            recipient_root,
+            now,
+        )?;
+        let wallet = self
+            .wallet
+            .store
+            .joint_head()?
+            .wallet_identity()
+            .map_err(|_| WalletError::History)?;
+        let inputs = self
+            .wallet
+            .pndr_swap_inputs(
+                &mut self.view,
+                native_command,
+                trade.as_ref(),
+                branch,
+                intent,
+                fee,
+            )?
+            .facts(wallet, intent);
+
+        let mut preimage = None;
+        let mut bitcoin_refund = None;
+        let mut native_escrow = None;
+        if let Some(trade) = trade {
+            self.check_fresh_swap_resolution(trade.id)?;
+            if self
+                .view
+                .spend(&trade.consumption)
+                .map_err(|_| WalletError::History)?
+                .is_some()
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            if branch == Branch::Claim {
+                preimage = Some(
+                    self.read_bitcoin_swap_preimage(&trade)?
+                        .ok_or(WalletError::RecoveryGuarded)?,
+                );
+            } else {
+                use cec_swap_btc::nam::ExternalAbortState;
+                let btc = self
+                    .read_bitcoin_native_refund(&trade)?
+                    .ok_or(WalletError::RecoveryGuarded)?;
+                if btc.terms != intent.terms
+                    || btc.possibly_exposed
+                    || !matches!(
+                        btc.state,
+                        ExternalAbortState::NoFunding | ExternalAbortState::Refunded
+                    )
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                bitcoin_refund = Some(btc);
+            }
+            let funding_transaction = self.original_swap_funding(&trade)?;
+            let verified = cec_swap_base::nam::NativeFunding::verify(
+                &mut self.view,
+                &checked,
+                funding_transaction,
+                FieldBytes::new(trade.escrow).map_err(|_| WalletError::History)?,
+                FieldBytes::new(trade.consumption).map_err(|_| WalletError::History)?,
+            )
+            .map_err(external_boundary_error)?;
+            let (latest, consumed) = verified
+                .current_consumption_with_latest()
+                .map_err(external_boundary_error)?;
+            if consumed.is_some()
+                || bitcoin_refund.as_ref().is_some_and(|btc| {
+                    latest.saturating_sub(btc.observed_at) >= checked.timing().max_observation_age
+                        || latest.saturating_sub(btc.checked_head_time)
+                            > checked
+                                .timing()
+                                .external_clock_lag
+                                .saturating_add(checked.timing().clock_uncertainty)
+                })
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            native_escrow = Some(NativeEscrow {
+                funding_transaction,
+                commitment: trade.escrow,
+            });
+        }
+        self.wallet.store.check_joint_selection(selection)?;
+        let finished = self.services.trusted_now()?;
+        if finished >= delivery.valid_until
+            || (branch == Branch::Funding && checked.check_new_funding(intent, finished).is_err())
+            || (branch == Branch::Claim && checked.check_new_reveal(intent, finished).is_err())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let review = Review {
+            request,
+            approval: approval.id,
+            offer: origin.offer,
+            advertisement: origin.ad_digest,
+            negotiation_request: origin.request,
+            terms: origin.terms,
+            role: approval.role,
+            native,
+            bitcoin: BitcoinAsset {
+                genesis: *genesis,
+                script_template: *script_template,
+                principal_sats: terms
+                    .external_atoms
+                    .try_into()
+                    .map_err(|_| WalletError::Request)?,
+            },
+            native_asset: intent.asset,
+            principal_atoms: intent.principal,
+            fee_atoms: fee,
+            fee_ceiling_atoms: signed_fee.ceiling,
+            fee_payer: payer,
+            deadlines: checked.timing().clone(),
+            funding_before: checked.funding_before(),
+            reveal_before: checked.reveal_before().map_err(external_boundary_error)?,
+            cut,
+            destination: recipient.destination(),
+            recipient_root,
+            receiving_bundle: recipient.bundle_id(),
+            receiving_policy: recipient.policy_commitment(),
+            receiving_generation: recipient.generation(),
+            delivery_valid_until: delivery.valid_until,
+            native_escrow,
+            inputs,
+        };
+        if command.is_some() && self.admitted_native_swap_review != Some(review.consent_digest()?) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok((review, preimage))
+    }
+
+    fn selected_w21_protected_claim(&self, operation: &WorkflowOperation) -> bool {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            let ReleaseTarget::Local { selection, .. } = &self.config.release else {
+                return false;
+            };
+            self.has_native_swap_selection()
+                && !self.recovered_observation
+                && self.view.network_descriptor().swaps_s09_local()
+                && self
+                    .config
+                    .owner_directory
+                    .starts_with(cec_core::pndr_swaps_s09_binding::W21_S09_ROOT)
+                && selection.matches_genesis(self.services.genesis())
+                && operation
+                    .swap()
+                    .is_some_and(|swap| swap.branch == 2 && swap.reviewed_inputs.is_some())
+        }
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        {
+            let _ = operation;
+            false
+        }
+    }
+
+    /// Join the original Claim's retained plan and consumption lock to the
+    /// authenticated cut just selected by Continue. The RetainedReady stage
+    /// still owns the outbox, sealed-frame, archive and ESCAPE checks.
+    fn check_w21_protected_claim_at_cut(&mut self, operation: &WorkflowOperation) -> Result<()> {
+        let height = self.view.height();
+        let (state, block, time) = self
+            .view
+            .native_block_anchor_at(height)
+            .map_err(|_| WalletError::History)?;
+        if state != self.view.state_hash()
+            || block == [0; 32]
+            || time.is_none()
+            || time != self.view.consensus_time()
+            || operation.native_command != self.swap_native_command(&operation.command)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.wallet.pndr_context(&mut self.view)?;
+        let request = self
+            .wallet
+            .store
+            .pndr_send_request(&operation.native_command)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        self.wallet.store.pndr_check_swap_workflow(&request)?;
+        let plan = request.swap.as_ref().ok_or(WalletError::History)?;
+        let intent = self.wallet.store.intent_data(&operation.native_command)?;
+        let trade = self.wallet.store.check_swap_reservation(&intent, plan)?;
+        let (approved, _) = trade.restore(
+            &crate::swap_owner::native_context(&self.view)?,
+            self.wallet.nam_owner()?.bytes(),
+        )?;
+        if trade.s09_origin.is_none()
+            || trade.role != cec_swap_core::nam_terms::Role::ExternalContributor
+            || approved.intent().asset != cec_nam::note::NATIVE
+            || !Self::bitcoin_trade(&trade)?
+            || self
+                .view
+                .spend(&trade.consumption)
+                .map_err(|_| WalletError::History)?
+                .is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.wallet.store.check_joint_selection(self.view.selection_hash())
+    }
+
     fn swap_command(&mut self, operation: crate::swap_owner::Command) -> Result<RuntimeResponse> {
         use crate::swap_owner::Command as Swap;
         if !operation.valid()
@@ -7364,6 +8104,21 @@ impl PndrOwnerBackend {
         {
             return Err(WalletError::Network);
         }
+        let selected = self.has_native_swap_selection();
+        if self.config.owner_directory.starts_with(cec_core::pndr_swaps_s09_binding::W21_S09_ROOT)
+            && !selected
+            && !matches!(&operation, Swap::Offer { .. } | Swap::Status { .. })
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let _selection_lease = if selected && matches!(&operation,
+            Swap::Approve { .. } | Swap::Fund { .. } | Swap::ProtectiveClaim { .. }
+                | Swap::Refund { .. } | Swap::ImportEscrow { .. } | Swap::Continue { .. })
+        {
+            Some(self.lease_bitcoin_selection()?.ok_or(WalletError::RecoveryGuarded)?)
+        } else {
+            None
+        };
         if self.view.network_descriptor().native_swap_admission()
             && matches!(
                 &operation,
@@ -7412,6 +8167,8 @@ impl PndrOwnerBackend {
                 Swap::Approve { .. }
                     | Swap::ImportEscrow { .. }
                     | Swap::Status { .. }
+                    | Swap::Timeline { .. }
+                    | Swap::NativeOriginal { .. }
                     | Swap::Continue { .. }
             )
         {
@@ -7506,6 +8263,16 @@ impl PndrOwnerBackend {
                 trade_id_hex,
                 operation,
             } => self.external_swap_command(full_id(&trade_id_hex)?, operation),
+            Swap::Timeline { trade_id_hex } => self.read_swap_timeline(full_id(&trade_id_hex)?),
+            Swap::NativeOriginal { command_id, request_sha256_hex } => {
+                self.read_native_swap_original(command_id, request_sha256_hex)
+            }
+            Swap::ReviewNativeAction { request } => {
+                let (review, _) = self.check_native_swap_action(request, None)?;
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.swap = Some(serde_json::to_value(review).map_err(|_| WalletError::Artifact)?);
+                Ok(response)
+            }
             Swap::Status { trade_id_hex } => {
                 let mut response = RuntimeResponse::new(ResponseStatus::Observed);
                 if let Some(id) = trade_id_hex {
@@ -7559,6 +8326,9 @@ impl PndrOwnerBackend {
                     self.services.trusted_now()?,
                 )?;
                 self.wallet.store.bind_s09_approval(&mut approval)?;
+                if selected && (approval.s09_origin.is_none() || bitcoin.is_none()) {
+                    return Err(WalletError::RecoveryGuarded);
+                }
                 if let Some((selection, scopes)) = bitcoin {
                     self.wallet
                         .store
@@ -7582,56 +8352,66 @@ impl PndrOwnerBackend {
             } => {
                 let command = local(&command_id)?;
                 self.check_payment_lane(command)?;
-                let native_command = cec_nam::digest(
-                    b"CEC/SWAP/owner-command/v1",
-                    &[
-                        &self.contact.context.network,
-                        &self.contact.context.genesis,
-                        &self.contact.own_root,
-                        &command,
-                    ],
-                );
-                let approval = self
-                    .wallet
-                    .store
-                    .swap_approval(&full_id(&approval_id_hex)?)?;
-                let signed = cec_swap_core::nam_terms::SignedTerms::from_canonical(
-                    &cec_api::decode(&approval.agreement, 32768)
-                        .map_err(|_| WalletError::History)?,
-                )
-                .map_err(|_| WalletError::History)?;
-                if let Some((selection, scopes)) =
-                    self.check_bitcoin_approval(&signed, approval.role)?
-                {
-                    self.wallet
-                        .store
-                        .require_bitcoin_approval(&approval, selection, &scopes)?;
+                let native_command = self.swap_native_command(&command);
+                let claimant_root = full_id(&claimant_root_hex)?;
+                let approval = self.wallet.store.swap_approval(&full_id(&approval_id_hex)?)?;
+                let fresh = self.wallet.store.pndr_workflow_operation(&command)?.is_none();
+                let native_selection = self.has_native_swap_selection();
+                if native_selection && approval.s09_origin.is_none() {
+                    return Err(WalletError::RecoveryGuarded);
                 }
-                if self
-                    .wallet
-                    .store
-                    .pndr_workflow_operation(&command)?
-                    .is_none()
-                {
-                    let actual = crate::swap_owner::native_context(&self.view)?;
-                    let checked = approval.restore(&actual, self.wallet.nam_owner()?.bytes())?;
-                    checked
-                        .check_new_funding(checked.intent(), self.services.trusted_now()?)
-                        .map_err(|_| WalletError::RecoveryGuarded)?;
-                }
-                let trade = self
-                    .wallet
-                    .store
-                    .funding_swap_trade(native_command, &approval)?;
-                self.wallet.refresh_view(&mut self.view)?;
+                let reviewed_inputs = if native_selection && fresh {
+                    crate::check_wallet_admission(
+                        admission,
+                        self.view.network_descriptor(),
+                        &cec_nam::operation::Kind::Swap { statement: Vec::new() },
+                    )?;
+                    let (review, _) = self.check_native_swap_action(
+                        crate::native_swap_action_review::Request::Fund {
+                            approval: approval.id,
+                            claimant_root,
+                            fee,
+                        },
+                        Some(command),
+                    )?;
+                    Some(review.inputs.commitment)
+                } else {
+                    let signed = cec_swap_core::nam_terms::SignedTerms::from_canonical(
+                        &cec_api::decode(&approval.agreement, 32768)
+                            .map_err(|_| WalletError::History)?,
+                    )
+                    .map_err(|_| WalletError::History)?;
+                    if let Some((selection, scopes)) =
+                        self.check_bitcoin_approval(&signed, approval.role)?
+                    {
+                        self.wallet.store.require_bitcoin_approval(&approval, selection, &scopes)?;
+                    }
+                    if fresh {
+                        let actual = crate::swap_owner::native_context(&self.view)?;
+                        let checked = approval.restore(&actual, self.wallet.nam_owner()?.bytes())?;
+                        checked.check_new_funding(checked.intent(), self.services.trusted_now()?)
+                            .map_err(external_boundary_error)?;
+                    }
+                    None
+                };
+                let (trade, funding) = if reviewed_inputs.is_some() {
+                    let funding = self.wallet.store.prepare_new_swap_funding(native_command, &approval)?;
+                    (funding.trade().id, Some(funding))
+                } else {
+                    let trade = self.wallet.store.funding_swap_trade(native_command, &approval)?;
+                    self.wallet.refresh_view(&mut self.view)?;
+                    (trade.id, None)
+                };
                 self.accept_swap(
                     command_id,
-                    trade.id,
+                    trade,
                     1,
                     fee,
                     None,
-                    full_id(&claimant_root_hex)?,
+                    claimant_root,
                     admission,
+                    reviewed_inputs,
+                    funding.as_ref(),
                 )
             }
             Swap::Claim {
@@ -7642,6 +8422,9 @@ impl PndrOwnerBackend {
                 preimage_hex,
                 native_only_test,
             } => {
+                if self.has_native_swap_selection() {
+                    return Err(WalletError::RecoveryGuarded);
+                }
                 let trade_id = full_id(&trade_id_hex)?;
                 let preimage = full_id(&preimage_hex)?;
                 if self.view.network_descriptor().swaps_s05_local()
@@ -7669,6 +8452,8 @@ impl PndrOwnerBackend {
                     Some(preimage),
                     self.contact.own_root,
                     admission,
+                    None,
+                    None,
                 )
             }
             Swap::ProtectiveClaim {
@@ -7687,8 +8472,22 @@ impl PndrOwnerBackend {
                     return Err(WalletError::Network);
                 }
                 let trade_id = full_id(&trade_id_hex)?;
-                let trade = self.wallet.store.swap_trade(&trade_id)?;
-                let preimage = self.observed_external_preimage(&trade)?;
+                let (preimage, reviewed_inputs) = if self.has_native_swap_selection() {
+                    let command = local(&command_id)?;
+                    if let Some(original) = self.wallet.store.pndr_workflow_operation(&command)? {
+                        let swap = original.swap().ok_or(WalletError::RecoveryGuarded)?;
+                        (swap.preimage.ok_or(WalletError::RecoveryGuarded)?, swap.reviewed_inputs)
+                    } else {
+                        let (review, preimage) = self.check_native_swap_action(
+                            crate::native_swap_action_review::Request::Claim { trade: trade_id, fee },
+                            Some(command),
+                        )?;
+                        (*preimage.ok_or(WalletError::RecoveryGuarded)?, Some(review.inputs.commitment))
+                    }
+                } else {
+                    let trade = self.wallet.store.swap_trade(&trade_id)?;
+                    (self.observed_external_preimage(&trade)?, None)
+                };
                 self.accept_swap(
                     command_id,
                     trade_id,
@@ -7697,6 +8496,8 @@ impl PndrOwnerBackend {
                     Some(preimage),
                     self.contact.own_root,
                     admission,
+                    reviewed_inputs,
+                    None,
                 )
             }
             Swap::Refund {
@@ -7704,15 +8505,21 @@ impl PndrOwnerBackend {
                 command_id,
                 trade_id_hex,
                 fee,
-            } => self.accept_swap(
-                command_id,
-                full_id(&trade_id_hex)?,
-                3,
-                fee,
-                None,
-                self.contact.own_root,
-                admission,
-            ),
+            } => {
+                let trade = full_id(&trade_id_hex)?;
+                let mut reviewed_inputs = None;
+                if self.has_native_swap_selection() {
+                    let command = local(&command_id)?;
+                    if self.wallet.store.pndr_workflow_operation(&command)?.is_none() {
+                        let (review, _) = self.check_native_swap_action(
+                            crate::native_swap_action_review::Request::Refund { trade, fee },
+                            Some(command),
+                        )?;
+                        reviewed_inputs = Some(review.inputs.commitment);
+                    }
+                }
+                self.accept_swap(command_id, trade, 3, fee, None, self.contact.own_root, admission, reviewed_inputs, None)
+            }
             Swap::Continue { command_id } => {
                 if self.policy.paused {
                     return Err(WalletError::Busy);
@@ -7721,14 +8528,34 @@ impl PndrOwnerBackend {
                 let operation =
                     self.contact
                         .continue_operation(&mut self.wallet, &self.view, &command_id)?;
-                if operation.swap().is_none() {
-                    return Err(WalletError::Request);
+                let swap = operation.swap().ok_or(WalletError::Request)?;
+                let command = operation.native_command;
+                let now = self.services.trusted_now()?;
+                if selected && self.wallet.store.pndr_send_request(&command)?.is_none() {
+                    // A lost Accepted reply can precede proof preparation.
+                    // Only the exact retained workflow can resume this stage.
+                    if self.wallet.pndr_owner_proof_dispatched(command)?
+                        || self.wallet.store.pndr_outbox(&command)?.is_some()
+                        || swap.reviewed_inputs.is_none()
+                    {
+                        return Err(WalletError::RecoveryGuarded);
+                    }
+                    let trade = self.wallet.store.swap_trade(&swap.trade)?;
+                    let (approved, _) = trade.restore(
+                        &crate::swap_owner::native_context(&self.view)?,
+                        self.wallet.nam_owner()?.bytes(),
+                    )?;
+                    match swap.branch {
+                        1 => approved.check_new_funding(approved.intent(), now)
+                            .map_err(external_boundary_error)?,
+                        2 => approved.check_new_reveal(approved.intent(), now)
+                            .map_err(external_boundary_error)?,
+                        3 => (),
+                        _ => return Err(WalletError::History),
+                    }
+                } else {
+                    self.wallet.pndr_claim_reveal_deadline(&self.view, command, now)?;
                 }
-                self.wallet.pndr_claim_reveal_deadline(
-                    &self.view,
-                    operation.native_command,
-                    self.services.trusted_now()?,
-                )?;
                 let has_outbox = self
                     .wallet
                     .store
@@ -7795,10 +8622,37 @@ impl PndrOwnerBackend {
                         .store
                         .pndr_workflow_initial_protection(&operation.native_command)?
                     {
-                        let mut response =
-                            self.swap_response(ResponseStatus::Deferred, &operation)?;
-                        response.error_code = Some(ResponseCode::AuthorityGuarded);
-                        return Ok(response);
+                        if !self.selected_w21_protected_claim(&operation) {
+                            let mut response =
+                                self.swap_response(ResponseStatus::Deferred, &operation)?;
+                            response.error_code = Some(ResponseCode::AuthorityGuarded);
+                            return Ok(response);
+                        }
+                        if self
+                            .wallet
+                            .store
+                            .pndr_submission_acknowledgment(&command, Some(&outbox))?
+                            .is_some()
+                        {
+                            // The independently fresh cut did not contain the
+                            // candidate. Its exact admission ACK still makes
+                            // another node offer unnecessary.
+                            if self
+                                .pending
+                                .as_ref()
+                                .is_some_and(|p| p.operation.command == operation.command)
+                            {
+                                self.pending = None;
+                            }
+                            return self.swap_response(ResponseStatus::Observed, &operation);
+                        }
+                        self.check_w21_protected_claim_at_cut(&operation)?;
+                        // No ACK still leaves exposure unknown. The exact
+                        // retained candidate is the only selected work here.
+                        // RetainedReady performs a fresh protection/ESCAPE
+                        // join before the normal guarded write.
+                        #[cfg(test)]
+                        eprintln!("W21_S09_PROTECTED_CLAIM_CONTINUE stage=EXACT_SIGNED_ORIGINAL");
                     }
                     let plan = operation.swap().ok_or(WalletError::Artifact)?;
                     if plan.branch == 1 {
@@ -8040,6 +8894,13 @@ impl PndrOwnerBackend {
         if pending.operation.native_command != refreshed.command() {
             return Err(WalletError::RecoveryGuarded);
         }
+        // The refresh worker released its selection lease before returning.
+        // Hold the current managed selection across ESCAPE and submission.
+        let _native_swap_selection = self
+            .native_swap_work_authority(operation.native_command)
+            .map(|gate| gate.lease_selected_native_swap())
+            .transpose()
+            .map_err(|_| WalletError::RecoveryGuarded)?;
         let native = pending.native.clone().ok_or(WalletError::RecoveryGuarded)?;
         match &self.config.release {
             #[cfg(feature = "pndr-local-network-candidate")]
@@ -8240,6 +9101,14 @@ impl PndrOwnerBackend {
         self.chain_work_epoch = Some(chain.epoch);
         Ok(())
     }
+    fn native_swap_work_authority(&self, id: Id) -> Option<Arc<crate::interactive_authority::InteractiveAuthority>> {
+        self.authority.as_ref().filter(|gate| {
+            gate.has_native_swap_selection() && self.pending.as_ref().is_some_and(|pending| {
+                pending.operation.native_command == id && pending.operation.swap().is_some()
+            })
+        }).cloned()
+    }
+
     fn guard_selected_work(
         &mut self,
         job: WorkJob<OwnerProofJob, OwnerNetworkJob>,
@@ -8263,6 +9132,22 @@ impl PndrOwnerBackend {
             }
         } else {
             job
+        };
+        let job_id = match &job {
+            WorkJob::Proof { ticket, .. } | WorkJob::Network { ticket, .. } => ticket.id,
+        };
+        let job = match self.native_swap_work_authority(job_id) {
+            Some(gate) => match job {
+                WorkJob::Proof { ticket, job } => WorkJob::Proof {
+                    ticket,
+                    job: OwnerProofJob::NativeSwapSelected { gate, job: Box::new(job) },
+                },
+                WorkJob::Network { ticket, job } => WorkJob::Network {
+                    ticket,
+                    job: OwnerNetworkJob::NativeSwapSelected { gate, job: Box::new(job) },
+                },
+            },
+            None => job,
         };
         let Some(chain) = chain else {
             return Ok(Some(job));
@@ -9192,7 +10077,7 @@ impl Backend for PndrOwnerBackend {
         }
         // Refresh above may wait on the selected CURRENT service. Consume exact
         // authority only after it returns, immediately before real admission.
-        if !(self.view.network_descriptor().native_swap_admission()
+        let native_dispatch_admits = self.view.network_descriptor().native_swap_admission()
             && matches!(
                 &request.command,
                 TypedRuntimeCommand::Swap {
@@ -9201,14 +10086,17 @@ impl Backend for PndrOwnerBackend {
                         | crate::swap_owner::Command::Refund { .. }
                         | crate::swap_owner::Command::Continue { .. }
                 }
-            ))
-            && self.authority.as_ref().is_some_and(|gate| {
-                gate.admit_runtime(self.authorization.as_ref(), &request.command)
-                    .is_err()
-            })
-        {
-            return Ok(RuntimeResponse::refused(ResponseCode::AuthorityGuarded));
-        }
+            );
+        let admitted_native_swap_review = match self.authority.as_ref() {
+            Some(gate) if !native_dispatch_admits => match gate.admit_runtime_with_native_swap_review(
+                self.authorization.as_ref(),
+                &request.command,
+            ) {
+                Ok(review) => review,
+                Err(_) => return Ok(RuntimeResponse::refused(ResponseCode::AuthorityGuarded)),
+            },
+            _ => None,
+        };
         if self.current_chain_selected()
             && matches!(
                 crate::interactive_authority::classify(&request.command),
@@ -9226,7 +10114,9 @@ impl Backend for PndrOwnerBackend {
                 operation: Command::CreateFixedRequest { .. }
             }
         );
+        self.admitted_native_swap_review = admitted_native_swap_review;
         let result = self.commands(request.command);
+        self.admitted_native_swap_review = None;
         if recovery_targeted && result.is_err() {
             // A refused attempt on the authorized command also exhausts the
             // process-local permit. Queries and unrelated refusals do not run it.
@@ -9325,6 +10215,15 @@ impl Backend for PndrOwnerBackend {
         if self.authority.as_ref().is_some_and(|gate| !gate.active()) {
             return Ok(None);
         }
+        let _native_swap_selection = match self.pending.as_ref().and_then(|pending| {
+            self.native_swap_work_authority(pending.operation.native_command)
+        }) {
+            Some(gate) => match gate.lease_selected_native_swap() {
+                Ok(lease) => Some(lease),
+                Err(_) => return Ok(None),
+            },
+            None => None,
+        };
         if self.recovered_observation {
             let Some(original) = self.recovered_original else {
                 return Ok(None);
@@ -10028,6 +10927,10 @@ impl Backend for PndrOwnerBackend {
     }
     fn prove(job: Self::ProofJob) -> std::result::Result<Self::ProofResult, WorkerError> {
         match job {
+            OwnerProofJob::NativeSwapSelected { gate, job } => {
+                let _selection = gate.lease_selected_native_swap().map_err(|_| WorkerError::Failed)?;
+                Self::prove(*job)
+            }
             OwnerProofJob::Guarded { chain, job } => {
                 chain.check().map_err(|_| WorkerError::Failed)?;
                 Self::prove(*job)
@@ -10050,6 +10953,10 @@ impl Backend for PndrOwnerBackend {
         match job {
             OwnerNetworkJob::SelectedS18Deadline { deadline, job } => {
                 selected_s18_network_deadline(deadline, || Self::network(*job))
+            }
+            OwnerNetworkJob::NativeSwapSelected { gate, job } => {
+                let _selection = gate.lease_selected_native_swap().map_err(|_| WorkerError::Failed)?;
+                Self::network(*job)
             }
             OwnerNetworkJob::Guarded { chain, job } => {
                 chain.check().map_err(|_| WorkerError::Failed)?;

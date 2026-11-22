@@ -3431,6 +3431,31 @@ impl SelectedOwner {
             config, self, deadline, authority,
         )
     }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn start_managed_swap(
+        &self,
+        config: crate::pndr_owner_runtime::OwnerRuntimeConfig,
+        deadline: Instant,
+        authority: std::sync::Arc<crate::interactive_authority::InteractiveAuthority>,
+        bitcoin: crate::pndr_owner_runtime::SelectedBitcoinRuntime,
+        ready: Option<crate::pndr_owner_runtime::NativeReadyHook>,
+    ) -> crate::pndr_owner_runtime::Result<crate::pndr_owner_runtime::OwnerRuntimeHandle> {
+        use crate::pndr_owner_runtime::{Error, OwnerRuntimeHandle};
+        if self.restored.is_some() {
+            return Err(Error::Configuration);
+        }
+        bitcoin
+            .check_custody(
+                self.directory(),
+                self.vault_id,
+                self.public_owner().map_err(|_| Error::Configuration)?,
+            )
+            .map_err(|_| Error::Configuration)?;
+        self.check_saved_recovery()
+            .map_err(|_| Error::PrivateState)?;
+        OwnerRuntimeHandle::start_protected_swap(config, self, deadline, authority, bitcoin, ready)
+    }
+
     pub(crate) fn start_managed_with_native_ready(
         &self,
         config: crate::pndr_owner_runtime::OwnerRuntimeConfig,

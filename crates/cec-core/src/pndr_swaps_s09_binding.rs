@@ -1,6 +1,6 @@
 //! Exact fresh S09 offer/bootstrap owner selection. The buyer is independent of
 //! all four validator beneficiaries; this binding never supplies effect authority.
-pub use crate::pndr_s28_grant::SWAPS_S09_ROOTS as ROOTS;
+pub use crate::pndr_s28_grant::{SWAPS_S09_ROOTS as ROOTS, W21_S09_ROOT};
 use crate::{Error, Result, pndr_p6_binding};
 pub use pndr_p6_binding::{Binding, Owner, Worker};
 use serde_json::Value;
@@ -12,7 +12,9 @@ pub fn abi(role: &str) -> Option<&'static str> {
     crate::pndr_swaps_s07_binding::abi(role)
 }
 pub fn is_fixture_root(root: &Path) -> bool {
-    root.as_os_str() == Path::new(RUN_ROOT).as_os_str()
+    ROOTS
+        .iter()
+        .any(|selected| root.as_os_str() == Path::new(selected).as_os_str())
 }
 pub fn validator_keys(value: &Value) -> Result<[[u8; 32]; 4]> {
     let values = value["validator_keys_hex"]
@@ -37,6 +39,18 @@ pub fn validator_keys(value: &Value) -> Result<[[u8; 32]; 4]> {
     keys.try_into().map_err(|_| Error::Malformed)
 }
 pub fn verify(value: &Value) -> Result<Binding> {
+    let first_owner = value["owners"]
+        .as_array()
+        .and_then(|owners| owners.first())
+        .and_then(|owner| owner["owner_root"].as_str())
+        .ok_or(Error::Malformed)?;
+    let root = ROOTS
+        .into_iter()
+        .find(|root| {
+            Path::new(first_owner).as_os_str()
+                == Path::new(root).join("w/p/account").as_os_str()
+        })
+        .ok_or(Error::InvalidAuthorization)?;
     let validators = validator_keys(value)?;
     let mut original = value.clone();
     original
@@ -52,7 +66,7 @@ pub fn verify(value: &Value) -> Result<Binding> {
         pndr_p6_binding::verify_worker(&escrow, abi("escrow").ok_or(Error::InvalidAuthorization)?)?;
     let mut binding = pndr_p6_binding::verify_for_capacity(
         &original,
-        RUN_ROOT,
+        root,
         &[
             ("alice", "p/account", "p"),
             ("bob", "q/account", "q"),
@@ -81,12 +95,19 @@ mod tests {
     fn fresh_s09_buyer_root_capacity_and_artifacts_are_exact() {
         let value = selected(RUN_ROOT);
         assert_eq!(verify(&value).unwrap().workers.len(), 8);
+        let wallet_route = selected(W21_S09_ROOT);
+        assert_eq!(verify(&wallet_route).unwrap().workers.len(), 8);
+        let mut crossed = wallet_route;
+        crossed["owners"][1]["endpoint_root"] = json!(format!("{RUN_ROOT}/q"));
+        assert!(verify(&crossed).is_err());
         assert!(crate::pndr_swaps_s07_binding::verify(&value).is_err());
         assert!(crate::pndr_swaps_s08_binding::verify(&value).is_err());
         for root in [
             format!("{RUN_ROOT}/."),
             format!("{RUN_ROOT}/"),
             RUN_ROOT.replace("/r1", "/r2"),
+            W21_S09_ROOT.replace("/s09-v1", "/s09-v2"),
+            format!("{W21_S09_ROOT}/."),
             crate::pndr_swaps_s07_binding::RUN_ROOT.into(),
             crate::pndr_swaps_s08_binding::RUN_ROOT.into(),
         ] {

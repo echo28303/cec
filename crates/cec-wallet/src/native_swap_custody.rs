@@ -34,7 +34,7 @@ mod tests;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-pub(crate) const RECORD: &str = "external-swap-custody-v1";
+pub(crate) const RECORD: &str = crate::wallet_store::swap_owner_store::PROTECTED_EXTERNAL_SWAP_RECORD;
 const ACCOUNT_BYTES: usize = 8192;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +107,147 @@ struct AccountRecord {
     evm_key: Id,
 }
 
+/// Independently installed W21 local policy, including the exact disposable
+/// funding candidate already available to these two selected participants.
+#[cfg(feature = "pndr-local-network-candidate")]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SelectedBitcoinPolicy {
+    pub(crate) policy: cec_swap_btc::nam::SelectedLocalPolicy,
+    pub(crate) funding_input: cec_swap_btc::bitcoin::OutPoint,
+    pub(crate) funding_fee_sats: u64,
+}
+
+/// One resident's authenticated original Bitcoin custody and independently
+/// selected local execution policy. The actor only opens the key for an owning
+/// command and the capability dies with the managed runtime.
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) struct SelectedBitcoinRuntime {
+    records: SelectedRecordKey,
+    revision: Id,
+    source: Id,
+    owner: Id,
+    account: ExternalAccountIdentity,
+    native: cec_swap_core::nam_terms::NativeContext,
+    role: cec_swap_core::nam_terms::Role,
+    selected: SelectedBitcoinPolicy,
+    policy_pin: crate::pndr_owner_runtime::PinnedFile,
+    selection: Id,
+    lease_selection: Arc<dyn Fn() -> Result<std::fs::File> + Send + Sync>,
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+impl SelectedBitcoinRuntime {
+    pub(crate) fn check_custody(&self, owner_directory: &Path, vault: Id, owner: Id) -> Result<()> {
+        require(
+            owner_directory.parent() == Some(self.records.root())
+                && self.records.vault_id() == vault
+                && self.owner == owner,
+        )
+    }
+
+    pub(crate) fn check_runtime(
+        &self,
+        descriptor: &cec_ledger::descriptor::NetworkDescriptor,
+        owner_directory: &Path,
+    ) -> Result<()> {
+        use cec_core::pndr_swaps_s09_binding as binding;
+        let root = Path::new(binding::W21_S09_ROOT);
+        require(
+            descriptor.swaps_s09_local()
+                && owner_directory.starts_with(root)
+                && self.policy_pin.path.as_os_str()
+                    == root.join("w21-s09-bitcoin-policy.json").as_os_str()
+                && self.selected.policy.datadir.as_os_str() == root.join("core/data").as_os_str()
+                && crate::swap_owner::native_context_for_descriptor(descriptor)? == self.native,
+        )?;
+        let authorization = descriptor
+            .local_pndr_authorization()
+            .filter(|permit| {
+                descriptor.network_admission_allowed()
+                    && permit.manifest()["schema_version"] == binding::AUTHORIZATION_SCHEMA
+            })
+            .ok_or(WalletError::Network)?;
+        let selected = binding::verify(&authorization.manifest()["pndr_binding"])
+            .map_err(|_| WalletError::Network)?;
+        require(
+            selected
+                .owners
+                .iter()
+                .any(|owner| owner.owner_root == owner_directory && owner.owner_key == self.owner),
+        )
+    }
+
+    pub(crate) fn policy(&self) -> &cec_swap_btc::nam::SelectedLocalPolicy {
+        &self.selected.policy
+    }
+
+    pub(crate) fn funding_candidate(&self) -> (cec_swap_btc::bitcoin::OutPoint, u64) {
+        (self.selected.funding_input, self.selected.funding_fee_sats)
+    }
+
+    pub(crate) fn policy_path(&self) -> &Path {
+        &self.policy_pin.path
+    }
+
+    pub(crate) fn selection(&self) -> Id {
+        self.selection
+    }
+
+    pub(crate) fn custody_path(&self) -> PathBuf {
+        self.records.root().join(RECORD)
+    }
+
+    pub(crate) fn lease(&self) -> Result<(std::fs::File, std::fs::File)> {
+        let current = crate::protected_setup::current_read_lease(self.records.root())?;
+        let selection = (self.lease_selection)()?;
+        self.policy_pin.private_bytes(32768).map_err(refused)?;
+        Ok((current, selection))
+    }
+
+    pub(crate) fn check_terms(
+        &self,
+        terms: &cec_swap_core::nam_terms::Terms,
+        role: cec_swap_core::nam_terms::Role,
+    ) -> Result<()> {
+        use cec_swap_core::nam_terms::External;
+        let ExternalChain::BitcoinRegtest { genesis } = &self.account.chain else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        require(
+            self.role == role
+                && self.native == terms.context
+                && matches!(&terms.external, External::Bitcoin { genesis: other, .. } if genesis == other),
+        )?;
+        self.selected.policy.check(terms).map_err(refused)
+    }
+
+    pub(crate) fn signer(&self) -> Result<cec_swap_btc::SoftwareSigner> {
+        let record = read_selected_record(&self.records, self.revision, self.source, self.owner)?;
+        let signer = record.bitcoin_signer()?;
+        require(
+            signer.identity(self.source, &record.request.bitcoin)? == self.account
+                && signer.bitcoin_public_key()?
+                    == bitcoin_role_key(&self.selected.policy, self.role),
+        )?;
+        cec_swap_btc::bitcoin::secp256k1::SecretKey::from_slice(signer.protected_bytes())
+            .map(cec_swap_btc::SoftwareSigner::new)
+            .map_err(refused)
+    }
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn bitcoin_role_key(
+    policy: &cec_swap_btc::nam::SelectedLocalPolicy,
+    role: cec_swap_core::nam_terms::Role,
+) -> cec_swap_btc::bitcoin::PublicKey {
+    use cec_swap_core::nam_terms::Role;
+    match role {
+        Role::NativeContributor => policy.escrow.claim_key,
+        Role::ExternalContributor => policy.escrow.refund_key,
+    }
+}
+
 impl Drop for AccountRecord {
     fn drop(&mut self) {
         self.bitcoin_key.zeroize();
@@ -158,11 +299,15 @@ impl AccountRecord {
         })
     }
 
-    fn signers(&self) -> Result<(ExternalSigner, ExternalSigner)> {
+    fn bitcoin_signer(&self) -> Result<ExternalSigner> {
         require(self.version == 1 && self.bitcoin_key != self.evm_key)?;
         self.request.validate()?;
+        ExternalSigner::from_bytes(Zeroizing::new(self.bitcoin_key))
+    }
+
+    fn signers(&self) -> Result<(ExternalSigner, ExternalSigner)> {
         Ok((
-            ExternalSigner::from_bytes(Zeroizing::new(self.bitcoin_key))?,
+            self.bitcoin_signer()?,
             ExternalSigner::from_bytes(Zeroizing::new(self.evm_key))?,
         ))
     }
@@ -200,11 +345,24 @@ fn load_record(
         require(!files::exists(&path)?)?;
         return Ok(None);
     };
+    Ok(Some((
+        anchor,
+        read_selected_record(&key, anchor, source, owner)?,
+    )))
+}
+
+fn read_selected_record(
+    key: &SelectedRecordKey,
+    revision: Id,
+    source: Id,
+    owner: Id,
+) -> Result<AccountRecord> {
+    let path = key.root().join(RECORD);
     let raw = files::read(&path, ACCOUNT_BYTES + OVERHEAD)?;
-    require(digest(&raw) == anchor)?;
-    let record = read_record(&key, &path, &raw)?;
+    require(digest(&raw) == revision)?;
+    let record = read_record(key, &path, &raw)?;
     require(record.request.source == source && record.request.owner == owner)?;
-    Ok(Some((anchor, record)))
+    Ok(record)
 }
 
 impl NativeWallet {
@@ -387,6 +545,74 @@ impl NativeWallet {
             .transpose()?;
         self.authority
             .publish_session(session, || result)
+            .map_err(refused)
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn selected_bitcoin_runtime(
+        &self,
+        session: &Session,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+        native: &cec_swap_core::nam_terms::NativeContext,
+        current: Credential<'_>,
+        policy_pin: &crate::pndr_owner_runtime::PinnedFile,
+        role: cec_swap_core::nam_terms::Role,
+    ) -> Result<SelectedBitcoinRuntime> {
+        require(matches!(current, Credential::Password { .. }))?;
+        crate::native_swap_quote::check_installed_context(native, account.context())
+            .map_err(refused)?;
+        let raw_policy = policy_pin.private_bytes(32768).map_err(refused)?;
+        let selected: SelectedBitcoinPolicy =
+            serde_json::from_slice(&raw_policy).map_err(refused)?;
+        let policy = &selected.policy;
+        require(
+            selected.funding_fee_sats != 0
+                && ![policy.claim_fee_reserve, policy.refund_fee_reserve]
+                    .contains(&selected.funding_input),
+        )?;
+        let token = network.token()?;
+        let (source, owner) = self.external_swap_source(session, network, &token, account)?;
+        let custody = self.open_external_swap_custody(current)?;
+        account.authenticate_external_swap_source(&custody)?;
+        let lease_selection = network.original_protection_lease(&token)?;
+        let _selection = lease_selection()?;
+        let records = custody.external_swap_record_key(source)?;
+        let revision = custody
+            .external_swap_anchor()?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let record = read_selected_record(&records, revision, source, owner)?;
+        let signer = record.bitcoin_signer()?;
+        let identity = signer.identity(source, &record.request.bitcoin)?;
+        require(signer.bitcoin_public_key()? == bitcoin_role_key(policy, role))?;
+        let policy_digest = digest(&raw_policy);
+        let scope = encode(&(native, role, &policy_pin.path, &selected))?;
+        let selection = cec_nam::digest(
+            b"CEC/W21/S09/bitcoin-runtime/v1",
+            &[
+                &self.vault_id,
+                &source,
+                &owner,
+                &revision,
+                &identity.id,
+                &policy_digest,
+                &scope,
+            ],
+        );
+        self.authority
+            .publish_session(session, || SelectedBitcoinRuntime {
+                records,
+                revision,
+                source,
+                owner,
+                account: identity,
+                native: native.clone(),
+                role,
+                selected,
+                policy_pin: policy_pin.clone(),
+                selection,
+                lease_selection,
+            })
             .map_err(refused)
     }
 

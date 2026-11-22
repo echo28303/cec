@@ -997,6 +997,19 @@ fn initial_s09_handshake_blocks(
     engine_genesis: &Path,
     height: u64,
 ) -> Result<Option<std::path::PathBuf>, ReplayError> {
+    if selected && height == 1 {
+        let root = engine_genesis
+            .parent()
+            .and_then(Path::parent)
+            .ok_or(ReplayError::Evidence)?;
+        if root.as_os_str() == Path::new(cec_core::pndr_swaps_s09_binding::W21_S09_ROOT).as_os_str()
+            && engine_genesis.as_os_str() == root.join("native/engine-genesis.json").as_os_str()
+        {
+            // Only the stopped legacy attempt uses its retained handshake
+            // capture. The new wallet fixture obtains H1 from the normal RPC.
+            return Ok(None);
+        }
+    }
     initial_handshake_blocks(
         selected,
         engine_genesis,

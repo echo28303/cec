@@ -94,6 +94,16 @@ pub enum Command {
     Status {
         trade_id_hex: Option<String>,
     },
+    Timeline {
+        trade_id_hex: String,
+    },
+    NativeOriginal {
+        command_id: String,
+        request_sha256_hex: String,
+    },
+    ReviewNativeAction {
+        request: crate::native_swap_action_review::Request,
+    },
 }
 impl Command {
     pub(crate) fn command_id(&self) -> Option<&str> {
@@ -102,6 +112,7 @@ impl Command {
             | Self::Claim { command_id, .. }
             | Self::ProtectiveClaim { command_id, .. }
             | Self::Refund { command_id, .. }
+            | Self::NativeOriginal { command_id, .. }
             | Self::Continue { command_id } => Some(command_id),
             _ => None,
         }
@@ -197,8 +208,14 @@ impl Command {
             Self::MonitorPublicKnowledge { trade_id_hex }
             | Self::MonitorSet { trade_id_hex, .. }
             | Self::MonitorTick { trade_id_hex }
-            | Self::MonitorStatus { trade_id_hex } => hex_id(trade_id_hex, 64),
+            | Self::MonitorStatus { trade_id_hex }
+            | Self::Timeline { trade_id_hex } => hex_id(trade_id_hex, 64),
             Self::Status { trade_id_hex } => trade_id_hex.as_ref().is_none_or(|s| hex_id(s, 64)),
+            Self::NativeOriginal {
+                command_id,
+                request_sha256_hex,
+            } => hex_id(command_id, 32) && hex_id(request_sha256_hex, 64),
+            Self::ReviewNativeAction { request } => request.valid(),
         }
     }
 }
@@ -354,6 +371,8 @@ pub(crate) struct SwapApproval {
     pub fee: u64,
     pub preimage: Option<Id>,
     pub delivery: crate::pndr_api::Quote,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_inputs: Option<Id>,
 }
 impl SwapApproval {
     pub(crate) fn valid(&self) -> bool {
@@ -365,6 +384,7 @@ impl SwapApproval {
             && self.delivery.valid()
             && self.delivery.fee == self.fee
             && self.delivery.legs.len() == 1
+            && self.reviewed_inputs.is_none_or(|commitment| commitment != [0; 32])
     }
 }
 /// These expectations come from the selected descriptor, already bound to
@@ -678,7 +698,8 @@ pub(crate) fn dispatch_native(
         _ => return Err(WalletError::Request),
     };
     confirm_swap(
-        wallet, view, contact, command_id, trade, branch, fee, preimage, root, admission, now,
+        wallet, view, contact, command_id, trade, branch, fee, preimage, root, admission,
+        None, None, now,
     )
 }
 
@@ -728,6 +749,8 @@ pub(crate) fn confirm_swap(
     preimage: Option<Id>,
     recipient_root: Id,
     admission: Option<crate::WalletAdmissionPolicy>,
+    reviewed_inputs: Option<Id>,
+    funding: Option<&crate::wallet_store::swap_owner_store::PreparedSwapFunding>,
     now: u64,
 ) -> Result<crate::wallet_store::pndr_workflow_store::WorkflowOperation> {
     crate::check_wallet_admission(
@@ -740,11 +763,13 @@ pub(crate) fn confirm_swap(
     let command = local_id(command_id)?;
     if let Some(old) = wallet.store.pndr_workflow_operation(&command)? {
         let s = old.swap().ok_or(WalletError::Request)?;
-        if s.trade != trade
+        if funding.is_some()
+            || s.trade != trade
             || s.branch != branch
             || s.fee != fee
             || s.preimage != preimage
             || s.admission != admission
+            || reviewed_inputs.is_some() && s.reviewed_inputs != reviewed_inputs
             || s.delivery.legs.first().map(|l| l.payment.root_hex.as_str())
                 != Some(hex::encode(recipient_root).as_str())
         {
@@ -752,10 +777,47 @@ pub(crate) fn confirm_swap(
         }
         return Ok(old);
     }
-    let retained = wallet.store.swap_trade(&trade)?;
+    let retained = if let Some(funding) = funding {
+        if branch != 1 || funding.trade().id != trade {
+            return Err(WalletError::Request);
+        }
+        funding.trade().clone()
+    } else {
+        wallet.store.swap_trade(&trade)?
+    };
     let (approval, _) = retained.restore(&native_context(view)?, wallet.nam_owner()?.bytes())?;
     let native = approval.intent();
-    let (mut delivery, recipients, _) = contact.delivery_with_policies(
+    let (mut delivery, _) = checked_swap_delivery(
+        wallet, view, contact, native, branch == 3, fee, recipient_root, now,
+    )?;
+    delivery.admission = admission;
+    delivery.quote_id = crate::pndr_contact_runtime::digest_quote(&delivery)?;
+    let approval = SwapApproval {
+        admission,
+        trade,
+        branch,
+        fee,
+        preimage,
+        delivery,
+        reviewed_inputs,
+    };
+    Ok(wallet
+        .store
+        .pndr_workflow_confirm_swap(command, &approval, native_command_id(contact, &command), funding)?
+        .0)
+}
+
+pub(crate) fn checked_swap_delivery(
+    wallet: &mut crate::wallet_v2::WalletV2,
+    view: &VerifiedIncremental,
+    contact: &crate::pndr_contact_runtime::ContactRuntime,
+    native: &cec_nam::swap::NativeIntent,
+    refund: bool,
+    fee: u64,
+    recipient_root: Id,
+    now: u64,
+) -> Result<(crate::pndr_api::Quote, crate::pndr_send_contact::CheckedReceivingPolicy)> {
+    let (delivery, mut recipients, sender) = contact.delivery_with_policies(
         wallet,
         view,
         &[crate::pndr_api::PaymentLeg {
@@ -769,8 +831,10 @@ pub(crate) fn confirm_swap(
         now,
         false,
     )?;
-    if recipients[0].destination()
-        != if branch == 3 {
+    let recipient = recipients.pop().ok_or(WalletError::Artifact)?;
+    if sender.destination() != wallet.nam_owner()?.bytes()
+        || recipient.destination()
+        != if refund {
             native.refund_owner.bytes()
         } else {
             native.claim_owner.bytes()
@@ -778,18 +842,5 @@ pub(crate) fn confirm_swap(
     {
         return Err(WalletError::Request);
     }
-    delivery.admission = admission;
-    delivery.quote_id = crate::pndr_contact_runtime::digest_quote(&delivery)?;
-    let approval = SwapApproval {
-        admission,
-        trade,
-        branch,
-        fee,
-        preimage,
-        delivery,
-    };
-    Ok(wallet
-        .store
-        .pndr_workflow_confirm_swap(command, &approval, native_command_id(contact, &command))?
-        .0)
+    Ok((delivery, recipient))
 }

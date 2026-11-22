@@ -53,6 +53,13 @@ checkpoints = load_checkpoint_helper(Path(__file__).resolve().with_name("cec_che
 
 ROOT = Path(os.environ.get("CEC_LAB_REPOSITORY", str(Path(__file__).resolve().parents[1]))).resolve()
 
+W21_SWAP_NATIVE = Path("/media/echo/WD4TB1/privacy_coin/cec/.local/w21-swap/s09-v1/native")
+W21_SWAP_TOPIC = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/w21-w27-foundation/cec")
+
+
+def w21_swap_worktree_run(path: Path) -> bool:
+    return ROOT == W21_SWAP_TOPIC and path == W21_SWAP_NATIVE
+
 
 def support_directory() -> Path:
     # Worktrees resolve the main sibling through their shared repository.
@@ -1423,7 +1430,8 @@ class Run:
         self._s08_operational_selection = None
         self._nam_supply_controller = None
         self.path = path.resolve(strict=True)
-        require(self.path.is_relative_to((ROOT / ".local").resolve()), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
+        require(self.path.is_relative_to((ROOT / ".local").resolve())
+                or w21_swap_worktree_run(self.path), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
         private(self.path, True)
         self.sentinel = read_json(self.path / "RUN-SENTINEL.json")
         require(self.sentinel.get("schema") == "cec-lab-run-v0"
@@ -1460,6 +1468,7 @@ class Run:
         require(not self._swaps_s06 or swaps_s06_run_path(self.path), "SWAPS_S06_EXACT_FRESH_ROOT_REQUIRED")
         require(not self._swaps_s08 or swaps_s08_run_path(self.path), "SWAPS_S08_EXACT_FRESH_ROOT_REQUIRED")
         require(not self._swaps_s09 or swaps_s09_run_path(self.path), "SWAPS_S09_EXACT_FRESH_ROOT_REQUIRED")
+        require(not w21_swap_worktree_run(self.path) or self._swaps_s09, "W21_SWAP_PROFILE_REQUIRED")
         require(not self._swaps_s18 or swaps_s18_run_path(self.path), "SWAPS_S18_EXACT_FRESH_ROOT_REQUIRED")
         require(not self._swaps_s07 or swaps_s07_run_path(self.path), "SWAPS_S07_EXACT_FRESH_ROOT_REQUIRED")
         require(not self._swaps_s05 or type(selected_plan["local"].get("checkpoint_interval_ms")) is int and selected_plan["local"]["checkpoint_interval_ms"] == 12000, "SWAPS_S05_CADENCE_REQUIRED")
@@ -3985,8 +3994,10 @@ def swaps_s18_run_path(path):
 
 
 def swaps_s09_run_path(path):
-    # One currently selected fresh attempt; no speculative retry roots.
-    return str(path) == str(Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S09-P2/r1/native"))
+    return str(path) in (
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S09-P2/r1/native",
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/w21-swap/s09-v1/native",
+    )
 
 def swaps_s07_run_path(path):
     # One currently selected fresh attempt; no speculative retry roots.
@@ -4925,7 +4936,10 @@ def initialize(args) -> dict:
     if store is None:
         store = artifacts.Store(getattr(args, "artifact_store", None))
     destination = Path(args.run_dir).absolute()
-    require(destination.resolve().is_relative_to((ROOT / ".local").resolve()), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
+    canonical_destination = destination.resolve()
+    require(canonical_destination.is_relative_to((ROOT / ".local").resolve())
+            or (swaps_s09 and destination == canonical_destination
+                and w21_swap_worktree_run(canonical_destination)), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
     private_api_root = getattr(args, "private_api_unix_root", None)
     if private_api_root is not None:
         private_api_root = private_api_directory(Path(private_api_root))

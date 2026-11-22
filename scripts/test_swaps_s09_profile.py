@@ -20,10 +20,13 @@ exec(compile(ast.Module(body=BODY, type_ignores=[]), str(DRIVER), "exec"), SUBJE
 
 class S09Profile(unittest.TestCase):
     def test_exact_root_and_fixed_four_purpose(self):
-        selected = str(ROOT / ".local/CEC-SWAPS/S09-P2/r1/native")
+        selected = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S09-P2/r1/native"
+        wallet = "/media/echo/WD4TB1/privacy_coin/cec/.local/w21-swap/s09-v1/native"
         self.assertTrue(SUBJECT["swaps_s09_run_path"](selected))
+        self.assertTrue(SUBJECT["swaps_s09_run_path"](wallet))
         for bad in (selected + "/.", selected + "/", selected.replace("/r1/", "/r2/"),
-                    selected.replace("S09-P2/r1", "S07/r1"), selected.replace("S09-P2/r1", "S08/r2")):
+                    selected.replace("S09-P2/r1", "S07/r1"), selected.replace("S09-P2/r1", "S08/r2"),
+                    wallet + "/.", wallet + "/", wallet.replace("s09-v1", "s09-v2")):
             self.assertFalse(SUBJECT["swaps_s09_run_path"](bad), bad)
         for historical in ("swaps_s07_run_path", "swaps_s08_run_path"):
             self.assertFalse(SUBJECT[historical](selected))

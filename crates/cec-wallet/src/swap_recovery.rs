@@ -174,6 +174,7 @@ impl<'a> CaptureGuard<'a> {
         // rechecks reuse its exact identity under the held native owner lock.
         store.verify_swap_recovery_checkpoint()?;
         let state = store.capture_swap_recovery_state(&trade)?;
+        state.external.require_legacy_signer()?;
         require(
             state.external.selection_path == selection_path
                 && state.external.signer_key_path == signer_path,
@@ -234,6 +235,7 @@ impl<'a> CaptureGuard<'a> {
         let lease = selected.setup_lease()?;
         store.verify_swap_recovery_checkpoint()?;
         let state = store.capture_swap_recovery_state(&trade)?;
+        state.external.require_legacy_signer()?;
         let expected = selected.expected_kit_account()?;
         require(state.owner == expected.owner)?;
         let (journal_directory, journal_keyring) = journal.source_paths();
@@ -782,6 +784,7 @@ fn validate(
                 crate::wallet_store::swap_owner_store::NativeRecoveryState::from_canonical(
                     &p.native,
                 )?;
+            original.external.require_legacy_signer()?;
             require(original.external.selection == digest(&p.selection))?;
             let selected: crate::swap_owner::ExternalSelection =
                 serde_json::from_slice(&p.selection).map_err(|_| WalletError::Artifact)?;

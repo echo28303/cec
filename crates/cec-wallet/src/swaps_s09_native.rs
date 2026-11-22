@@ -557,23 +557,67 @@ impl Run {
             .to_byte_array();
         // The independently provisioned actor/policy selection precedes each
         // owner's approval and never comes from an incoming signed offer.
-        for (owner, actor) in [(2, "carol"), (1, "bob")] {
-            let source: PinnedFile = ck(
-                serde_json::from_value(core["actors"][actor]["signer_key"].clone()),
-                "S09_PREFLIGHT_KEY_PIN",
+        let protected_policy = if self.is_w21_swap_fixture() {
+            let accounts: Value = ck(
+                serde_json::from_slice(&read(&self.root.join("s09-external-accounts.json"), 8192)?),
+                "W21_S09_SELECTED_BITCOIN_ACCOUNTS",
             )?;
-            let key_path = self.owner(owner).join("swap-external-key");
-            need(!key_path.exists(), "S09_OWNER_SIGNER_ONCE")?;
-            let key = ck(source.private_bytes(32), "S09_PREFLIGHT_KEY_BYTES")?;
-            need(key.len() == 32, "S09_SIGNER_LENGTH")?;
-            let key_pin = self.s09_retain_private(owner, "swap-external-key", &key, 32)?;
-            let selection = json!({"backend":"bitcoin","policy":policy,
-                "signer_key":key_pin});
-            let path = self.owner(owner).join("swap-external-selection.json");
-            need(!path.exists(), "S09_OWNER_SELECTION_ONCE")?;
-            let bytes = ck(serde_json::to_vec(&selection), "S09_PRIVATE_POLICY_CODEC")?;
-            self.s09_retain_private(owner, "swap-external-selection.json", &bytes, 32768)?;
-        }
+            need(
+                accounts["schema"] == "cec-wallet-w21-s09-selected-bitcoin-accounts-v1",
+                "W21_S09_SELECTED_BITCOIN_ACCOUNT_SCHEMA",
+            )?;
+            for (owner, actor) in [(2, "carol"), (1, "bob")] {
+                let key = accounts["actors"][actor]["pubkey"]
+                    .as_str()
+                    .ok_or("W21_S09_SELECTED_BITCOIN_PUBKEY")?;
+                need(
+                    core["actors"][actor]["pubkey"] == key
+                        && core["actors"][actor].get("signer_key").is_none()
+                        && !self.owner(owner).join("swap-external-key").exists()
+                        && !self
+                            .owner(owner)
+                            .join("swap-external-selection.json")
+                            .exists(),
+                    "W21_S09_GENUINE_S07_KEY_PROVISIONING",
+                )?;
+            }
+            let funding: cec_swap_btc::FundingCoin = ck(
+                serde_json::from_value(core["coins"]["bob_funding"].clone()),
+                "W21_S09_BITCOIN_FUNDING_COIN",
+            )?;
+            let funding_fee_sats = core["fee_satoshis"]["Fund"]
+                .as_u64()
+                .ok_or("W21_S09_BITCOIN_FUNDING_FEE")?;
+            let path = self.root.join("w21-s09-bitcoin-policy.json");
+            save(
+                &path,
+                &crate::native_session::swap_custody::SelectedBitcoinPolicy {
+                    policy: policy.clone(),
+                    funding_input: funding.outpoint(),
+                    funding_fee_sats,
+                },
+            )?;
+            Some(pin(&path)?)
+        } else {
+            for (owner, actor) in [(2, "carol"), (1, "bob")] {
+                let source: PinnedFile = ck(
+                    serde_json::from_value(core["actors"][actor]["signer_key"].clone()),
+                    "S09_PREFLIGHT_KEY_PIN",
+                )?;
+                let key_path = self.owner(owner).join("swap-external-key");
+                need(!key_path.exists(), "S09_OWNER_SIGNER_ONCE")?;
+                let key = ck(source.private_bytes(32), "S09_PREFLIGHT_KEY_BYTES")?;
+                need(key.len() == 32, "S09_SIGNER_LENGTH")?;
+                let key_pin = self.s09_retain_private(owner, "swap-external-key", &key, 32)?;
+                let selection = json!({"backend":"bitcoin","policy":policy,
+                    "signer_key":key_pin});
+                let path = self.owner(owner).join("swap-external-selection.json");
+                need(!path.exists(), "S09_OWNER_SELECTION_ONCE")?;
+                let bytes = ck(serde_json::to_vec(&selection), "S09_PRIVATE_POLICY_CODEC")?;
+                self.s09_retain_private(owner, "swap-external-selection.json", &bytes, 32768)?;
+            }
+            None
+        };
         let terms = Terms {
             format: Format::V1,
             protocol: Protocol::WholeSha256Htlc,
@@ -664,11 +708,12 @@ impl Run {
         // Carol's original secret stays in Carol's private owner directory. Bob
         // learns it only through the external adapter's verified public witness.
         self.s09_retain_private(2, "swap-secret", &*secret, 32)?;
-        save(
-            &output,
-            &json!({"schema":if self.swaps_s18_journey(){"cec-swaps-s18-selected-trade-v1"}else{"cec-swaps-s09-selected-trade-v1"},"terms":terms,
-            "terms_digest":hex::encode(ck(terms.digest(),"S09_DIGEST")?),"terms_b64":cec_api::encode(&ck(terms.canonical(),"S09_PRIVATE_TERMS_BYTES")?),"genesis_principal_and_fee_verified":true,"genesis_inputs":genesis_inputs}),
-        )
+        let mut selected = json!({"schema":if self.swaps_s18_journey(){"cec-swaps-s18-selected-trade-v1"}else{"cec-swaps-s09-selected-trade-v1"},"terms":terms,
+            "terms_digest":hex::encode(ck(terms.digest(),"S09_DIGEST")?),"terms_b64":cec_api::encode(&ck(terms.canonical(),"S09_PRIVATE_TERMS_BYTES")?),"genesis_principal_and_fee_verified":true,"genesis_inputs":genesis_inputs});
+        if let Some(policy) = protected_policy {
+            selected["w21_s09_bitcoin_policy"] = json!(policy);
+        }
+        save(&output, &selected)
     }
 }
 

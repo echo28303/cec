@@ -2142,6 +2142,35 @@ absence or failed verification provides no quote.
 Clear previous amount and cost displays on Lock, Hide Amounts, selection
 changes, source changes and expiry. Open a new review for changed terms or
 fees. The quote screen provides no commitment or automatic negotiation.
-A future S09 action needs its own current approval. Keep any pending original
+An S09 action needs its own current approval. Keep any pending original
 with its current recovery obligations.
 [Native quote contract](W21-W27-03-BACKEND.md#s08-fixed-swap-quotes).
+
+
+## W21–W27.03 S09 local swap actions
+
+Keep the signed S08 quote visible through the separate Terms and Fund
+reviews. Forward native previews and one-use replies through the trusted
+host. Show the pay and receive amounts, action destination, fee asset and
+payer, exact fee or ceiling, and current deadline before asking for
+approval. Show that the local Bitcoin regtest and CEC route requires timely
+participant response. Each new Claim or Refund gets its own review.
+
+Use the native `timeline` in the open wallet. Display CEC and Bitcoin cuts
+separately. Keep submitted, confirmed, protected and spendable evidence
+distinct. An elapsed deadline alone supplies no refund eligibility. A
+recipient witness count may cover change and does not establish that a
+particular principal is currently spendable. For a missing source or
+unchecked stage, display Unknown and keep the last authenticated original
+where it is still within the current view scope.
+
+For a fresh action review, use the protected owner's explicit Sync when the
+wallet's verified CEC history or private scan is behind. Read the updated
+timeline after the owner reaches the signed cut.
+
+Before Lock or close, surface known funded duties and signed deadlines.
+Clear private values and stop refresh when the wallet locks, closes or loses
+selection. On reopen query the remembered original ID before offering a
+new action. Explicit reconciliation acts on that original under the existing
+approval. Preserve Unknown until the owner has checked the actual outcome.
+[Native S09 caller contract](W21-W27-03-BACKEND.md#s09-native-swap-actions-and-originals).

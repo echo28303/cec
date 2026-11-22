@@ -632,6 +632,10 @@ impl HandoffData {
     }
 }
 
+pub(crate) const LEGACY_EXTERNAL_HISTORY: &str = "cec-swap-external-history-dependency-v1";
+pub(crate) const PROTECTED_EXTERNAL_HISTORY: &str = "cec-swap-external-history-dependency-v2";
+pub(crate) const PROTECTED_EXTERNAL_SWAP_RECORD: &str = "external-swap-custody-v1";
+
 /// Dependency on the original external journal, retained in the existing
 /// encrypted wallet before any external signing/preparation can occur. It is
 /// not another financial journal and contains no external keys or calldata.
@@ -645,15 +649,41 @@ pub(crate) struct ExternalHistoryData {
     pub role: Role,
     pub selection: Id,
     pub selection_path: std::path::PathBuf,
+    /// V2 refers to the original account ciphertext pinned by protected CURRENT.
     pub signer_key_path: std::path::PathBuf,
     pub directory: std::path::PathBuf,
     pub keyring: std::path::PathBuf,
 }
 impl ExternalHistoryData {
+    pub(crate) fn require_legacy_signer(&self) -> Result<()> {
+        if self.schema != LEGACY_EXTERNAL_HISTORY {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+
     fn check(&self, trade: &TradeData) -> Result<()> {
         let parent = self.directory.parent().ok_or(WalletError::History)?;
         let owner = parent.parent().ok_or(WalletError::History)?;
-        if self.schema != "cec-swap-external-history-dependency-v1"
+        let valid_signer = match self.schema.as_str() {
+            LEGACY_EXTERNAL_HISTORY => {
+                self.selection_path == owner.join("swap-external-selection.json")
+                    && self.signer_key_path == owner.join("swap-external-key")
+            }
+            PROTECTED_EXTERNAL_HISTORY => owner.parent().is_some_and(|vault| {
+                self.signer_key_path == vault.join(PROTECTED_EXTERNAL_SWAP_RECORD)
+                    && self.selection_path.is_absolute()
+                    && self.selection_path != self.signer_key_path
+                    && !self.selection_path.components().any(|part| {
+                        matches!(
+                            part,
+                            std::path::Component::CurDir | std::path::Component::ParentDir
+                        )
+                    })
+            }),
+            _ => false,
+        };
+        if !valid_signer
             || self.trade != trade.id
             || self.approval != trade.approval
             || self.owner != trade.owner
@@ -670,8 +700,6 @@ impl ExternalHistoryData {
             || parent != owner.join("swap-external")
             || self.directory != parent.join(hex::encode(trade.id))
             || self.keyring != parent.join(format!("{}-keyring", hex::encode(trade.id)))
-            || self.selection_path != owner.join("swap-external-selection.json")
-            || self.signer_key_path != owner.join("swap-external-key")
         {
             return Err(WalletError::History);
         }
@@ -714,6 +742,8 @@ impl ExternalRecoveryData {
     fn check(&self, trade: &TradeData) -> Result<()> {
         self.original.check(trade)?;
         self.current.check(trade)?;
+        self.original.require_legacy_signer()?;
+        self.current.require_legacy_signer()?;
         if self.schema != "cec-swap-external-relocation-v1"
             || self.trade != trade.id
             || self.receipt.ciphertext_digest == [0; 32]
@@ -1409,6 +1439,25 @@ pub(crate) struct FundingData {
     command: Id,
     approval: Id,
     trade: Id,
+}
+
+pub(crate) struct PreparedSwapFunding {
+    trade: TradeData,
+    funding: FundingData,
+}
+
+impl PreparedSwapFunding {
+    pub(crate) fn trade(&self) -> &TradeData {
+        &self.trade
+    }
+
+    pub(super) fn stage(&self, batch: &mut Batch, command: Id, trade: Id) -> Result<()> {
+        if self.funding.command != command || self.trade.id != trade || self.funding.trade != trade {
+            return Err(WalletError::History);
+        }
+        batch.retained(key(TRADE, &trade), &self.trade)?;
+        batch.retained(key(FUNDING, &command), &self.funding)
+    }
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -2831,14 +2880,7 @@ impl WalletStore {
         command: Id,
         approval: &ApprovalData,
     ) -> Result<TradeData> {
-        self.check_native_writable()?;
-        if command == [0; 32]
-            || approval.role != Role::NativeContributor
-            || self.swap_approval(&approval.id)? != *approval
-        {
-            return Err(WalletError::Request);
-        }
-        self.require_s09_funding(approval)?;
+        self.check_swap_funding_request(command, approval)?;
         if let Some(old) = self.optional::<FundingData>(&key(FUNDING, &command))? {
             let trade = self.swap_trade(&old.trade)?;
             if old.command != command
@@ -2849,18 +2891,42 @@ impl WalletStore {
             }
             return Ok(trade);
         }
-        let rows =
-            self.engine
-                .prefix(FUNDING, None, MAX_TRADES + 1, indexed_store::MAX_PAGE_BYTES)?;
-        if rows.next.is_some() || rows.rows.len() >= MAX_TRADES {
-            return Err(WalletError::Limit);
+        let funding = self.build_swap_funding(command, approval)?;
+        let mut batch = self.batch();
+        funding.stage(&mut batch, command, funding.trade.id)?;
+        self.commit(batch)?;
+        Ok(funding.trade)
+    }
+
+    pub(crate) fn prepare_new_swap_funding(
+        &mut self,
+        command: Id,
+        approval: &ApprovalData,
+    ) -> Result<PreparedSwapFunding> {
+        self.check_swap_funding_request(command, approval)?;
+        if self.optional::<FundingData>(&key(FUNDING, &command))?.is_some() {
+            return Err(WalletError::RecoveryGuarded);
         }
-        for (_, raw) in rows.rows {
-            let previous: FundingData = decode(&raw)?;
-            if previous.approval == approval.id {
-                return Err(WalletError::RecoveryGuarded);
-            }
+        self.build_swap_funding(command, approval)
+    }
+
+    fn check_swap_funding_request(&mut self, command: Id, approval: &ApprovalData) -> Result<()> {
+        self.check_native_writable()?;
+        if command == [0; 32]
+            || approval.role != Role::NativeContributor
+            || self.swap_approval(&approval.id)? != *approval
+        {
+            return Err(WalletError::Request);
         }
+        self.require_s09_funding(approval)
+    }
+
+    fn build_swap_funding(
+        &mut self,
+        command: Id,
+        approval: &ApprovalData,
+    ) -> Result<PreparedSwapFunding> {
+        self.check_fresh_swap_funding(approval.id)?;
         let restored = approval.restore(&approval.native, approval.owner)?;
         let escrow =
             EscrowOpening::new(restored.intent().clone()).map_err(|_| WalletError::Artifact)?;
@@ -2872,18 +2938,29 @@ impl WalletStore {
         if trades.next.is_some() || trades.rows.len() >= MAX_TRADES {
             return Err(WalletError::Limit);
         }
-        let mut batch = self.batch();
-        batch.retained(key(TRADE, &trade.id), &trade)?;
-        batch.retained(
-            key(FUNDING, &command),
-            &FundingData {
-                command,
-                approval: approval.id,
-                trade: trade.id,
-            },
-        )?;
-        self.commit(batch)?;
-        Ok(trade)
+        let funding = FundingData { command, approval: approval.id, trade: trade.id };
+        Ok(PreparedSwapFunding { trade, funding })
+    }
+    pub(crate) fn check_fresh_swap_funding(
+        &mut self,
+        approval: Id,
+    ) -> Result<()> {
+        let rows =
+            self.engine
+                .prefix(FUNDING, None, MAX_TRADES + 1, indexed_store::MAX_PAGE_BYTES)?;
+        if rows.next.is_some() || rows.rows.len() >= MAX_TRADES {
+            return Err(WalletError::Limit);
+        }
+        for (key_bytes, raw) in rows.rows {
+            let previous: FundingData = decode(&raw)?;
+            if key_bytes != key(FUNDING, &previous.command) {
+                return Err(WalletError::History);
+            }
+            if previous.approval == approval {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        Ok(())
     }
     fn check_swap_approval(&self, approval: &ApprovalData) -> Result<()> {
         let binding = self.metadata.binding.as_ref().ok_or(WalletError::Network)?;

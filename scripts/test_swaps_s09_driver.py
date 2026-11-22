@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -96,6 +97,171 @@ class Supervisor(unittest.TestCase):
                 driver.save(root/'service-bootstrap-result.json',{})
                 with self.assertRaisesRegex(RuntimeError,'PRE_SERVICE_BOOTSTRAP_ONLY'):
                     fake.enroll_parent()
+
+    def test_selected_intake_waits_for_verified_and_private_cuts(self):
+        fake = object.__new__(driver.Journey)
+        calls = []
+        fake.height = lambda: 225
+        fake.history = lambda cut: calls.append(('signed', cut))
+        fake.start_recovery_history = lambda cut: calls.append(('export', cut))
+        fake.resuming_bootstrap = False
+        statuses = iter((dict(verified_height=182, private_scan_height=182),
+                         dict(verified_height=224, private_scan_height=182),
+                         dict(verified_height=224, private_scan_height=224)))
+        def resident(_owner, _label, action):
+            calls.append(action)
+            if action == 'status':
+                return dict(response=dict(status='observed', payload=dict(
+                    **next(statuses), seed_only_guard=False, contradiction_guard=False, paused=False)))
+            return dict(response=dict(status='accepted'))
+        fake.resident = resident
+        def until(observe, ready, _description, **_fields):
+            for _ in range(4):
+                value = observe()
+                if ready(value):
+                    return value
+            self.fail('did not wait for the selected owner cut')
+        fake.until = until
+        fake.intake(2, 'claim-resume-fresh', require_selected_cut=True)
+        self.assertEqual(calls, [('signed', 225), ('export', 225),
+                                'sync', 'status', 'status', 'status'])
+
+    def test_cold_claim_queries_exact_original_then_waits_for_signed_successor(self):
+        fake = object.__new__(driver.Journey)
+        calls = []
+        command, digest, transaction = '11'*16, '22'*32, '33'*32
+        def result(stage, successor, candidate=transaction, request_sha=digest):
+            return dict(command_request_sha256=request_sha, response=dict(
+                status='observed', command_id=command,
+                swap=dict(request_sha256_hex=request_sha, transaction_id_hex=candidate,
+                          original_stage=stage, original=dict(inclusion=dict(successor=successor)))))
+        stale = result('submission_acknowledged', None)
+        fresh = result('signed_successor', [4]*32)
+        replies = iter((stale, fresh))
+        def resident(_owner, label, action, **fields):
+            calls.append((label, action, fields['original_label']))
+            return next(replies)
+        fake.resident = resident
+        fake.intake = lambda n, label, **flags: calls.append((n, label, flags))
+        actual = fake.cold_claim_original(1, 'native-claim', command, digest, transaction)
+        self.assertEqual(actual, fresh['response'])
+        self.assertEqual(calls, [
+            ('native-claim-cold-original', 'query', 'native-claim'),
+            (1, 'native-claim-cold-sync', dict(require_selected_cut=True)),
+            ('native-claim-cold-original-refreshed', 'query', 'native-claim')])
+        for crossed in (result('signed_successor', [4]*32, candidate='44'*32),
+                        result('signed_successor', [4]*32, request_sha='55'*32)):
+            with self.subTest(crossed=crossed):
+                replies = iter((crossed,))
+                calls.clear()
+                with self.assertRaisesRegex(RuntimeError, 'COLD_QUERY_EXACT_ORIGINAL'):
+                    fake.cold_claim_original(1, 'native-claim', command, digest, transaction)
+                self.assertEqual(len(calls), 1)
+
+    def test_cold_native_claim_reconciles_only_exact_unincluded_unacknowledged_original(self):
+        original = dict(command='11'*16, request_sha='22'*32, transaction='33'*32,
+                        native_command='44'*32, trade='55'*32)
+        def response(stage, *, protected, acknowledged=False, inclusion=None):
+            return dict(command_request_sha256=original['request_sha'], response=dict(
+                status='observed', command_id=original['command'], swap=dict(
+                    retained=True, trade_id_hex=original['trade'], native_command_hex=original['native_command'],
+                    request_sha256_hex=original['request_sha'], transaction_id_hex=original['transaction'],
+                    original_stage=stage, original=dict(
+                        action='claim', prepared=True, proof_dispatched=True, historical_protection=protected,
+                        acknowledged=acknowledged, possibly_exposed=True, inclusion=inclusion,
+                        command=list(bytes.fromhex(original['command'])),
+                        native_command=list(bytes.fromhex(original['native_command'])),
+                        transaction=list(bytes.fromhex(original['transaction']))))))
+        protected = response('historically_protected', protected=True)
+        signed = response('signed_successor', protected=True, acknowledged=True, inclusion=dict(successor=[6]*32))
+        unknown = dict(command_request_sha256=original['request_sha'], response=dict(
+            status='unknown', command_id=original['command'], error_code='QUERY_COMMAND', swap=None))
+        for selected, observation_resume, node, queries, expected in (
+                (True, False, 'UNKNOWN', (protected, protected, signed), ['query', 'core', 'sync', 'query', 'node',
+                                             'continue_swap', 'marker', 'wait', 'sync', 'query']),
+                (False, False, 'UNKNOWN', (protected, protected,), ['query', 'core', 'sync', 'query', 'node']),
+                (True, False, 'PENDING_UNKNOWN', (protected, protected, signed), ['query', 'core', 'sync', 'query', 'node',
+                                                      'wait', 'sync', 'query']),
+                (True, False, 'UNKNOWN', (protected, signed,), ['query', 'core', 'sync', 'query']),
+                (True, True, 'UNKNOWN', (unknown, unknown, signed), ['query', 'wait', 'sync', 'query', 'query']),
+                (True, True, 'UNKNOWN', (protected, unknown, signed), ['query', 'sync', 'query', 'wait', 'sync', 'query']),
+                (True, True, 'UNKNOWN', (protected, protected, signed), ['query', 'sync', 'query', 'node',
+                                             'continue_swap', 'marker', 'wait', 'sync', 'query'])):
+            with self.subTest(selected=selected, node=node, expected=expected):
+                fake = object.__new__(driver.Journey)
+                fake.w21_native_claim_resume = selected
+                fake.w21_native_claim_observation_resume = observation_resume
+                calls = []
+                replies = iter(queries)
+                def resident(owner, _label, action, *, original_label, **fields):
+                    self.assertEqual((owner, original_label), (1, 'native-claim'))
+                    calls.append(action)
+                    if action == 'query':
+                        self.assertFalse(fields)
+                        return next(replies)
+                    self.assertEqual((action, fields), ('continue_swap', dict(approve=True)))
+                    return dict(local_request_id=original['command'],
+                                response=dict(status='accepted', command_id=original['command'], swap=dict(
+                                    transaction_id_hex=original['transaction'], native_command_hex=original['native_command'])))
+                fake.resident = resident
+                fake.open_resident = lambda *_a, **_k: None
+                fake.verify_native_claim_bitcoin = lambda: calls.append('core')
+                fake.intake = lambda *_a, **_k: calls.append('sync')
+                fake.record_protected_native_claim_resume = lambda *_a: calls.append('marker')
+                fake.wait_native_claim_checkpoint = lambda *_a: calls.append('wait')
+                def payment_status(*_args, tx_id_hex):
+                    calls.append('node')
+                    return dict(status=node, tx_id_hex=tx_id_hex, last_error=None)
+                fake.api = payment_status
+                def until(check, predicate, _label, **_fields):
+                    for _ in range(2):
+                        result = check()
+                        if predicate(result):
+                            return result
+                    self.fail('signed successor was not observed')
+                fake.until = until
+                if selected:
+                    self.assertEqual(fake.reconcile_cold_native_claim(original), signed['response'])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'PROTECTED_ORIGINAL_REQUIRES_SELECTED'):
+                        fake.reconcile_cold_native_claim(original)
+                self.assertEqual(calls, expected)
+
+    def test_native_claim_wait_uses_planned_stage_and_signed_successor(self):
+        fake = object.__new__(driver.Journey)
+        fake.plan = dict(prospective_budget=dict(native_claim_and_intake=2700))
+        calls = []
+        transaction = '33'*32
+        fake.height = lambda: next(heights)
+        fake.resident = lambda *_a, **_k: self.fail('contended with active owner release')
+        fake.record_timing = lambda _label, _started, stage: calls.append(stage)
+        checkpoints = iter((dict(status='UNKNOWN'), dict(status='CHECKPOINTED', checkpoint_height=287)))
+        heights = iter((288, 289))
+        def until(observe, ready, description, *, seconds):
+            self.assertGreater(seconds, 240)
+            self.assertLessEqual(seconds, 2700)
+            calls.append(description)
+            value = observe()
+            self.assertFalse(ready(value))
+            value = observe()
+            self.assertTrue(ready(value))
+            return value
+        fake.until = until
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory)/'stderr'
+            log.write_text('previous owner stage\n')
+            future = concurrent.futures.Future()
+            fake.residents = {1: dict(future=future, capture=SimpleNamespace(children=[(None, log.parent, None)]))}
+            def api(*_args, tx_id_hex):
+                self.assertEqual(tx_id_hex, transaction)
+                with log.open('a') as output:
+                    output.write('PNDR_PROTECTION_TIMING stage=ARCHIVE_AUDIT event=END status=PASS\n')
+                return dict(next(checkpoints), tx_id_hex=tx_id_hex)
+            fake.api = api
+            self.assertEqual(fake.wait_native_claim_checkpoint(1, transaction, 'native-claim'), 287)
+        self.assertEqual(calls, ['S09_W21_ORIGINAL_NATIVE_CLAIM_CHECKPOINT', 'UNKNOWN', 'ARCHIVE_AUDIT_END',
+                                 'CHECKPOINTED',
+                                 'S09_W21_NATIVE_CLAIM_SIGNED_FOLLOW_ON'])
 
     def transfer_fake(self,responses,resume=False):
         fake=object.__new__(driver.Journey)

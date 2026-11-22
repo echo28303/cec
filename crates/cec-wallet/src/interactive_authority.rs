@@ -1,7 +1,7 @@
 //! Ephemeral native authority. None of these capabilities is a financial key or
 //! retained request. Only the native coordinator may issue sessions after CURRENT
 //! authentication, and sensitive approvals after their own CURRENT ceremony.
-use crate::runtime_ipc::TypedRuntimeCommand;
+use crate::{Id, runtime_ipc::TypedRuntimeCommand};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -140,6 +140,8 @@ struct Pending {
     class: ActionClass,
     deadline: Instant,
     approved: bool,
+    native_swap: bool,
+    review: Option<Id>,
 }
 struct State {
     configuration_valid: bool,
@@ -151,6 +153,8 @@ struct State {
     private_tokens: BTreeMap<[u8; 32], PrivateToken>,
     #[cfg(feature = "pndr-send-candidate")]
     protection_selection: Option<ProtectionSelection>,
+    #[cfg(feature = "pndr-send-candidate")]
+    native_swap: NativeSwapMode,
 }
 impl State {
     fn clear_ephemeral(&mut self) {
@@ -159,9 +163,55 @@ impl State {
         #[cfg(feature = "pndr-send-candidate")]
         {
             self.protection_selection = None;
+            if let NativeSwapMode::Managed { lease } = &mut self.native_swap {
+                *lease = None;
+            }
         }
     }
 }
+
+/// Both locks are acquired without waiting, in vault then network order. The
+/// network check authenticates the exact selected revision under these locks.
+pub(crate) struct NativeSwapSelectionLease {
+    _current: std::fs::File,
+    _network: std::fs::File,
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+impl NativeSwapSelectionLease {
+    pub(crate) fn new(current: std::fs::File, network: std::fs::File) -> Self {
+        Self {
+            _current: current,
+            _network: network,
+        }
+    }
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+type NativeSwapLeaseCheck = Arc<dyn Fn() -> crate::Result<NativeSwapSelectionLease> + Send + Sync>;
+
+#[cfg(feature = "pndr-send-candidate")]
+enum NativeSwapMode {
+    Legacy,
+    // Withdrawing a session or custody configuration retires the lease and
+    // grants. The same authority instance must never fall back to legacy.
+    Managed { lease: Option<NativeSwapLeaseCheck> },
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+impl NativeSwapMode {
+    fn installed(&self) -> bool {
+        matches!(self, Self::Managed { .. })
+    }
+
+    fn lease(&self) -> Result<NativeSwapSelectionLease> {
+        match self {
+            Self::Managed { lease: Some(check) } => check().map_err(|_| AuthorityError::Refused),
+            _ => Err(AuthorityError::Refused),
+        }
+    }
+}
+
 #[cfg(feature = "pndr-send-candidate")]
 struct ProtectionSelection {
     original: crate::native_protection::ProtectionRequest,
@@ -441,6 +491,8 @@ impl InteractiveAuthority {
                 private_tokens: BTreeMap::new(),
                 #[cfg(feature = "pndr-send-candidate")]
                 protection_selection: None,
+                #[cfg(feature = "pndr-send-candidate")]
+                native_swap: NativeSwapMode::Legacy,
             }),
             revocations: Mutex::new(Vec::new()),
             configuration_check: Mutex::new(None),
@@ -612,7 +664,98 @@ impl InteractiveAuthority {
         ) {
             return Err(AuthorityError::Refused);
         }
-        self.preview_exact(session, classify(command), self.digest(command)?)
+        let digest = self.digest(command)?;
+        let mut state = self.checked_state()?;
+        if !self.session_valid(&state, session) {
+            return Err(AuthorityError::Refused);
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        if matches!(command, TypedRuntimeCommand::Swap { .. }) && state.native_swap.installed() {
+            return Err(AuthorityError::Refused);
+        }
+        Self::preview_locked(
+            &mut state,
+            session,
+            classify(command),
+            digest,
+            Instant::now() + ACTION_LIFETIME,
+            false,
+            None,
+        )
+    }
+
+    /// Install a native-only Swap scope. The callback opens nonblocking read
+    /// leases from authenticated custody and must never reenter authority.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn bind_native_swap_selection(
+        &self,
+        session: &Session,
+        lease: NativeSwapLeaseCheck,
+    ) -> Result<()> {
+        let mut state = self.checked_state()?;
+        if !state.protected || !self.session_valid(&state, session) {
+            return Err(AuthorityError::Refused);
+        }
+        let _selection = lease().map_err(|_| AuthorityError::Refused)?;
+        state.pending.retain(|_, pending| !pending.native_swap);
+        state.native_swap = NativeSwapMode::Managed { lease: Some(lease) };
+        Ok(())
+    }
+
+    /// Whether this authority has opted into the stricter native Swap grammar,
+    /// including when its selected lease has been retired.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn has_native_swap_selection(&self) -> bool {
+        self.state
+            .lock()
+            .map_or(true, |state| state.native_swap.installed())
+    }
+
+    /// Return the current file locks for a guarded owner job. The authority
+    /// mutex is released on return, and the job owns its captured epoch check.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn lease_selected_native_swap(&self) -> Result<NativeSwapSelectionLease> {
+        let state = self.checked_state()?;
+        if !state.protected || state.session.is_none() {
+            return Err(AuthorityError::Refused);
+        }
+        state.native_swap.lease()
+    }
+
+    /// Mint exact native consent bounded by the caller's already selected
+    /// allowance and the ordinary preview lifetime. No opaque wire changes.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn preview_native_swap(
+        &self,
+        session: &Session,
+        command: &TypedRuntimeCommand,
+        requested_deadline: Instant,
+        review: Option<Id>,
+    ) -> Result<ActionPreview> {
+        use crate::swap_owner::Command as C;
+        let TypedRuntimeCommand::Swap { operation } = command else {
+            return Err(AuthorityError::Refused);
+        };
+        let deadline = requested_deadline.min(Instant::now() + ACTION_LIFETIME);
+        let class = native_swap_class(operation);
+        let reviewed = matches!(
+            operation,
+            C::Fund { .. } | C::ProtectiveClaim { .. } | C::Refund { .. }
+        );
+        if !matches!(class, ActionClass::Ordinary | ActionClass::Sensitive)
+            || reviewed != review.is_some()
+            || !operation.valid()
+        {
+            return Err(AuthorityError::Refused);
+        }
+        let digest = self.digest(command)?;
+        self.check_chain(command)?;
+        let mut state = self.checked_state()?;
+        if !self.session_valid(&state, session) {
+            return Err(AuthorityError::Refused);
+        }
+        let _lease = state.native_swap.lease()?;
+        Self::preview_locked(&mut state, session, class, digest, deadline, true, review)
     }
 
     #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -955,17 +1098,38 @@ impl InteractiveAuthority {
         class: ActionClass,
         digest: [u8; 32],
     ) -> Result<ActionPreview> {
+        let mut state = self.checked_state()?;
+        if !self.session_valid(&state, session) {
+            return Err(AuthorityError::Refused);
+        }
+        Self::preview_locked(
+            &mut state,
+            session,
+            class,
+            digest,
+            Instant::now() + ACTION_LIFETIME,
+            false,
+            None,
+        )
+    }
+    fn preview_locked(
+        s: &mut State,
+        session: &Session,
+        class: ActionClass,
+        digest: [u8; 32],
+        deadline: Instant,
+        native_swap: bool,
+        review: Option<Id>,
+    ) -> Result<ActionPreview> {
+        let now = Instant::now();
         if matches!(
             class,
             ActionClass::Denied | ActionClass::Cleanup | ActionClass::Read
-        ) {
+        ) || deadline <= now
+        {
             return Err(AuthorityError::Refused);
         }
-        let mut s = self.checked_state()?;
-        if !self.session_valid(&s, session) {
-            return Err(AuthorityError::Refused);
-        }
-        s.pending.retain(|_, p| p.deadline > Instant::now());
+        s.pending.retain(|_, p| p.deadline > now);
         if s.pending.len() >= MAX_PENDING {
             return Err(AuthorityError::Exhausted);
         }
@@ -979,8 +1143,10 @@ impl InteractiveAuthority {
                 configuration,
                 digest,
                 class,
-                deadline: Instant::now() + ACTION_LIFETIME,
+                deadline,
                 approved: false,
+                native_swap,
+                review,
             },
         );
         Ok(ActionPreview {
@@ -1032,6 +1198,8 @@ impl InteractiveAuthority {
             return Err(AuthorityError::Refused);
         }
         let p = s.pending.get(&preview.id).ok_or(AuthorityError::Refused)?;
+        #[cfg(feature = "pndr-send-candidate")]
+        let _lease = p.native_swap.then(|| s.native_swap.lease()).transpose()?;
         if p.approved
             || p.class != ActionClass::Sensitive
             || p.generation != s.generation
@@ -1063,6 +1231,14 @@ impl InteractiveAuthority {
         {
             return Err(AuthorityError::Refused);
         }
+        #[cfg(feature = "pndr-send-candidate")]
+        let _lease = s
+            .pending
+            .get(&preview.id)
+            .ok_or(AuthorityError::Refused)?
+            .native_swap
+            .then(|| s.native_swap.lease())
+            .transpose()?;
         let p = s
             .pending
             .get_mut(&preview.id)
@@ -1106,6 +1282,8 @@ impl InteractiveAuthority {
             return Err(AuthorityError::Refused);
         }
         let p = s.pending.get(&preview.id).ok_or(AuthorityError::Refused)?;
+        #[cfg(feature = "pndr-send-candidate")]
+        let _lease = p.native_swap.then(|| s.native_swap.lease()).transpose()?;
         if !p.approved
             || p.configuration != s.configuration
             || p.generation != s.generation
@@ -1135,9 +1313,9 @@ impl InteractiveAuthority {
         command: &TypedRuntimeCommand,
     ) -> Result<()> {
         self.check_chain(command)?;
-        let class = classify(command);
         let digest = self.digest(command)?;
         let s = self.checked_state()?;
+        let (class, selection) = Self::runtime_scope(&s, command)?;
         if !self.wire_valid(&s, wire) || class == ActionClass::Denied {
             return Err(AuthorityError::Refused);
         }
@@ -1155,11 +1333,37 @@ impl InteractiveAuthority {
             && p.deadline > Instant::now()
             && p.class == class
             && p.digest == digest
+            && p.native_swap == selection.is_some()
         {
             Ok(())
         } else {
             Err(AuthorityError::Refused)
         }
+    }
+    fn runtime_scope(
+        state: &State,
+        command: &TypedRuntimeCommand,
+    ) -> Result<(ActionClass, Option<NativeSwapSelectionLease>)> {
+        #[cfg(feature = "pndr-send-candidate")]
+        if let TypedRuntimeCommand::Swap { operation } = command {
+            if state.native_swap.installed() {
+                let class = native_swap_class(operation);
+                if class == ActionClass::Denied {
+                    return Err(AuthorityError::Refused);
+                }
+                return Ok((class, Some(state.native_swap.lease()?)));
+            }
+            if matches!(
+                operation,
+                crate::swap_owner::Command::Timeline { .. }
+                    | crate::swap_owner::Command::NativeOriginal { .. }
+                    | crate::swap_owner::Command::ReviewNativeAction { .. }
+            ) {
+                return Err(AuthorityError::Refused);
+            }
+        }
+        let _ = state;
+        Ok((classify(command), None))
     }
     fn check_private_token(&self, s: &State, command: &TypedRuntimeCommand) -> Result<()> {
         #[cfg(feature = "pndr-send-candidate")]
@@ -1199,29 +1403,38 @@ impl InteractiveAuthority {
         let _ = (s, command);
         Ok(())
     }
-    /// One short synchronization point orders exact admission against revoke.
-    /// The grant is consumed even if the original effect later fails/defers.
     pub(crate) fn admit_runtime(
         &self,
         wire: Option<&WireAuthorization>,
         command: &TypedRuntimeCommand,
     ) -> Result<()> {
+        self.admit_runtime_with_native_swap_review(wire, command)
+            .map(|_| ())
+    }
+
+    /// Consume exact consent and hand the selected review to its sole owner
+    /// for comparison with the actual inputs at the effect boundary.
+    pub(crate) fn admit_runtime_with_native_swap_review(
+        &self,
+        wire: Option<&WireAuthorization>,
+        command: &TypedRuntimeCommand,
+    ) -> Result<Option<Id>> {
         self.check_chain(command)?;
-        let class = classify(command);
-        if class == ActionClass::Cleanup {
-            return Ok(());
+        if classify(command) == ActionClass::Cleanup {
+            return Ok(None);
         }
         let digest = self.digest(command)?;
-        {
-            let s = self.checked_state()?;
-            self.check_private_token(&s, command)?;
-        }
-        self.consume(wire, class, digest)?;
+        let mut s = self.checked_state()?;
+        let (class, selection) = Self::runtime_scope(&s, command)?;
+        self.check_private_token(&s, command)?;
+        let review =
+            self.consume_locked(&mut s, wire, class, digest, selection.is_some(), |_| {
+                AuthorityError::Refused
+            })?;
         #[cfg(feature = "pndr-send-candidate")]
         match command {
             TypedRuntimeCommand::ControlStart { token, .. }
             | TypedRuntimeCommand::SnapshotStart { token, .. } => {
-                let mut s = self.checked_state()?;
                 let w = wire.ok_or(AuthorityError::Refused)?;
                 s.private_tokens
                     .retain(|_, private| private.deadline > Instant::now());
@@ -1249,7 +1462,7 @@ impl InteractiveAuthority {
             }
             _ => {}
         }
-        Ok(())
+        Ok(review)
     }
     /// A pending private result retains its original finite job deadline. A
     /// terminal collect/cancel or refusal retires its interactive token forever.
@@ -1344,15 +1557,30 @@ impl InteractiveAuthority {
                 eprintln!("PNDR_RECOVERED_START stage=CONSUME_START reason={reason}");
             }
         })?;
+        self.consume_locked(&mut s, wire, class, digest, false, refused)?;
+        if class == ActionClass::Read {
+            return Ok(());
+        }
+        check()
+    }
+    fn consume_locked(
+        &self,
+        s: &mut State,
+        wire: Option<&WireAuthorization>,
+        class: ActionClass,
+        digest: [u8; 32],
+        native_swap: bool,
+        refused: impl Fn(&'static str) -> AuthorityError,
+    ) -> Result<Option<Id>> {
         let w = wire.ok_or_else(|| refused("wire_missing"))?;
-        if !self.wire_valid(&s, w) {
+        if !self.wire_valid(s, w) {
             return Err(refused("wire_session"));
         }
         if class == ActionClass::Denied {
             return Err(refused("action_denied"));
         }
         if class == ActionClass::Read {
-            return Ok(());
+            return Ok(None);
         }
         let id = w.grant.ok_or_else(|| refused("grant_missing"))?;
         let p = s
@@ -1369,6 +1597,8 @@ impl InteractiveAuthority {
             Some("expired")
         } else if p.class != class {
             Some("action_class")
+        } else if p.native_swap != native_swap {
+            Some("action_scope")
         } else if p.digest != digest {
             Some("binding_digest")
         } else {
@@ -1377,7 +1607,7 @@ impl InteractiveAuthority {
         if let Some(reason) = reason {
             return Err(refused(reason));
         }
-        check()
+        Ok(p.review)
     }
     pub(crate) fn consume_local(
         &self,
@@ -1444,6 +1674,60 @@ fn closed_control(request: &crate::pndr_control::ControlRequest) {
     }
     closed_selector(&request.selector);
 }
+
+#[cfg(feature = "pndr-send-candidate")]
+pub(crate) fn native_swap_class(operation: &crate::swap_owner::Command) -> ActionClass {
+    use crate::swap_owner::{Command as C, ExternalCommand as E};
+    use ActionClass::*;
+    match operation {
+        C::Status { .. }
+        | C::Timeline { .. }
+        | C::NativeOriginal { .. }
+        | C::ReviewNativeAction { .. } => Read,
+        C::Offer { operation } => {
+            if operation.read_only() {
+                Read
+            } else {
+                Sensitive
+            }
+        }
+        C::Continue { .. } => Ordinary,
+        C::Approve { .. }
+        | C::Fund { .. }
+        | C::ImportEscrow { .. }
+        | C::ProtectiveClaim { .. }
+        | C::Refund { .. } => Sensitive,
+        C::Claim { .. }
+        | C::MonitorEnroll { .. }
+        | C::MonitorSucceed { .. }
+        | C::MonitorPublicKnowledge { .. }
+        | C::MonitorComplete { .. }
+        | C::MonitorRecoveryCheck { .. }
+        | C::MonitorSet { .. }
+        | C::MonitorTick { .. }
+        | C::MonitorStatus { .. } => Denied,
+        C::External { operation, .. } => match operation {
+            E::Status
+            | E::Query { .. }
+            | E::Observe
+            | E::Abort
+            | E::TrackFunding { .. }
+            | E::ContinueOriginal { .. } => Ordinary,
+            E::VerifyDelivery { action, .. } => match action {
+                cec_swap_base::nam::ExternalAction::Fund
+                | cec_swap_base::nam::ExternalAction::Claim
+                | cec_swap_base::nam::ExternalAction::Refund => Ordinary,
+                _ => Denied,
+            },
+            E::PrepareBitcoin { .. }
+            | E::SignBitcoin { .. }
+            | E::ReplaceBitcoin { .. }
+            | E::Submit { .. } => Sensitive,
+            E::Prepare { .. } | E::Sign { .. } => Denied,
+        },
+    }
+}
+
 pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
     use ActionClass::*;
     use TypedRuntimeCommand as T;
@@ -1583,7 +1867,8 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
         T::Swap { operation } => {
             use crate::swap_owner::{Command as C, ExternalCommand as E};
             match operation {
-                C::Status { .. } | C::MonitorStatus { .. } => Read,
+                C::Status { .. } | C::MonitorStatus { .. }
+                | C::Timeline { .. } | C::NativeOriginal { .. } | C::ReviewNativeAction { .. } => Read,
                 C::Offer { operation } => if operation.read_only() { Read } else { Ordinary },
                 C::Approve { .. }
                 | C::Fund { .. }
@@ -1960,6 +2245,142 @@ mod tests {
             assert!(gate.admit_runtime(Some(&grant), &command).is_err());
         }
     }
+
+    #[cfg(all(feature = "pndr-send-candidate", target_os = "linux"))]
+    #[test]
+    fn managed_native_swap_grants_require_current_scope_and_exact_approval() {
+        use crate::swap_owner::{Command as C, ExternalCommand as E};
+        use std::{
+            fs::File,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+
+        let (gate, session) = opened(true);
+        let wrap = |operation| TypedRuntimeCommand::Swap { operation };
+        let continuation = wrap(C::Continue {
+            command_id: hex::encode([3; 16]),
+        });
+        let legacy = gate.preview_runtime(&session, &continuation).unwrap();
+        let legacy = gate.approve_ordinary(&session, &legacy).unwrap();
+        let trade = hex::encode([4; 32]);
+        let timeline = wrap(C::Timeline {
+            trade_id_hex: trade.clone(),
+        });
+        let external_status = wrap(C::External {
+            trade_id_hex: trade.clone(),
+            operation: E::Status,
+        });
+        let read = gate.session_wire(&session).unwrap();
+        assert!(gate.admit_runtime(Some(&read), &timeline).is_err());
+        assert!(gate.admit_runtime(Some(&read), &external_status).is_ok());
+
+        let current = Arc::new(AtomicBool::new(true));
+        let selected = current.clone();
+        let check: NativeSwapLeaseCheck = Arc::new(move || {
+            if !selected.load(Ordering::Acquire) {
+                return Err(crate::WalletError::RecoveryGuarded);
+            }
+            let open = || File::open("/dev/null").map_err(|_| crate::WalletError::Io);
+            Ok(NativeSwapSelectionLease::new(open()?, open()?))
+        });
+        gate.bind_native_swap_selection(&session, check.clone())
+            .unwrap();
+        assert!(gate.lease_selected_native_swap().is_ok());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        assert!(gate.check_runtime_grant(&legacy, &continuation).is_err());
+        assert!(gate.preview_runtime(&session, &continuation).is_err());
+        assert!(gate.admit_runtime(Some(&read), &timeline).is_ok());
+        assert!(gate.check_runtime_grant(&read, &external_status).is_err());
+        assert!(gate.admit_runtime(Some(&read), &external_status).is_err());
+        let preview = gate
+            .preview_native_swap(&session, &external_status, deadline, None)
+            .unwrap();
+        let grant = gate.approve_ordinary(&session, &preview).unwrap();
+        assert!(gate.admit_runtime(Some(&grant), &external_status).is_ok());
+        assert!(gate.admit_runtime(Some(&grant), &external_status).is_err());
+
+        let refund = wrap(C::Refund {
+            admission: None,
+            command_id: hex::encode([5; 16]),
+            trade_id_hex: trade,
+            fee: 1,
+        });
+        let review = Some([6; 32]);
+        assert!(gate.preview_runtime(&session, &refund).is_err());
+        assert!(
+            gate.preview_native_swap(&session, &refund, Instant::now(), review)
+                .is_err()
+        );
+        assert!(
+            gate.preview_native_swap(&session, &refund, deadline, None)
+                .is_err()
+        );
+        assert!(
+            gate.preview_native_swap(&session, &continuation, deadline, review)
+                .is_err()
+        );
+        let preview = gate
+            .preview_native_swap(&session, &refund, deadline, review)
+            .unwrap();
+        assert_eq!(
+            gate.pending_sensitive_deadline(&session, &preview).unwrap(),
+            deadline
+        );
+        assert!(gate.approve_ordinary(&session, &preview).is_err());
+        let grant = gate
+            .approve_sensitive_authenticated(&session, &preview)
+            .unwrap();
+        assert!(gate.check_runtime_grant(&grant, &continuation).is_err());
+        assert!(gate.check_runtime_grant(&grant, &refund).is_ok());
+
+        current.store(false, Ordering::Release);
+        assert!(gate.lease_selected_native_swap().is_err());
+        assert!(gate.check_runtime_grant(&grant, &refund).is_err());
+        assert!(gate.admit_runtime(Some(&grant), &refund).is_err());
+        assert!(gate.admit_runtime(Some(&read), &timeline).is_err());
+        current.store(true, Ordering::Release);
+        gate.bind_native_swap_selection(&session, check).unwrap();
+        assert!(gate.admit_runtime(Some(&grant), &refund).is_err());
+
+        let preview = gate
+            .preview_native_swap(&session, &refund, deadline, review)
+            .unwrap();
+        let grant = gate
+            .approve_sensitive_authenticated(&session, &preview)
+            .unwrap();
+        assert_eq!(
+            gate.admit_runtime_with_native_swap_review(Some(&grant), &refund)
+                .unwrap(),
+            review
+        );
+        assert!(gate.admit_runtime(Some(&grant), &refund).is_err());
+
+        let preview = gate
+            .preview_native_swap(&session, &continuation, deadline, None)
+            .unwrap();
+        let grant = gate.approve_ordinary(&session, &preview).unwrap();
+        assert_eq!(
+            gate.admit_runtime_with_native_swap_review(Some(&grant), &continuation)
+                .unwrap(),
+            None
+        );
+        assert!(gate.admit_runtime(Some(&grant), &continuation).is_err());
+
+        gate.revoke();
+        let session = gate
+            .open_session_if(&gate.authentication_stamp().unwrap())
+            .unwrap();
+        assert!(gate.has_native_swap_selection());
+        assert!(gate.lease_selected_native_swap().is_err());
+        assert!(gate.preview_runtime(&session, &refund).is_err());
+        assert!(
+            gate.preview_native_swap(&session, &refund, deadline, review)
+                .is_err()
+        );
+        let read = gate.session_wire(&session).unwrap();
+        assert!(gate.admit_runtime(Some(&read), &timeline).is_err());
+    }
+
     #[test]
     fn sensitive_scope_config_foreign_process_and_late_authentication_refuse() {
         let (gate, session) = opened(true);

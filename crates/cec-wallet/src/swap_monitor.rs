@@ -932,6 +932,7 @@ mod tests {
             native_command: row.native_command,
             intent: WorkflowIntent::Swap(crate::swap_owner::SwapApproval {
                 admission: None,
+                reviewed_inputs: None,
                 trade: row.trade,
                 branch: 2,
                 fee: 1,

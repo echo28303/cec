@@ -5984,10 +5984,12 @@ fn s09_protected_authority_scope(path: &Path) -> bool {
         || cec_core::pndr_wallet_w06_s06_r2_binding::is_authority_root(path)
         || cec_core::pndr_wallet_w06_s09_binding::is_authority_root(path)
         || cec_core::pndr_wallet_w06_s10_binding::is_authority_root(path)
-        || ["p", "q", "r"].into_iter().any(|role| {
-            let root = Path::new(cec_core::pndr_swaps_s09_binding::RUN_ROOT);
-            path.as_os_str() == root.join(role).as_os_str()
-                || path.as_os_str() == root.join("w").join(role).join("account").as_os_str()
+        || cec_core::pndr_swaps_s09_binding::ROOTS.into_iter().any(|root| {
+            let root = Path::new(root);
+            ["p", "q", "r"].into_iter().any(|role| {
+                path.as_os_str() == root.join(role).as_os_str()
+                    || path.as_os_str() == root.join("w").join(role).join("account").as_os_str()
+            })
         })
         || cec_core::pndr_swaps_s18_binding::ROUTES
             .into_iter()
@@ -6047,8 +6049,11 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
             };
         }
     }
-    let swaps_s09 = Path::new(cec_core::pndr_swaps_s09_binding::RUN_ROOT);
-    if path.starts_with(swaps_s09) {
+    if let Some(swaps_s09) = cec_core::pndr_swaps_s09_binding::ROOTS
+        .into_iter()
+        .map(Path::new)
+        .find(|root| path.starts_with(root))
+    {
         return if path == swaps_s09
             || ["p", "q", "r"].into_iter().any(|role| {
                 path.starts_with(swaps_s09.join(role))
@@ -7862,33 +7867,35 @@ mod protected_worker_tests {
 
     #[test]
     fn swaps_s09_protected_original_authority_and_archive_routes_are_exact() {
-        let run = Path::new(cec_core::pndr_swaps_s09_binding::RUN_ROOT);
-        for role in ["p", "q", "r"] {
-            for path in [run.join(role), run.join("w").join(role).join("account")] {
-                assert!(s09_protected_authority_scope(&path));
-                assert_eq!(s28_archive_run(&path).unwrap(), run);
-                assert_eq!(
-                    local_archive_capacity(&path).unwrap(),
-                    cec_core::pndr_publication::Capacity::DposI5LocalV1
-                );
-                assert!(!s09_protected_authority_scope(&path.join("child")));
-                assert!(!s09_protected_authority_scope(&std::path::PathBuf::from(
-                    format!("{}/.", path.display())
-                )));
+        for root in cec_core::pndr_swaps_s09_binding::ROOTS {
+            let run = Path::new(root);
+            for role in ["p", "q", "r"] {
+                for path in [run.join(role), run.join("w").join(role).join("account")] {
+                    assert!(s09_protected_authority_scope(&path));
+                    assert_eq!(s28_archive_run(&path).unwrap(), run);
+                    assert_eq!(
+                        local_archive_capacity(&path).unwrap(),
+                        cec_core::pndr_publication::Capacity::DposI5LocalV1
+                    );
+                    assert!(!s09_protected_authority_scope(&path.join("child")));
+                    assert!(!s09_protected_authority_scope(&std::path::PathBuf::from(
+                        format!("{}/.", path.display())
+                    )));
+                }
             }
+            for path in [
+                run.to_owned(),
+                run.join("w/p"),
+                run.join("restored/bob"),
+                run.join("master"),
+                run.join("service-inputs"),
+            ] {
+                assert!(!s09_protected_authority_scope(&path));
+            }
+            assert!(s28_archive_run(&run.join("restored/bob")).is_err());
+            assert!(s28_archive_run(&run.join("w/p")).is_err());
+            assert_eq!(s28_archive_roles(run, false), &["p", "q", "r"]);
         }
-        for path in [
-            run.to_owned(),
-            run.join("w/p"),
-            run.join("restored/bob"),
-            run.join("master"),
-            run.join("service-inputs"),
-        ] {
-            assert!(!s09_protected_authority_scope(&path));
-        }
-        assert!(s28_archive_run(&run.join("restored/bob")).is_err());
-        assert!(s28_archive_run(&run.join("w/p")).is_err());
-        assert_eq!(s28_archive_roles(run, false), &["p", "q", "r"]);
     }
 
     #[test]

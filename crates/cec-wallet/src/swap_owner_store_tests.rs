@@ -578,6 +578,7 @@ fn confirm_request(store: &mut WalletStore, r: &pndr_send_store::SendRequestData
     let plan = r.swap.as_ref().unwrap();
     let approval = crate::swap_owner::SwapApproval {
         admission: None,
+        reviewed_inputs: None,
         trade: plan.trade,
         branch: plan.branch,
         fee: plan.fee,
@@ -585,7 +586,7 @@ fn confirm_request(store: &mut WalletStore, r: &pndr_send_store::SendRequestData
         delivery: quote,
     };
     store
-        .pndr_workflow_confirm_swap(r.local_command, &approval, r.command)
+        .pndr_workflow_confirm_swap(r.local_command, &approval, r.command, None)
         .unwrap();
     store.pndr_check_swap_workflow(r).unwrap();
 }

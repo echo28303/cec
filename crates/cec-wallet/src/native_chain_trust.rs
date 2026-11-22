@@ -534,6 +534,11 @@ pub(crate) fn requires_current(command: &crate::runtime_ipc::TypedRuntimeCommand
     match command {
         T::Status | T::Stop | T::Pause | T::CommandStatus { .. } => false,
         #[cfg(feature = "pndr-send-candidate")]
+        T::Swap {
+            operation: crate::swap_owner::Command::Timeline { .. }
+                | crate::swap_owner::Command::NativeOriginal { .. },
+        } => false,
+        #[cfg(feature = "pndr-send-candidate")]
         T::ContactPayment {
             operation:
                 crate::pndr_api::Command::Query { .. }

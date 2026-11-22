@@ -231,6 +231,53 @@ pub struct CanonicalCharge {
     pub paid: u64,
     pub principal_vout: u32,
 }
+/// Allowlisted facts from an existing authenticated attempt journal.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedAttemptStatus {
+    pub attempt: Digest32,
+    pub action: FeeClass,
+    pub fee_sats: u64,
+    pub candidate: Digest32,
+    pub transaction: Option<Digest32>,
+    pub dispatch_attempted: bool,
+    pub observed_in_mempool: bool,
+    pub historical_confirmation: Option<CanonicalCharge>,
+    pub current_confirmation: Option<CanonicalCharge>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BitcoinStatus {
+    pub genesis: Digest32,
+    pub terms: Digest32,
+    pub attempts: Vec<RetainedAttemptStatus>,
+    pub attempts_complete: bool,
+    pub possibly_exposed: bool,
+    pub retained_public_claim_transaction: Option<Digest32>,
+    pub historical_funding: Option<HistoricalFunding>,
+    pub funding: Option<CanonicalCharge>,
+    pub tip: Option<BitcoinStatusTip>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalFunding {
+    pub transaction: Digest32,
+    pub principal_vout: u32,
+    pub block: Cursor,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BitcoinStatusTip {
+    pub tip: Cursor,
+    pub median_time_past: u64,
+    pub observed_at: u64,
+    pub block_time: u64,
+    pub required_confirmations: u32,
+    pub refund_time_reached: bool,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Accounting {
     pub ceiling: u64,
@@ -803,6 +850,140 @@ impl LocalNamAdapter {
     ) -> EngineResult<()> {
         Self::check_identity(rpc, selected)
     }
+    /// Check a new CEC exposure against the selected current Bitcoin Core
+    /// session, both branch reserves and the exact intended funding input.
+    /// This samples liquidity before use. It neither reserves the coins nor
+    /// establishes that any swap funding transaction exists or is final.
+    pub fn verify_new_exposure(
+        rpc: &CoreRpc,
+        selected: &SelectedLocalPolicy,
+        terms: &terms::Terms,
+        funding_input: OutPoint,
+        funding_fee_sats: u64,
+    ) -> EngineResult<()> {
+        selected.check(terms)?;
+        Self::check_identity(rpc, selected)?;
+        let (tip, _, current, _) = Self::read_checked_tip(rpc, selected, &terms.timing, now()?)?;
+        terms.check_negotiation_time(current)?;
+        if [selected.claim_fee_reserve, selected.refund_fee_reserve].contains(&funding_input) {
+            return Err(cec_swap_core::Error::Fee);
+        }
+
+        let mempool = rpc.call("getmempoolinfo", &[], None).map_err(error)?;
+        let policy_floor = selected
+            .minimum_sat_vbyte
+            .checked_mul(1000)
+            .ok_or(cec_swap_core::Error::Fee)?;
+        let relay = parse_btc_sats(&mempool["minrelaytxfee"].to_string()).map_err(error)?;
+        let mempool_floor = parse_btc_sats(&mempool["mempoolminfee"].to_string()).map_err(error)?;
+        let rate = policy_floor.max(relay).max(mempool_floor);
+        let required_fee = |vsize: u64| {
+            rate.checked_mul(vsize)
+                .and_then(|total| total.checked_add(999))
+                .map(|total| total / 1000)
+                .ok_or(cec_swap_core::Error::Fee)
+        };
+
+        let refund = selected.refund_script()?;
+        let funding_coin =
+            Self::checked_available_coin(rpc, selected, &tip, funding_input, &refund)?;
+        let funding =
+            Self::funding_transaction(selected, terms, &[funding_coin], &refund, funding_fee_sats)?;
+        let mut sized_funding = funding.clone();
+        sized_funding.input[0].witness.push([0; 73]);
+        sized_funding.input[0].witness.push([0; 33]);
+        if funding_fee_sats < required_fee(sized_funding.vsize() as u64)? {
+            return Err(cec_swap_core::Error::Fee);
+        }
+
+        for (path, point, script, fee) in [
+            (
+                Path::Claim,
+                selected.claim_fee_reserve,
+                selected.claim_script()?,
+                &terms.fees.external_claim,
+            ),
+            (
+                Path::Refund,
+                selected.refund_fee_reserve,
+                refund,
+                &terms.fees.external_refund,
+            ),
+        ] {
+            let fee_coin = Self::checked_available_coin(rpc, selected, &tip, point, &script)?;
+            let ceiling = u64::try_from(fee.ceiling).map_err(|_| cec_swap_core::Error::Fee)?;
+            let spend = SpendIntent {
+                escrow: selected.escrow.clone(),
+                principal: FundingCoin {
+                    parent: funding.clone(),
+                    vout: 0,
+                },
+                fee_coin,
+                destination: script,
+                fee_sats: ceiling,
+                policy: FeePolicy {
+                    maximum_sats: ceiling,
+                    minimum_sat_vbyte: selected.minimum_sat_vbyte,
+                    dust_sats: selected.dust_sats()?,
+                },
+                path,
+            };
+            let vsize = spend.estimate_fee_sats(1).map_err(error)?;
+            if ceiling < required_fee(vsize)? {
+                return Err(cec_swap_core::Error::Fee);
+            }
+        }
+        Self::require_core_tip(rpc, &tip)?;
+        terms.check_negotiation_time(now()?)
+    }
+
+    fn checked_available_coin(
+        rpc: &CoreRpc,
+        selected: &SelectedLocalPolicy,
+        tip: &Cursor,
+        point: OutPoint,
+        script: &ScriptBuf,
+    ) -> EngineResult<FundingCoin> {
+        let unspent = rpc
+            .call(
+                "gettxout",
+                &[
+                    point.txid.to_string(),
+                    point.vout.to_string(),
+                    "true".into(),
+                ],
+                None,
+            )
+            .map_err(error)?;
+        let confirmations = unspent["confirmations"].as_u64().ok_or_else(state)?;
+        let coinbase = unspent["coinbase"].as_bool().ok_or_else(state)?;
+        let sats = parse_btc_sats(&unspent["value"].to_string()).map_err(error)?;
+        if blockhash(&unspent["bestblock"])? != tip.hash
+            || confirmations < u64::from(selected.confirmations)
+            || confirmations > u64::from(tip.height - selected.anchor.height)
+            || (coinbase
+                && confirmations < u64::from(bitcoin::blockdata::constants::COINBASE_MATURITY))
+            || hexbytes(&unspent["scriptPubKey"]["hex"])? != script.as_bytes()
+        {
+            return Err(state());
+        }
+        let raw = rpc
+            .call("getrawtransaction", &[point.txid.to_string()], None)
+            .map_err(error)?;
+        let coin = FundingCoin {
+            parent: tx(&raw)?,
+            vout: point.vout,
+        };
+        let output = coin.output().map_err(error)?;
+        if coin.outpoint() != point
+            || output.value.to_sat() != sats
+            || output.script_pubkey != *script
+        {
+            return Err(state());
+        }
+        Ok(coin)
+    }
+
     pub fn verify_selected_service_with_core_process(
         rpc: &CoreRpc,
         selected: &SelectedLocalPolicy,
@@ -947,17 +1128,6 @@ impl LocalNamAdapter {
                 .map_or(&self.recovery.selected, |r| &r.selected),
             self.core_process.as_ref(),
         )?;
-        let info = self.call("getblockchaininfo", &[])?;
-        let tip = Cursor {
-            height: info["blocks"]
-                .as_u64()
-                .and_then(|v| v.try_into().ok())
-                .ok_or_else(state)?,
-            hash: blockhash(&info["bestblockhash"])?,
-        };
-        let header = self.call("getblockheader", &[tip.hash.to_string(), "true".into()])?;
-        let timestamp = header["time"].as_u64().ok_or_else(state)?;
-        let mtp = header["mediantime"].as_u64().ok_or_else(state)?;
         let current = now()?;
         #[cfg(feature = "local-fault-tests")]
         let current = self
@@ -966,28 +1136,61 @@ impl LocalNamAdapter {
             .map(|clock| clock.sample().map(|sample| sample.0))
             .transpose()?
             .unwrap_or(current);
-        let timing = &self.terms.timing;
+        Self::read_checked_tip(
+            &self.rpc,
+            &self.recovery.selected,
+            &self.terms.timing,
+            current,
+        )
+    }
+
+    fn read_checked_tip(
+        rpc: &CoreRpc,
+        selected: &SelectedLocalPolicy,
+        timing: &terms::Timing,
+        current: u64,
+    ) -> EngineResult<(Cursor, u64, u64, u64)> {
+        let info = rpc.call("getblockchaininfo", &[], None).map_err(error)?;
+        let tip = Cursor {
+            height: info["blocks"]
+                .as_u64()
+                .and_then(|v| v.try_into().ok())
+                .ok_or_else(state)?,
+            hash: blockhash(&info["bestblockhash"])?,
+        };
+        let header = rpc
+            .call(
+                "getblockheader",
+                &[tip.hash.to_string(), "true".into()],
+                None,
+            )
+            .map_err(error)?;
+        let timestamp = header["time"].as_u64().ok_or_else(state)?;
+        let mtp = header["mediantime"].as_u64().ok_or_else(state)?;
         if timestamp > current.saturating_add(timing.clock_uncertainty)
-            || current.saturating_sub(timestamp) > self.recovery.selected.maximum_tip_age
+            || current.saturating_sub(timestamp) > selected.maximum_tip_age
             || mtp > current.saturating_add(timing.clock_uncertainty)
             || current.saturating_sub(mtp)
                 > timing
                     .external_clock_lag
                     .saturating_add(timing.clock_uncertainty)
-            || tip.height < self.recovery.selected.anchor.height
-            || tip.height - self.recovery.selected.anchor.height
-                > self.recovery.selected.maximum_scan_blocks
+            || tip.height < selected.anchor.height
+            || tip.height - selected.anchor.height > selected.maximum_scan_blocks
         {
             return Err(state());
         }
-        self.same_tip(&tip)?;
+        Self::require_core_tip(rpc, &tip)?;
         Ok((tip, mtp, current, timestamp))
     }
-    fn same_tip(&self, tip: &Cursor) -> EngineResult<()> {
-        if blockhash(&self.call("getbestblockhash", &[])?)? != tip.hash {
+
+    fn require_core_tip(rpc: &CoreRpc, tip: &Cursor) -> EngineResult<()> {
+        if blockhash(&rpc.call("getbestblockhash", &[], None).map_err(error)?)? != tip.hash {
             return Err(state());
         }
         Ok(())
+    }
+    fn same_tip(&self, tip: &Cursor) -> EngineResult<()> {
+        Self::require_core_tip(&self.rpc, tip)
     }
     fn canonical_transaction(
         &self,
@@ -1248,82 +1451,93 @@ impl LocalNamAdapter {
         self.same_tip(&tip)?;
         Ok(())
     }
+    fn funding_transaction(
+        selected: &SelectedLocalPolicy,
+        terms: &terms::Terms,
+        inputs: &[FundingCoin],
+        change_script: &ScriptBuf,
+        fee_sats: u64,
+    ) -> EngineResult<Transaction> {
+        if inputs.is_empty()
+            || inputs.len() > 16
+            || *change_script != selected.refund_script()?
+            || fee_sats == 0
+            || fee_sats
+                > u64::try_from(terms.fees.external_funding.ceiling)
+                    .map_err(|_| cec_swap_core::Error::Fee)?
+        {
+            return Err(cec_swap_core::Error::Fee);
+        }
+        let mut total = 0u64;
+        let mut seen = std::collections::BTreeSet::new();
+        for coin in inputs {
+            if !seen.insert(coin.outpoint()) {
+                return Err(cec_swap_core::Error::Fee);
+            }
+            total = total
+                .checked_add(coin.output().map_err(error)?.value.to_sat())
+                .filter(|v| *v <= MAX_MONEY)
+                .ok_or(cec_swap_core::Error::Fee)?;
+        }
+        let principal =
+            u64::try_from(terms.external_atoms).map_err(|_| cec_swap_core::Error::Fee)?;
+        let change = total
+            .checked_sub(principal)
+            .and_then(|v| v.checked_sub(fee_sats))
+            .ok_or(cec_swap_core::Error::Fee)?;
+        if principal
+            < selected
+                .dust_relay_sat_kvb
+                .checked_mul(110)
+                .and_then(|n| n.checked_add(999))
+                .map(|n| n / 1000)
+                .ok_or(cec_swap_core::Error::Fee)?
+            || (change > 0 && change < selected.dust_sats()?)
+        {
+            return Err(cec_swap_core::Error::Fee);
+        }
+        let mut output = vec![TxOut {
+            value: Amount::from_sat(principal),
+            script_pubkey: selected.escrow.script_pubkey().map_err(error)?,
+        }];
+        if change > 0 {
+            output.push(TxOut {
+                value: Amount::from_sat(change),
+                script_pubkey: change_script.clone(),
+            });
+        }
+        Ok(Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: inputs
+                .iter()
+                .map(|c| TxIn {
+                    previous_output: c.outpoint(),
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence(0xfffffffd),
+                    witness: Witness::new(),
+                })
+                .collect(),
+            output,
+        })
+    }
+
     fn build(&self, action: &ExternalAction) -> EngineResult<(Transaction, Option<SpendIntent>)> {
         match action {
             ExternalAction::Fund {
                 inputs,
                 change_script,
                 fee_sats,
-            } => {
-                if inputs.is_empty()
-                    || inputs.len() > 16
-                    || *change_script != self.recovery.selected.refund_script()?
-                    || *fee_sats == 0
-                    || *fee_sats > self.ceiling(FeeClass::Funding)
-                {
-                    return Err(cec_swap_core::Error::Fee);
-                }
-                let mut total = 0u64;
-                let mut seen = std::collections::BTreeSet::new();
-                for coin in inputs {
-                    if !seen.insert(coin.outpoint()) {
-                        return Err(cec_swap_core::Error::Fee);
-                    }
-                    total = total
-                        .checked_add(coin.output().map_err(error)?.value.to_sat())
-                        .filter(|v| *v <= MAX_MONEY)
-                        .ok_or(cec_swap_core::Error::Fee)?;
-                }
-                let principal = u64::try_from(self.terms.external_atoms)
-                    .map_err(|_| cec_swap_core::Error::Fee)?;
-                let change = total
-                    .checked_sub(principal)
-                    .and_then(|v| v.checked_sub(*fee_sats))
-                    .ok_or(cec_swap_core::Error::Fee)?;
-                if principal
-                    < self
-                        .recovery
-                        .selected
-                        .dust_relay_sat_kvb
-                        .checked_mul(110)
-                        .and_then(|n| n.checked_add(999))
-                        .map(|n| n / 1000)
-                        .ok_or(cec_swap_core::Error::Fee)?
-                    || (change > 0 && change < self.recovery.selected.dust_sats()?)
-                {
-                    return Err(cec_swap_core::Error::Fee);
-                }
-                let mut output = vec![TxOut {
-                    value: Amount::from_sat(principal),
-                    script_pubkey: self
-                        .recovery
-                        .selected
-                        .escrow
-                        .script_pubkey()
-                        .map_err(error)?,
-                }];
-                if change > 0 {
-                    output.push(TxOut {
-                        value: Amount::from_sat(change),
-                        script_pubkey: change_script.clone(),
-                    });
-                }
-                let unsigned = Transaction {
-                    version: transaction::Version::TWO,
-                    lock_time: absolute::LockTime::ZERO,
-                    input: inputs
-                        .iter()
-                        .map(|c| TxIn {
-                            previous_output: c.outpoint(),
-                            script_sig: ScriptBuf::new(),
-                            sequence: Sequence(0xfffffffd),
-                            witness: Witness::new(),
-                        })
-                        .collect(),
-                    output,
-                };
-                Ok((unsigned, None))
-            }
+            } => Ok((
+                Self::funding_transaction(
+                    &self.recovery.selected,
+                    &self.terms,
+                    inputs,
+                    change_script,
+                    *fee_sats,
+                )?,
+                None,
+            )),
             ExternalAction::Claim { fee_coin, fee_sats }
             | ExternalAction::Refund { fee_coin, fee_sats } => {
                 let funding = self.recovery.funding.as_ref().ok_or_else(state)?;
@@ -1825,6 +2039,166 @@ impl LocalNamAdapter {
         }
         Ok(())
     }
+
+    /// Inspect exact originals without learning, reconciling or dispatching.
+    /// The journal facts survive failure to authenticate a current chain cut.
+    pub fn read_status(&self, sample_chain: bool) -> EngineResult<BitcoinStatus> {
+        self.journal.check_current()?;
+        const MAX_ATTEMPTS: usize = 32;
+        let originals = &self.recovery.attempts[..self.recovery.attempts.len().min(MAX_ATTEMPTS)];
+        let mut attempts = Vec::with_capacity(originals.len());
+        for attempt in originals {
+            if let Some(signed) = &attempt.signed {
+                self.validate_signed(attempt, signed)?;
+            }
+            attempts.push(RetainedAttemptStatus {
+                attempt: attempt.id,
+                action: attempt.action.class(),
+                fee_sats: attempt.action.fee(),
+                candidate: attempt.unsigned.compute_txid().to_byte_array(),
+                transaction: attempt
+                    .signed
+                    .as_ref()
+                    .map(|tx| tx.compute_txid().to_byte_array()),
+                dispatch_attempted: attempt.dispatch_attempted,
+                observed_in_mempool: false,
+                historical_confirmation: attempt.canonical.clone(),
+                current_confirmation: None,
+            });
+        }
+        let mut status =
+            BitcoinStatus {
+                genesis: bitcoin::blockdata::constants::genesis_block(bitcoin::Network::Regtest)
+                    .block_hash()
+                    .to_byte_array(),
+                terms: self.terms_digest(),
+                attempts,
+                attempts_complete: self.recovery.attempts.len() <= MAX_ATTEMPTS,
+                possibly_exposed: self.recovery.possibly_exposed,
+                retained_public_claim_transaction: self
+                    .checked_public_preimage()?
+                    .as_ref()
+                    .and(self.recovery.observed_secret.as_ref())
+                    .map(|observed| observed.transaction.compute_txid().to_byte_array()),
+                historical_funding: self.recovery.funding.as_ref().map(|funding| {
+                    HistoricalFunding {
+                        transaction: funding.outpoint.txid.to_byte_array(),
+                        principal_vout: funding.outpoint.vout,
+                        block: funding.block.clone(),
+                    }
+                }),
+                funding: None,
+                tip: None,
+            };
+        if sample_chain && let Ok((tip, confirmations, funding)) = self.read_chain_status(originals)
+        {
+            for (attempt, (confirmation, mempool)) in status.attempts.iter_mut().zip(confirmations)
+            {
+                attempt.current_confirmation = confirmation;
+                attempt.observed_in_mempool = mempool;
+            }
+            status.funding = funding;
+            status.tip = Some(tip);
+        }
+        self.journal.check_current()?;
+        Ok(status)
+    }
+
+    /// A previously checked public reveal survives later chain reorganization.
+    /// Verify its exact journal, HTLC outpoint, witness path and hashlock.
+    pub fn read_public_preimage(&self) -> EngineResult<Option<Digest32>> {
+        self.journal.check_current()?;
+        let found = self.checked_public_preimage()?;
+        self.journal.check_current()?;
+        Ok(found)
+    }
+
+    fn checked_public_preimage(&self) -> EngineResult<Option<Digest32>> {
+        let Some(observed) = &self.recovery.observed_secret else {
+            return Ok(None);
+        };
+        let funding = self.recovery.funding.as_ref().ok_or_else(state)?;
+        let mut checked = ObservationState::new(funding.outpoint);
+        if observed.terms != self.terms_digest()
+            || funding.terms != observed.terms
+            || !checked
+                .learn_public_claim(&observed.transaction, &self.recovery.selected.escrow)
+                .map_err(error)?
+        {
+            return Err(state());
+        }
+        let found = checked.learned_secret.take().ok_or_else(state)?;
+        if &found != observed.secret() {
+            return Err(state());
+        }
+        Ok(Some(found))
+    }
+
+    fn read_chain_status(
+        &self,
+        attempts: &[Attempt],
+    ) -> EngineResult<(
+        BitcoinStatusTip,
+        Vec<(Option<CanonicalCharge>, bool)>,
+        Option<CanonicalCharge>,
+    )> {
+        let (tip, mtp, observed_at, block_time) = self.checked_tip_with_time()?;
+        let confirmations: Vec<_> = attempts
+            .iter()
+            .map(|attempt| {
+                let Some(raw) = &attempt.signed else {
+                    return (None, false);
+                };
+                // An unavailable RPC result carries no current confirmation.
+                let block = self.canonical_transaction(raw, &tip).ok().flatten();
+                let txid = raw.compute_txid();
+                let mempool = block.is_none()
+                    && attempt.dispatch_attempted
+                    && self.call("getmempoolentry", &[txid.to_string()]).is_ok()
+                    && self
+                        .call("getrawtransaction", &[txid.to_string(), "false".into()])
+                        .is_ok_and(|value| tx(&value).is_ok_and(|seen| &seen == raw));
+                (
+                    block.map(|block| CanonicalCharge {
+                        transaction: txid.to_byte_array(),
+                        wtxid: raw.compute_wtxid().to_byte_array(),
+                        block,
+                        paid: attempt.action.fee(),
+                        principal_vout: 0,
+                    }),
+                    mempool,
+                )
+            })
+            .collect();
+        let funding = match &self.recovery.funding {
+            Some(funding) => match self
+                .canonical_transaction(&funding.transaction, &tip)
+                .ok()
+                .flatten()
+            {
+                Some(block) => Some(CanonicalCharge {
+                    transaction: funding.outpoint.txid.to_byte_array(),
+                    wtxid: funding.transaction.compute_wtxid().to_byte_array(),
+                    block,
+                    paid: self.verify_funding_bytes(&funding.transaction, &tip)?,
+                    principal_vout: funding.outpoint.vout,
+                }),
+                None => None,
+            },
+            None => None,
+        };
+        self.same_tip(&tip)?;
+        let cut = BitcoinStatusTip {
+            tip,
+            median_time_past: mtp,
+            observed_at,
+            block_time,
+            required_confirmations: self.recovery.selected.confirmations,
+            refund_time_reached: refund_eligible(self.recovery.selected.escrow.expiry, mtp),
+        };
+        Ok((cut, confirmations, funding))
+    }
+
     fn verify_funding_bytes(&self, raw: &Transaction, tip: &Cursor) -> EngineResult<u64> {
         let principal =
             u64::try_from(self.terms.external_atoms).map_err(|_| cec_swap_core::Error::Fee)?;
@@ -1908,10 +2282,27 @@ impl LocalNamAdapter {
         Ok(fee_sats)
     }
     pub fn track_funding(&mut self, transaction: Digest32) -> EngineResult<CheckedExternalFunding> {
-        let id = Txid::from_byte_array(transaction);
         let (tip, _, _) = self.checked_tip()?;
-        let (raw, block) = self.find_canonical(id, &tip)?.ok_or_else(state)?;
-        self.verify_funding_bytes(&raw, &tip)?;
+        let funding = self.checked_funding_at(Txid::from_byte_array(transaction), &tip)?
+            .ok_or_else(state)?;
+        if self.recovery.funding.as_ref().is_some_and(|old| {
+            old.transaction != funding.transaction || old.outpoint != funding.outpoint
+        }) {
+            return Err(cec_swap_core::Error::State);
+        }
+        self.recovery.funding = Some(funding.clone());
+        self.commit()?;
+        Ok(funding)
+    }
+    fn checked_funding_at(
+        &self,
+        id: Txid,
+        tip: &Cursor,
+    ) -> EngineResult<Option<CheckedExternalFunding>> {
+        let Some((raw, block)) = self.find_canonical(id, tip)? else {
+            return Ok(None);
+        };
+        self.verify_funding_bytes(&raw, tip)?;
         let script = self
             .recovery
             .selected
@@ -1934,20 +2325,12 @@ impl LocalNamAdapter {
         if vout != 0 {
             return Err(state());
         }
-        let funding = CheckedExternalFunding {
+        Ok(Some(CheckedExternalFunding {
             terms: self.terms_digest(),
             outpoint: OutPoint { txid: id, vout },
             transaction: raw,
             block,
-        };
-        if self.recovery.funding.as_ref().is_some_and(|old| {
-            old.transaction != funding.transaction || old.outpoint != funding.outpoint
-        }) {
-            return Err(cec_swap_core::Error::State);
-        }
-        self.recovery.funding = Some(funding.clone());
-        self.commit()?;
-        Ok(funding)
+        }))
     }
     pub fn discover_funding(&mut self) -> EngineResult<CheckedExternalFunding> {
         if let Some(f) = &self.recovery.funding {
@@ -2024,10 +2407,18 @@ impl LocalNamAdapter {
         Ok(self.recovery.observed_secret.clone())
     }
     fn checked_spend(&self, raw: &Transaction, class: FeeClass) -> EngineResult<SpendIntent> {
+        let funding = self.recovery.funding.as_ref().ok_or_else(state)?;
+        self.checked_spend_against(raw, class, funding)
+    }
+    fn checked_spend_against(
+        &self,
+        raw: &Transaction,
+        class: FeeClass,
+        funding: &CheckedExternalFunding,
+    ) -> EngineResult<SpendIntent> {
         if !matches!(class, FeeClass::Claim | FeeClass::Refund) || raw.input.len() != 2 {
             return Err(state());
         }
-        let funding = self.recovery.funding.as_ref().ok_or_else(state)?;
         let expected = if class == FeeClass::Claim {
             self.recovery.selected.claim_fee_reserve
         } else {
@@ -2196,6 +2587,134 @@ impl LocalNamAdapter {
             available,
         })
     }
+    /// A refund review needs a fresh BTC view while preserving the journal
+    /// unchanged. An attempted funding original without a checked current
+    /// output, or a pending spend, cannot establish refund eligibility.
+    pub fn read_native_refund(&self) -> EngineResult<ExternalAbortObservation> {
+        self.journal.check_current()?;
+        let (tip, mtp, current, timestamp) = self.checked_tip_with_time()?;
+        let attempted_funding = self.recovery.attempts.iter().any(|attempt| {
+            attempt.dispatch_attempted && matches!(attempt.action, ExternalAction::Fund { .. })
+        });
+        let (outcome, exposed) = if self.possibly_exposed() {
+            (ExternalAbortState::Unknown, true)
+        } else if let Some(funding) = self.recovery.funding.as_ref() {
+            self.read_native_refund_funding(funding, &tip)?
+        } else {
+            let script = self.recovery.selected.escrow.script_pubkey().map_err(error)?;
+            let mut original = None;
+            let anchor = &self.recovery.selected.anchor;
+            let mut previous = anchor.hash;
+            let start = anchor.height.checked_add(1).ok_or_else(state)?;
+            for height in start..=tip.height {
+                let block = self.raw_block(height)?;
+                if block.header.prev_blockhash != previous {
+                    return Err(state());
+                }
+                previous = block.block_hash();
+                for raw in block.txdata {
+                    if raw.output.iter().any(|out| out.script_pubkey == script)
+                        && original.replace(raw.compute_txid()).is_some()
+                    {
+                        return Err(state());
+                    }
+                }
+            }
+            if previous != tip.hash {
+                return Err(state());
+            }
+            if let Some(original) = original {
+                let funding = self.checked_funding_at(original, &tip)?.ok_or_else(state)?;
+                self.read_native_refund_funding(&funding, &tip)?
+            } else {
+                let mut pending = false;
+                let mempool = self.call("getrawmempool", &[])?;
+                for id in mempool.as_array().ok_or_else(state)? {
+                    let raw = tx(&self.call(
+                        "getrawtransaction",
+                        &[id.as_str().ok_or_else(state)?.into(), "false".into()],
+                    )?)?;
+                    if raw.output.iter().any(|out| out.script_pubkey == script) {
+                        pending = true;
+                    }
+                }
+                let outcome = if pending {
+                    ExternalAbortState::Pending
+                } else if attempted_funding {
+                    ExternalAbortState::Unknown
+                } else {
+                    ExternalAbortState::NoFunding
+                };
+                (outcome, false)
+            }
+        };
+        let observation = ExternalAbortObservation {
+            terms: self.terms_digest(),
+            state: outcome,
+            observed_at: current,
+            checked_head_time: mtp,
+            checked_tip_time: timestamp,
+            head: tip,
+            possibly_exposed: exposed,
+        };
+        self.check_abort_observation(&observation)?;
+        self.journal.check_current()?;
+        Ok(observation)
+    }
+
+    fn read_native_refund_funding(
+        &self,
+        funding: &CheckedExternalFunding,
+        tip: &Cursor,
+    ) -> EngineResult<(ExternalAbortState, bool)> {
+        let Some((raw, block)) = self.find_canonical(funding.outpoint.txid, tip)? else {
+            return Ok((ExternalAbortState::Unknown, false));
+        };
+        if raw != funding.transaction {
+            return Err(state());
+        }
+        let mut previous = block.hash;
+        let mut outcome = (ExternalAbortState::Unspent, false);
+        for height in block.height..=tip.height {
+            let current = self.raw_block(height)?;
+            let hash = current.block_hash();
+            if (height == block.height && hash != block.hash)
+                || (height != block.height && current.header.prev_blockhash != previous)
+            {
+                return Err(state());
+            }
+            previous = hash;
+            for raw in current.txdata {
+                if !raw.input.iter().any(|i| i.previous_output == funding.outpoint) {
+                    continue;
+                }
+                if outcome.0 != ExternalAbortState::Unspent {
+                    return Err(state());
+                }
+                let mut observation = ObservationState::new(funding.outpoint);
+                if observation.learn_public_claim(&raw, &self.recovery.selected.escrow).map_err(error)? {
+                    outcome = (ExternalAbortState::Claimed, true);
+                    continue;
+                }
+                self.checked_spend_against(&raw, FeeClass::Refund, funding)?;
+                outcome = (
+                    if tip.height - height + 1 >= self.recovery.selected.confirmations {
+                        ExternalAbortState::Refunded
+                    } else {
+                        ExternalAbortState::Pending
+                    },
+                    false,
+                );
+            }
+        }
+        if previous != tip.hash {
+            return Err(state());
+        }
+        // A live external HTLC still admits competing spend and disclosure.
+        // It does not establish a safe native refund until its refund confirms.
+        Ok(outcome)
+    }
+
     pub fn observe_abort(&mut self) -> EngineResult<ExternalAbortObservation> {
         self.reconcile()?;
         if self.recovery.funding.is_none() {

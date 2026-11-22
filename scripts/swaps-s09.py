@@ -183,7 +183,9 @@ def publish_selection(path):
     for name in sources:
         need((C/name).is_file() and not (C/name).is_symlink() and (C/name).resolve() == C/name,
              'S09_EXACT_EXECUTING_SOURCE')
-    provenance = dict(scope='CEC-SWAPS S09-P2 one protected offer/bootstrap/settlement',
+    scope = ('CEC W21–W27.03 S09 protected wallet swap actions and original recovery'
+             if ROOT == base.W21_S09_ROOT else 'CEC-SWAPS S09-P2 one protected offer/bootstrap/settlement')
+    provenance = dict(scope=scope,
         source_head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=C,text=True).strip(),
         tracked_diff_sha256=hashlib.sha256(subprocess.check_output(['git','diff','--binary','HEAD'],cwd=C)).hexdigest(),
         source_files={n:dict(sha256=sha(C/n),bytes=(C/n).stat().st_size) for n in sorted(sources)},
@@ -249,10 +251,392 @@ def prepare(args):
         save(ROOT/'prepare-cleanup.json',capture.stop())
 
 
+def w21_pre_effect_context(root):
+    """Select the stopped first wallet run at its recorded contact refusal."""
+    need(root == base.W21_S09_ROOT and root.resolve(strict=True) == root,
+         'S09_W21_RESUME_EXACT_ROOT')
+    absent = ('trade.json', 'negotiation.json', 'contacts-result.json',
+              'w21-s09-accepted-quote.json', 'journey-result.json', 'restored-services.json',
+              'retention-pending.json', 'w21-contact-resume-started.json')
+    need(not any(os.path.lexists(root/name) for name in absent)
+         and not any(root.glob('resident-*')) and not any(root.glob('retained-services-*.json'))
+         and all((root/name).is_dir() and not any((root/name).iterdir())
+                 for name in ('requests', 'results')),
+         'S09_W21_RESUME_NO_PRIOR_SWAP_OR_PARTIAL_RESTORE')
+    names = (
+        'runtime.json', 'artifact-bindings.json', 'controller-parent.json',
+        'clock-origin.json', 'cleanup.json', 'core/setup.json', 'create-result.json',
+        's09-external-accounts.json', 'service-bootstrap-result.json', 'setup-result.json',
+        'retained-services.json', 'native/manifest.json', 'native/engine-genesis.json',
+        'native/pndr-local-authorization.json', 'native/processes.json',
+        'captures/s09-contacts/stderr',
+    )
+    for name in names:
+        path = root/name
+        need(path.is_file() and not path.is_symlink() and path.resolve(strict=True) == path,
+             'S09_W21_RESUME_ORIGINAL_CONTEXT_FILE')
+    parent = read(root/'controller-parent.json')
+    need(parent.get('schema') == 'cec-swaps-s09-parent-v1'
+         and parent.get('boot_id') == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+         and parent.get('budget_seconds') == 21600 and parent.get('cleanup_reserve_seconds') == 900
+         and type(parent.get('deadline_monotonic_ns')) is int
+         and time.monotonic_ns() + 900 * 10**9 < parent['deadline_monotonic_ns'],
+         'S09_W21_RESUME_ORIGINAL_PARENT')
+    cleanup = read(root/'cleanup.json')
+    children = cleanup.get('owned_children', [])
+    need(cleanup.get('success') is False and cleanup.get('native_stop_complete') is True
+         and cleanup.get('owner_stop_errors') == [] and cleanup.get('cleanup_overrun_seconds') == 0
+         and cleanup.get('original_parent_deadline_ns') == parent['deadline_monotonic_ns']
+         and [row.get('actual_exit') for row in children if row.get('label') == 's09-contacts'] == [101]
+         and all(type(row.get('actual_exit')) is int or type(row.get('actual_signal')) is int
+                 for row in children)
+         and b'SWAPS_S09_PHASE_FAIL class=S09_CONTACT_CURRENT_TRUST_REFUSED\n'
+             in (root/'captures/s09-contacts/stderr').read_bytes(),
+         'S09_W21_RESUME_STOPPED_CONTACT_REFUSAL')
+    processes = read(root/'native/processes.json')['processes']
+    need(len(processes) == 8 and all(row.get('terminal') == 'STOPPED_PIDFD_EXIT_OBSERVED'
+                                   for row in processes),
+         'S09_W21_RESUME_STOPPED_NATIVE')
+    need(read(root/'create-result.json') == dict(status='PASS', owners=3, authenticated_genesis=True)
+         and read(root/'setup-result.json') == dict(status='PASS', owners=3,
+                 actual_two_copy_protection=True, saved_kit_checked=True)
+         and [row['owner'] for row in read(root/'retained-services.json')['owners']] == list(DEVICES),
+         'S09_W21_RESUME_SAVED_OWNERS_AND_SERVICES')
+    return {name: sha(root/name) for name in names}, parent['deadline_monotonic_ns']
+
+
+W21_CLAIM_RESTORE = '230154413329655'
+W21_CLAIM_PREFLIGHT_RESTORE = '231094305289320'
+W21_CLAIM_PREFLIGHT_CLEANUP = 'cleanup-231094304271839.json'
+W21_CLAIM_PREFLIGHT_PINS = {
+    W21_CLAIM_PREFLIGHT_CLEANUP: '810040b3863b37df484e88f2cd9fac837d04f8d74ad50c2f9a2d0d3a722ecb41',
+    f'retained-services-{W21_CLAIM_PREFLIGHT_RESTORE}.json': 'd452a4f5332fc834aeee7563aaa3c550a8512514adf851f805b85c6e1ade848e',
+    f'restored-services-{W21_CLAIM_RESTORE}.json': 'f79e071b637ae2e92dc1705ad12674e07740189a970542e2e133cee04412e561',
+    'w21-claim-resume.json': 'd3a8262a9d3a8ee2066d4aa3938ee2ae5cae6c7b6a5b5866f6f5ca18df9843cf',
+    'w21-claim-resume-started.json': '98d0230e90ef43800bf354fc3e1dbc29a8b149ad84b6eee3f027f5d309a4239a',
+    'resident-2/inbox/000053.json': 'dc7af317a4e0a8dd92368ce38320add49324ad5475ec3a472bdeb6a46849cb58',
+    'resident-2/results/000053.json': 'a45d3a2562ee749edb750973d4fa8498724dc14dda8d2dd8b5e735e82752817b',
+    'resident-2/results/000051.json': '6172a8fa239348ba1069740ad4ae8c150d531e434b24dc28663b19abb8ef5656',
+    'native/processes.json': 'cfdff83bee2d64c9e45c92e03eb96a71417d2b552ac2a9ef8962ab11730c565b',
+}
+W21_NATIVE_CLAIM_RESTORE = '232827405271953'
+W21_NATIVE_CLAIM_CLEANUP = 'cleanup-232827404262097.json'
+W21_NATIVE_CLAIM_OBSERVATION_RESTORE = '234045590941140'
+W21_NATIVE_CLAIM_OBSERVATION_CLEANUP = 'cleanup-234045589991013.json'
+W21_NATIVE_CLAIM_OWNER_SOURCE = 'crates/cec-wallet/src/pndr_owner_backend.rs'
+W21_NATIVE_CLAIM_OWNER_SHA256 = 'e6508c4030e077f1a07400d79cd36d53cc4017e4c2e1836b46ea34c002ec34e6'
+W21_NATIVE_CLAIM_PINS = {
+    W21_NATIVE_CLAIM_CLEANUP: 'cb6292892f88e36d13669c3d511cf02a51411ee79b6971bb693ed95aecdb25ca',
+    f'retained-services-{W21_NATIVE_CLAIM_RESTORE}.json': 'c77dd796d3882ac128e45954983c1aafb30e5da358a432ec2b225a360a662cb3',
+    f'restored-services-{W21_CLAIM_PREFLIGHT_RESTORE}.json': '11e5cf5d60d811e313083a094561d0a8d7ba8a5b1f01e9f22ce4cd3da9a133a9',
+    'w21-claim-preflight-resume.json': 'c0225d41bfb1337c8dab951e1949d49e67ef015fa27f060b49e7d764946ef3d7',
+    'w21-claim-preflight-resume-started.json': '924d3cc9acec329866846a96631f6db86d72ca4d7b29aa00c82f325fba57f6a6',
+    'resident-1/inbox/000035.json': '56cfa65d2bc39313951ac5bbb92a28dce3db081563dd2c2966b78931252b544e',
+    'resident-1/results/000035.json': '92d80b583055402143f6deae256090b54e4694f12ab702a9fdf009aa04957645',
+    'resident-1/results/000032.json': 'b9d28472386a4bf2f5c8392fe0c8f252e443013bdf8e18310b09a8e367f60017',
+    'resident-1/results/000036.json': '6ebe9eca4f7c77a71e83904db58a456acf34e03ddf80f4afcc3df365606f639d',
+    'native/processes.json': '175f89d27bf41fa7b5ef9b2216821c22f735611b17a4bbbff5081cfc54cfb48c',
+    'results/external-terminal-external-claim.json': 'b30082164064412e1eb14133b875fc2199e17c2a9ff1801379141b92913f564a',
+    'passive-swap-reads.json': '288358510dea30d133b4dc5add117dd582aa7a59a05a8c6e85c911434a0a58a1',
+}
+W21_NATIVE_CLAIM_OBSERVATION_PINS = {
+    W21_NATIVE_CLAIM_OBSERVATION_CLEANUP: '767d74406b92c990f15ddddd2ba83dc94efcf02ca1929519d10213252397fc93',
+    f'retained-services-{W21_NATIVE_CLAIM_OBSERVATION_RESTORE}.json': '51da0690badd34508439844881ab1c7817d1b4f505d73ead07e8f3693b8997a1',
+    f'restored-services-{W21_NATIVE_CLAIM_RESTORE}.json': '84f7b8e3ce640931e2329e8aaaffe640e14da426b54bc1015f907ccc527f5809',
+    'w21-native-claim-resume.json': '0dd64435ee31ebaf01b2a46e70cffa13d0359179a52decf57a59a4a8f5a93ac7',
+    'w21-native-claim-resume-started.json': '35fa1f353f68705729c8557e128f271e5800b2e30a0e10042fe8b47917a31e2a',
+    'results/native-claim-resume-protected.json': 'c9133a9a8b2dc712bbdbf4a32adc36cbcafddfdb2c3fd9600432945e5a59999c',
+    'resident-1/inbox/000037.json': 'ed757fef56c63df02c480cd38d93136d669db2d8c502544fe170d67427c88142',
+    'resident-1/inbox/000045.json': '084bb01b180e1cb63bbd30ee635937e72e810216cfc6a14bd4d9a8c6a14fbf3f',
+    'resident-1/inbox/000046.json': '1227077494b3c0d2431bf81a97e94a7494bc758566d0aad7c43145ddb8bf74ee',
+    'resident-1/inbox/000047.json': 'd7f3ead5048698259373ce9ccb81e1dd85632c46134df1f8fed00d40fa1f5424',
+    'resident-1/results/000037.json': 'bc05e9e639df259e4bd08f12f06fe11c0d8abbb44f9342bfe81714cab79342ec',
+    'resident-1/results/000045.json': '4a9856f31a3c39bb92c90e02b5753eea62235313170bfcef17835d28297d3e36',
+    'resident-1/results/000046.json': '67fbdc346f4696f8e679d9e526cbc69337bfd0f368c5fadcd7f51a9d6c422738',
+    'resident-1/results/000047.json': '114d7c79595dd14a300df2c349f1427a470458006e5a948cab7f0aaeef620bb6',
+    'native/processes.json': '517c250327fc053a4332cb5eee1e9eccb0c96a0c1d301bc60c5af39eb4b95e0d',
+}
+
+
+def w21_claim_original(root):
+    def swap(name):
+        response = read(root/f'results/{name}.json')['response']
+        need(response['status'] in ('accepted', 'observed'), 'S09_W21_ORIGINAL_SWAP_OBSERVED')
+        return response['swap']
+
+    fund = swap('native-fund')
+    observed = swap('native-fund-query-11')
+    imported = swap('native-import')
+    tracked = swap('carol-track-funding')
+    prepared = swap('external-claim-prepare')
+    trade, tx, attempt = fund['trade_id_hex'], observed['transaction_id_hex'], prepared['attempt_id_hex']
+    command = (root/'resident-2/requests/native-fund.retained').read_text()
+    need(re.fullmatch(r'[0-9a-f]{32}', command)
+         and all(re.fullmatch(r'[0-9a-f]{64}', value) for value in (trade, tx, attempt))
+         and observed['original']['historical_protection'] is True
+         and bytes(observed['original']['command']).hex() == command
+         and all(row['trade_id_hex'] == trade for row in (observed, imported, tracked, prepared))
+         and imported['imported'] is True and imported['transaction_id_hex'] == tx
+         and tracked['external_funding_checked'] is True
+         and prepared['attempt_ids_hex'] == [attempt] and prepared['possibly_exposed'] is False
+         and prepared['accounting'][1]['unresolved_reserved'] == 1000,
+         'S09_W21_ORIGINAL_FUND_IMPORT_AND_CLAIM_PREPARE')
+    request = read(root/'resident-2/inbox/000049.json')
+    need(request['label'] == 'external-claim-sign' and request['action'] == 'bitcoin_claim_sign'
+         and request['operation'] == dict(op='external', trade_id_hex=trade,
+             operation=dict(operation='sign_bitcoin', attempt_id_hex=attempt, preimage_hex=None)),
+         'S09_W21_ORIGINAL_CLAIM_SIGN_REQUEST')
+    refusal = read(root/'results/external-claim-sign.json')['response']
+    need(refusal['status'] == 'refused' and refusal['error_code'] == 'AUTHORITY_GUARDED'
+         and refusal['swap'] is None and b'SWAP_STALE_OBSERVATION'
+             in (root/'captures/s09-resident-carol-03/stderr').read_bytes(),
+         'S09_W21_EXACT_STALE_REFUSAL')
+    return dict(trade=trade, native_fund=tx, fund_command=command, claim_attempt=attempt)
+
+
+def w21_claim_context(root, restore_id=W21_CLAIM_RESTORE):
+    need(root == base.W21_S09_ROOT and root.resolve(strict=True) == root,
+         'S09_W21_CLAIM_RESUME_EXACT_ROOT')
+    need(restore_id in (W21_CLAIM_RESTORE, W21_CLAIM_PREFLIGHT_RESTORE),
+         'S09_W21_CLAIM_RESUME_EXACT_RESTORE')
+    after_preflight = restore_id == W21_CLAIM_PREFLIGHT_RESTORE
+    marker = 'w21-claim-preflight-resume-started.json' if after_preflight else 'w21-claim-resume-started.json'
+    absent = (marker, 'retention-pending.json', 'journey-result.json',
+              f'restored-services-{restore_id}.json',
+              'results/external-claim-submit.json', 'results/external-terminal-external-claim.json',
+              'results/native-claim.json', 'results/onward.json', 'results/claim-resume-same-sign.json')
+    archives = [root/f'retained-services-{W21_CLAIM_RESTORE}.json']
+    if after_preflight:
+        archives.append(root/f'retained-services-{restore_id}.json')
+    need(not any(os.path.lexists(root/name) for name in absent)
+         and sorted(root.glob('retained-services-*.json')) == archives,
+         'S09_W21_CLAIM_RESUME_NO_LATER_ORIGINAL_OR_RESTORE')
+    limits = ((1, 24), (2, 54)) if after_preflight else ((1, 22), (2, 50))
+    for actor, limit in limits:
+        for kind in ('inbox', 'results'):
+            files = sorted((root/f'resident-{actor}'/kind).glob('*.json'))
+            need([p.name for p in files] == [f'{i:06}.json' for i in range(1, limit+1)],
+                 'S09_W21_CLAIM_RESUME_EXACT_STORED_COMMAND_PREFIX')
+    names = (
+        'runtime.json', 'artifact-bindings.json', 'controller-parent.json',
+        'clock-origin.json', 'core/setup.json', 'create-result.json', 'setup-result.json',
+        'native/manifest.json', 'native/engine-genesis.json', 'native/pndr-local-authorization.json',
+        'native/processes.json', 'cleanup-230154412401261.json',
+        f'retained-services-{W21_CLAIM_RESTORE}.json', 'w21-contact-resume.json',
+        'trade.json', 'negotiation.json', 'w21-s09-accepted-quote.json', 'w21-s09-bitcoin-policy.json',
+        'results/bootstrap.json', 'results/bootstrap-inputs.json',
+        'results/native-fund.json', 'results/native-fund-query-11.json', 'results/native-import.json',
+        'results/carol-track-funding.json', 'results/external-terminal-external-fund.json',
+        'results/external-claim-prepare.json', 'results/external-claim-sign.json',
+        'resident-2/inbox/000049.json', 'resident-2/results/000049.json',
+        'resident-2/requests/native-fund.retained', 'resident-2/requests/external-claim-sign.retained',
+        'captures/s09-resident-carol-03/stderr',
+    )
+    if after_preflight:
+        names = tuple(dict.fromkeys((*names, *W21_CLAIM_PREFLIGHT_PINS)))
+    for name in names:
+        path = root/name
+        need(path.is_file() and not path.is_symlink() and path.resolve(strict=True) == path,
+             'S09_W21_CLAIM_RESUME_ORIGINAL_CONTEXT_FILE')
+    parent = read(root/'controller-parent.json')
+    deadline = parent['deadline_monotonic_ns']
+    cleanup_name = W21_CLAIM_PREFLIGHT_CLEANUP if after_preflight else 'cleanup-230154412401261.json'
+    cleanup = read(root/cleanup_name)
+    processes = read(root/'native/processes.json')['processes']
+    need(parent['boot_id'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+         and time.monotonic_ns() + 900 * 10**9 < deadline
+         and cleanup['original_parent_deadline_ns'] == deadline
+         and cleanup['success'] is False and cleanup['native_stop_complete'] is True
+         and cleanup['owner_stop_errors'] == [] and cleanup['cleanup_overrun_seconds'] == 0
+         and all(type(row.get('actual_exit')) is int or type(row.get('actual_signal')) is int
+                 for row in cleanup['owned_children'])
+         and len(processes) == (24 if after_preflight else 16)
+         and all(row.get('terminal') == 'STOPPED_PIDFD_EXIT_OBSERVED' for row in processes),
+         'S09_W21_CLAIM_RESUME_STOPPED_ORIGINAL_PARENT')
+    terms = read(root/'trade.json')
+    need(terms['terms_digest'] == read(root/'negotiation.json')['terms_digest'],
+         'S09_W21_CLAIM_RESUME_ORIGINAL_SIGNED_TERMS')
+    w21_claim_original(root)
+    context = {name: sha(root/name) for name in names}
+    if after_preflight:
+        need(all(context[name] == digest for name, digest in W21_CLAIM_PREFLIGHT_PINS.items()),
+             'S09_W21_CLAIM_RESUME_EXACT_PREFLIGHT_STOP')
+    return context, deadline
+
+
+def w21_native_claim_original(root):
+    original = w21_claim_original(root)
+    accepted = read(root/'resident-1/results/000032.json')['outcome']['result']
+    result = read(root/'resident-1/results/000035.json')['outcome']['result']
+    request = read(root/'resident-1/inbox/000035.json')
+    response = result['response']
+    swap = response['swap']
+    command, digest, transaction = accepted['command_id'], accepted['command_request_sha256'], swap['transaction_id_hex']
+    native_command = swap['native_command_hex']
+    need(accepted['response']['status'] == 'unknown'
+         and accepted['response']['error_code'] == 'QUERY_COMMAND'
+         and re.fullmatch(r'[0-9a-f]{32}', command)
+         and all(re.fullmatch(r'[0-9a-f]{64}', value) for value in (digest, transaction, native_command))
+         and response['status'] == 'observed' and response['command_id'] == command
+         and result['command_request_sha256'] == swap['request_sha256_hex'] == digest
+         and request['action'] == 'query' and request['original_label'] == 'native-claim'
+         and swap['trade_id_hex'] == original['trade']
+         and swap['original_stage'] == 'candidate_retained'
+         and swap['original']['action'] == 'claim'
+         and swap['original']['proof_dispatched'] is True
+         and bytes(swap['original']['command']).hex() == command
+         and bytes(swap['original']['native_command']).hex() == native_command
+         and bytes(swap['original']['transaction']).hex() == transaction,
+         'S09_W21_RETAINED_CLAIM_CANDIDATE_AND_LOST_REPLY')
+    return dict(**original, command=command, request_sha=digest, transaction=transaction,
+        native_command=native_command)
+
+
+def w21_native_claim_route(restore_id):
+    if restore_id == W21_NATIVE_CLAIM_OBSERVATION_RESTORE:
+        return 'native-claim-observation'
+    return 'native-claim'
+
+
+def w21_native_claim_context(root, restore_id=W21_NATIVE_CLAIM_RESTORE):
+    need(root == base.W21_S09_ROOT and root.resolve(strict=True) == root
+         and restore_id in (W21_NATIVE_CLAIM_RESTORE, W21_NATIVE_CLAIM_OBSERVATION_RESTORE),
+         'S09_W21_NATIVE_CLAIM_EXACT_ROOT_AND_RESTORE')
+    after_observation = restore_id == W21_NATIVE_CLAIM_OBSERVATION_RESTORE
+    route = w21_native_claim_route(restore_id)
+    absent = (f'w21-{route}-resume-started.json', 'retention-pending.json',
+              f'restored-services-{restore_id}.json', 'journey-result.json', 'results/onward.json')
+    archive_ids = (W21_CLAIM_RESTORE, W21_CLAIM_PREFLIGHT_RESTORE, W21_NATIVE_CLAIM_RESTORE)
+    if after_observation:
+        archive_ids += (restore_id,)
+    need(not any(os.path.lexists(root/name) for name in absent)
+         and sorted(root.glob('retained-services-*.json')) == [
+             root/f'retained-services-{id}.json' for id in archive_ids],
+         'S09_W21_NATIVE_CLAIM_NO_LATER_RESTORE_OR_ONWARD')
+    for actor, limit in ((1, 47 if after_observation else 36), (2, 67)):
+        for kind in ('inbox', 'results'):
+            files = sorted((root/f'resident-{actor}'/kind).glob('*.json'))
+            need([p.name for p in files] == [f'{i:06}.json' for i in range(1, limit+1)],
+                 'S09_W21_NATIVE_CLAIM_EXACT_STORED_COMMAND_PREFIX')
+    pins = W21_NATIVE_CLAIM_OBSERVATION_PINS if after_observation else W21_NATIVE_CLAIM_PINS
+    prior_path = root/('w21-native-claim-resume.json' if after_observation else 'w21-claim-preflight-resume.json')
+    need(prior_path.resolve(strict=True) == prior_path
+         and sha(prior_path) == pins[prior_path.name],
+         'S09_W21_NATIVE_CLAIM_PRIOR_SELECTION')
+    prior = read(prior_path)
+    expected = {**prior['context'], **pins}
+    for name, digest in expected.items():
+        path = root/name
+        need(path.is_file() and path.resolve(strict=True) == path and sha(path) == digest,
+             'S09_W21_NATIVE_CLAIM_RETAINED_CONTEXT_CHANGED')
+    parent = read(root/'controller-parent.json')
+    deadline = parent['deadline_monotonic_ns']
+    cleanup = read(root/(W21_NATIVE_CLAIM_OBSERVATION_CLEANUP if after_observation else W21_NATIVE_CLAIM_CLEANUP))
+    processes = read(root/'native/processes.json')['processes']
+    need(parent['boot_id'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+         and deadline == prior['original_parent_deadline_ns'] == cleanup['original_parent_deadline_ns']
+         and time.monotonic_ns() + 900 * 10**9 < deadline
+         and cleanup['success'] is False and cleanup['native_stop_complete'] is True
+         and cleanup['owner_stop_errors'] == [] and cleanup['cleanup_overrun_seconds'] == 0
+         and len(processes) == (40 if after_observation else 32)
+         and all(row['terminal'] == 'STOPPED_PIDFD_EXIT_OBSERVED' for row in processes),
+         'S09_W21_NATIVE_CLAIM_STOPPED_ORIGINAL_PARENT')
+    original = w21_native_claim_original(root)
+    if after_observation:
+        w21_native_claim_observation(root, original)
+    return expected, deadline
+
+
+def w21_native_claim_observation(root, original):
+    protected = read(root/'results/native-claim-resume-protected.json')
+    request = read(root/'resident-1/inbox/000045.json')
+    accepted = read(root/'resident-1/results/000045.json')['outcome']['result']
+    unknown = read(root/'resident-1/results/000046.json')['outcome']['result']
+    response = accepted['response']
+    swap = response['swap']
+    need(protected['command_id'] == accepted['local_request_id'] == response['command_id']
+            == unknown['response']['command_id'] == original['command']
+         and protected['command_request_sha256'] == unknown['command_request_sha256'] == original['request_sha']
+         and protected['transaction_id_hex'] == swap['transaction_id_hex'] == original['transaction']
+         and swap['trade_id_hex'] == original['trade'] and swap['native_command_hex'] == original['native_command']
+         and request['action'] == 'continue_swap' and request['original_label'] == 'native-claim'
+         and request['approve'] is True and response['status'] == 'accepted'
+         and swap['proof_dispatched'] is True and swap['possibly_exposed'] is True
+         and unknown['response']['status'] == 'unknown'
+         and unknown['response']['error_code'] == 'QUERY_COMMAND' and unknown['response']['swap'] is None,
+         'S09_W21_ORIGINAL_PROTECTED_CONTINUATION_AND_UNKNOWN_OBSERVATION')
+
+
+def w21_resume_selection(store, path, expected, original_sources, *, funded=False,
+                         restore_id=W21_CLAIM_RESTORE, native_claim=False):
+    after_preflight = funded and restore_id == W21_CLAIM_PREFLIGHT_RESTORE
+    after_observation = native_claim and restore_id == W21_NATIVE_CLAIM_OBSERVATION_RESTORE
+    route = (w21_native_claim_route(restore_id) if native_claim else 'claim-preflight' if after_preflight
+             else 'claim' if funded else 'contact')
+    name = f'w21-{route}-resume.json'
+    need(path == ROOT/name and path.resolve(strict=True) == path
+         and path.is_file() and not path.is_symlink()
+         and path.stat().st_uid == os.geteuid() and path.stat().st_nlink == 1
+         and path.stat().st_mode & 0o077 == 0 and 0 < path.stat().st_size <= 131072
+         and re.fullmatch(r'[0-9a-f]{64}', expected) and sha(path) == expected,
+         'S09_W21_RESUME_EXACT_SELECTION')
+    selection = read(path)
+    if native_claim:
+        context, deadline = w21_native_claim_context(ROOT, restore_id)
+    else:
+        context, deadline = w21_claim_context(ROOT, restore_id) if funded else w21_pre_effect_context(ROOT)
+    schema = f'cec-wallet-w21-s09-{route}-resume-v1'
+    need(set(selection) == {'schema', 'run', 'context', 'original_parent_deadline_ns',
+                           'source_expected', 'build_id', 'roles'}
+         and selection['schema'] == schema
+         and selection['run'] == str(ROOT/'native') and selection['context'] == context
+         and selection['original_parent_deadline_ns'] == deadline
+         and set(selection['roles']) == {'wallet_test'},
+         'S09_W21_RESUME_SELECTION_CONTEXT')
+    sources = selection['source_expected']
+    need(type(sources) is dict and set(original_sources) <= set(sources) and len(sources) <= 256,
+         'S09_W21_RESUME_SOURCE_CLOSURE')
+    if after_preflight or native_claim:
+        prior_name = ('w21-native-claim-resume.json' if after_observation else
+                      'w21-claim-preflight-resume.json' if native_claim else 'w21-claim-resume.json')
+        prior = read(ROOT/prior_name)
+        controller = {'scripts/swaps-s09.py', 'scripts/test_swaps_s09_driver.py'}
+        prior_sources = prior['source_expected']
+        changed = controller
+        if native_claim and not after_observation:
+            changed = controller | {W21_NATIVE_CLAIM_OWNER_SOURCE}
+            need(sources.get(W21_NATIVE_CLAIM_OWNER_SOURCE) == W21_NATIVE_CLAIM_OWNER_SHA256
+                 and prior_sources.get(W21_NATIVE_CLAIM_OWNER_SOURCE) != W21_NATIVE_CLAIM_OWNER_SHA256
+                 and selection['roles']['wallet_test']['sha256'] != prior['roles']['wallet_test']['sha256'],
+                 'S09_W21_NATIVE_CLAIM_SELECTED_EXACT_OWNER_CORRECTION')
+        else:
+            need(selection['roles'] == prior['roles'], 'S09_W21_CLAIM_REUSES_WALLET_IMAGE')
+        need({name: digest for name, digest in sources.items() if name not in changed}
+             == {name: digest for name, digest in prior_sources.items() if name not in changed},
+             'S09_W21_CLAIM_PREFLIGHT_REUSES_WALLET_IMAGE_AND_RUST_SOURCE')
+    for name, digest in sources.items():
+        relative = Path(name)
+        file = C/relative
+        need(not relative.is_absolute() and relative.as_posix() == name
+             and relative.parts[0] in ('artifacts', 'crates', 'experiments', 'scripts', 'tools')
+             and not any(part in ('.', '..', '.git', '.local') for part in relative.parts)
+             and file.resolve(strict=True) == file and file.is_file() and sha(file) == digest,
+             'S09_W21_RESUME_SELECTED_SOURCE')
+    _, build = base.validated_build_selection(store, selection['build_id'])
+    row = selection['roles']['wallet_test']
+    need(set(row) == {'path', 'sha256', 'bytes'} and
+         row['path'] == str(store.object(row['sha256'])) and
+         build['roles'] == {'wallet_test': {k:row[k] for k in ('sha256', 'bytes')}}
+         and all(build['provenance'].get(k) == selection[k] for k in (
+             'schema', 'run', 'context', 'original_parent_deadline_ns', 'source_expected')),
+         'S09_W21_RESUME_WALLET_TEST_BINDING')
+    return selection
+
+
 class Journey(native.Journey):
     financial_ready = readiness.Journey.financial_ready
 
-    def __init__(self,resume=False,application_selection=None,application_selection_sha256=None,service_restore_id=None,resume_bootstrap=False,finalize=False,additional_runs_authority=None):
+    def __init__(self,resume=False,application_selection=None,application_selection_sha256=None,service_restore_id=None,resume_bootstrap=False,finalize=False,additional_runs_authority=None,resume_claim=False,resume_native_claim=False):
         self.resuming = resume
         self.finalizing = finalize
         self.resuming_bootstrap = resume_bootstrap
@@ -260,6 +644,11 @@ class Journey(native.Journey):
         self.service_restore_completed = False
         self.additional_runs_authority = additional_runs_authority
         self.application_selection_sha256 = application_selection_sha256
+        self.w21_native_claim_resume = ROOT == base.W21_S09_ROOT and resume and resume_native_claim
+        self.w21_native_claim_observation_resume = (self.w21_native_claim_resume
+            and service_restore_id == W21_NATIVE_CLAIM_OBSERVATION_RESTORE)
+        self.w21_claim_resume = ROOT == base.W21_S09_ROOT and resume and (resume_claim or resume_native_claim)
+        self.w21_pre_effect_resume = ROOT == base.W21_S09_ROOT and resume and not self.w21_claim_resume
         need(additional_runs_authority is None or (resume and finalize and not resume_bootstrap),
              'S09_ADDITIONAL_RUNS_FINAL_OBSERVATION_ONLY')
         self.plan = policy(ROOT/'reviewed-plan.json')
@@ -274,7 +663,19 @@ class Journey(native.Journey):
         self.application_selection = None
         need((application_selection is None)==(application_selection_sha256 is None),
              'S09_EXPLICIT_APPLICATION_SELECTION_PAIR')
-        if application_selection is not None:
+        wallet_resume = self.w21_pre_effect_resume or self.w21_claim_resume
+        if wallet_resume:
+            restores = ((W21_NATIVE_CLAIM_RESTORE, W21_NATIVE_CLAIM_OBSERVATION_RESTORE)
+                        if self.w21_native_claim_resume else
+                        (W21_CLAIM_RESTORE, W21_CLAIM_PREFLIGHT_RESTORE) if self.w21_claim_resume else ('first',))
+            need(service_restore_id in restores and application_selection is not None
+                 and not resume_bootstrap and not finalize and additional_runs_authority is None,
+                 'S09_W21_RESUME_EXACT_RESTORE')
+            self.application_selection = w21_resume_selection(store, Path(application_selection),
+                application_selection_sha256, build['provenance']['source_files'],
+                funded=self.w21_claim_resume, restore_id=service_restore_id,
+                native_claim=self.w21_native_claim_resume)
+        elif application_selection is not None:
             selection_path = Path(application_selection)
             need(sha(selection_path)==application_selection_sha256,
                  'S09_EXPLICIT_APPLICATION_SELECTION_DIGEST')
@@ -296,7 +697,7 @@ class Journey(native.Journey):
         for name,digest in build['provenance']['cargo_locks'].items():
             need(sha(C/name) == digest, 'S09_SELECTED_LOCK_CHANGED')
         base.Journey.__init__(self,**selected_application)
-        if service_restore_id is not None:
+        if service_restore_id is not None and not wallet_resume:
             need(resume and re.fullmatch(r'[1-9][0-9]{0,19}',service_restore_id) is not None
                  and self.application_selection is not None,
                  'S09_EXACT_SERVICE_RESTORE_SELECTION')
@@ -307,7 +708,7 @@ class Journey(native.Journey):
                  and provenance.get('service_restore_receipt_sha256')==sha(receipt)
                  and (resume_bootstrap or finalize or (not any(ROOT.glob('resident-*')) and not (ROOT/'trade.json').exists())),
                  'S09_ORIGINAL_SERVICE_RESTORE_CONTEXT')
-        if (ROOT/'core/setup.json').exists():
+        if (ROOT/'core/setup.json').exists() and not wallet_resume:
             need(self.application_selection is not None
                  and not (ROOT/'core/setup.json').is_symlink()
                  and self.run._swaps_s09_application_selection['build']['provenance'].get(
@@ -369,7 +770,8 @@ class Journey(native.Journey):
             extra = getattr(self,'additional_runs_authority',None)
             need(extra is not None or time.monotonic_ns()<original['deadline_monotonic_ns'],
                  'S09_ORIGINAL_PARENT_EXPIRED_OR_CHANGED')
-            if getattr(self,'resuming_bootstrap',False) or getattr(self,'finalizing',False):
+            if (getattr(self,'resuming_bootstrap',False) or getattr(self,'finalizing',False)
+                    or getattr(self, 'w21_claim_resume', False)):
                 need(self.service_restore_id is not None, 'S09_BOOTSTRAP_RESTORE_REQUIRED')
             else:
                 need(not (ROOT/'trade.json').exists()
@@ -377,6 +779,20 @@ class Journey(native.Journey):
                           or self.service_restore_id is not None or self.can_reexport_initial_bootstrap()),
                      'S09_APPLICATION_CORRECTION_PRE_SERVICE_BOOTSTRAP_ONLY')
             self.total_deadline_ns = original['deadline_monotonic_ns']
+            if getattr(self, 'w21_pre_effect_resume', False):
+                save(ROOT/'w21-contact-resume-started.json', dict(
+                    schema='cec-wallet-w21-s09-contact-resume-started-v1',
+                    selection_sha256=self.application_selection_sha256,
+                    original_parent_deadline_ns=self.total_deadline_ns))
+            if getattr(self, 'w21_claim_resume', False):
+                route = (w21_native_claim_route(self.service_restore_id)
+                         if getattr(self, 'w21_native_claim_resume', False)
+                         else 'claim-preflight' if self.service_restore_id == W21_CLAIM_PREFLIGHT_RESTORE
+                         else 'claim')
+                save(ROOT/f'w21-{route}-resume-started.json', dict(
+                    schema=f'cec-wallet-w21-s09-{route}-resume-started-v1',
+                    selection_sha256=self.application_selection_sha256,
+                    original_parent_deadline_ns=self.total_deadline_ns))
             if extra is not None:
                 self.enroll_additional_observation(parent,original)
         else:
@@ -858,7 +1274,7 @@ class Journey(native.Journey):
             need(b'SWAPS_S09_PHASE_PASS' in (folder/'stdout').read_bytes(),'S09_RESIDENT_HEALTHY_COMPLETION')
             return folder
         future = self.pool.submit(run)
-        self.residents[n] = dict(sequence=sequence,future=future)
+        self.residents[n] = dict(sequence=sequence,future=future,capture=owner_capture)
         def available():
             if future.done(): future.result(); raise RuntimeError('S09_RESIDENT_STOPPED_BEFORE_READY')
             return (directory/f'ready-{sequence:06}.json').exists()
@@ -917,9 +1333,60 @@ class Journey(native.Journey):
         state['future'].result(timeout=max(1,(self.total_deadline_ns-time.monotonic_ns())/1e9))
         del self.residents[n]
 
-    def swap(self,n,label,operation,financial=False,secret=False):
+    def passive_swap_reads(self, owner, trade, fund_tx):
+        """Check the selected resident's financial and Core state around reads."""
+        owner_directory = ROOT/'w'/('p','q','r')[owner]/'account'
+
+        def records():
+            entries = {}
+            for directory in ('wallet', 'swap-external', 'client'):
+                root = owner_directory/directory
+                need(root.is_dir(), 'S09_W21_PASSIVE_STORE_MISSING')
+                for path in root.rglob('*'):
+                    item = path.lstat()
+                    entries[str(path.relative_to(owner_directory))] = (
+                        item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns,
+                        item.st_ctime_ns, item.st_uid, item.st_mode, item.st_nlink)
+            return entries
+
+        def bitcoin():
+            return (self.core.rpc('getbestblockhash', deadline_ns=self.total_deadline_ns),
+                    sorted(self.core.rpc('getrawmempool', deadline_ns=self.total_deadline_ns)))
+
+        before, core_before = records(), bitcoin()
+        public_claim = read(ROOT/'results/external-terminal-external-claim.json')['transaction_id_hex']
+        for suffix in ('first', 'repeat'):
+            timeline = self.resident(owner, 'passive-timeline-'+suffix, 'timeline',
+                operation=dict(op='status', trade_id_hex=trade))['timeline']
+            cec = timeline['cec']
+            funding = cec['participant_fund'] or {}
+            bitcoin_timeline = timeline['bitcoin']
+            need(bytes(timeline['trade']).hex() == trade
+                 and bytes(funding.get('transaction') or []).hex() == fund_tx
+                 and funding.get('successor') is not None
+                 and cec['resolution_transaction'] is None
+                 and bitcoin_timeline['state'] == 'retained'
+                 and bitcoin_timeline['status']['funding'] is not None
+                 and bytes(bitcoin_timeline['status']['retained_public_claim_transaction'] or []).hex()
+                     == public_claim,
+                 'S09_W21_PASSIVE_TIMELINE')
+        after, core_after = records(), bitcoin()
+        need(before == after and core_before == core_after, 'S09_W21_PASSIVE_EFFECT')
+        save(ROOT/'passive-swap-reads.json', dict(
+            status='PASS', trade=trade, reads=2, unchanged_owner_entries=len(before),
+            bitcoin_tip=core_before[0], bitcoin_mempool_unchanged=True,
+            checked_directories=['wallet', 'swap-external', 'client']))
+
+    def swap(self,n,label,operation,financial=False,secret=False,lose_reply=False):
+        wallet_route = ROOT == base.W21_S09_ROOT
+        need(not lose_reply or wallet_route and operation['op'] == 'protective_claim',
+             'S09_SELECTED_CLAIM_REPLY_LOSS')
+        approval = dict(approve=True) if wallet_route else {}
+        if lose_reply:
+            approval['lose_reply'] = True
         try:
-            result = self.resident(n,label,'bitcoin_claim_sign' if secret else 'swap',operation=operation)
+            result = self.resident(n,label,'bitcoin_claim_sign' if secret else 'swap',
+                operation=operation, **approval)
         except RuntimeError:
             self.observe_uncertain(n,label,operation)
             raise
@@ -928,6 +1395,42 @@ class Journey(native.Journey):
         serial = 0
         last_swap = {}
         continued = False
+        if wallet_route and financial:
+            command = result['command_id']
+            need(re.fullmatch(r'[0-9a-f]{32}', command) is not None,
+                 'S09_W21_AUTHORIZED_ORIGINAL_ID')
+            last_swap['command_id'] = command
+            if lose_reply:
+                need(response['status'] == 'unknown', 'S09_W21_ACTUAL_UNKNOWN_REPLY')
+                last_swap['trade_id_hex'] = operation['trade_id_hex']
+                request_sha = result['command_request_sha256']
+                need(re.fullmatch(r'[0-9a-f]{64}', request_sha), 'S09_W21_LOST_REPLY_REQUEST_SHA')
+                # The reply was discarded at durable acceptance. Query only
+                # that original until it has an actual retained candidate, then
+                # reopen the same custody and query before any continuation.
+                def retained_candidate():
+                    nonlocal serial
+                    serial += 1
+                    row = self.resident(n, label+'-before-lock-'+str(serial), 'query',
+                        original_label=original)
+                    observed = row['response']
+                    need(observed.get('command_id') == command
+                         and row['command_request_sha256'] == request_sha
+                         and observed['status'] == 'observed', 'S09_W21_PRELOCK_ORIGINAL')
+                    evidence = observed.get('swap') or {}
+                    need(evidence.get('request_sha256_hex') == request_sha, 'S09_W21_PRELOCK_ORIGINAL_SHA')
+                    return evidence if evidence.get('transaction_id_hex') else None
+                candidate = self.until(retained_candidate, bool,
+                    'S09_W21_LOST_REPLY_CANDIDATE_PENDING', seconds=1800)
+                last_swap.update(candidate)
+                # Let the original owning actor complete its in-flight
+                # release. The cold wallet must authenticate the same result
+                # after the caller's reply was lost.
+                self.wait_native_claim_checkpoint(n, candidate['transaction_id_hex'], label)
+                self.close_resident(n, label+'-lock')
+                self.open_resident(n, money=True)
+                response = self.cold_claim_original(n, label, command, request_sha,
+                    candidate['transaction_id_hex'])
         while True:
             need(response['status'] not in ('refused','stopped'),'S09_ORIGINAL_SWAP_REFUSED')
             value = response.get('swap') or {}
@@ -943,10 +1446,16 @@ class Journey(native.Journey):
             elif not financial:
                 self.observe_uncertain(n,label,operation)
                 raise RuntimeError('S09_RETAINED_NONFINANCIAL_RESULT_UNCERTAIN_'+label)
-            if response['status']=='deferred' and not continued and (response.get('swap') or response.get('contact_payment')):
-                need(financial and not continued and response.get('error_code')=='TRANSPORT_BUSY',
+            original_uncertain = (lose_reply and response['status'] == 'observed'
+                                  and value.get('original_stage') in (
+                                      'intent_retained', 'preparing', 'candidate_retained')
+                                  and response.get('command_id') == command)
+            if not continued and (original_uncertain or response['status']=='deferred'
+                    and (response.get('swap') or response.get('contact_payment'))):
+                need(financial and (original_uncertain or response.get('error_code')=='TRANSPORT_BUSY'),
                      'S09_ORIGINAL_SWAP_DEFERRED')
-                response = self.resident(n,label+'-continue','continue_swap',original_label=original)['response']
+                response = self.resident(n,label+'-continue','continue_swap',original_label=original,
+                    **(dict(approve=True) if wallet_route else {}))['response']
                 continued = True
                 continue
             need(response['status']!='deferred' or response.get('error_code')=='TRANSPORT_BUSY',
@@ -954,6 +1463,78 @@ class Journey(native.Journey):
             time.sleep(.25)
             serial += 1
             response = self.resident(n,f'{label}-query-{serial}','query',original_label=original)['response']
+
+    def query_claim_original(self, n, label, original_label, command, request_sha, transaction,
+                             *, allow_unknown=False):
+        row = self.resident(n, label, 'query', original_label=original_label)
+        response = row['response']
+        need(response.get('command_id') == command and row['command_request_sha256'] == request_sha,
+             'S09_W21_COLD_QUERY_EXACT_ORIGINAL')
+        if (allow_unknown and response['status'] == 'unknown'
+                and response.get('error_code') == 'QUERY_COMMAND' and response.get('swap') is None):
+            return None
+        original = response.get('swap') or {}
+        need(response['status'] == 'observed'
+             and original.get('request_sha256_hex') == request_sha
+             and original.get('transaction_id_hex') == transaction,
+             'S09_W21_COLD_QUERY_EXACT_ORIGINAL')
+        return response
+
+    @staticmethod
+    def claim_signed_successor(response):
+        if response is None:
+            return False
+        swap = response['swap']
+        inclusion = swap['original']['inclusion'] or {}
+        return swap['original_stage'] == 'signed_successor' and inclusion.get('successor') is not None
+
+    def wait_native_claim_checkpoint(self, n, transaction, original_label):
+        stage_budget = self.plan['prospective_budget']['native_claim_and_intake']
+        started = time.monotonic()
+        until = started + stage_budget
+        owner = self.residents[n]
+        capture = owner['capture']
+        need(len(capture.children) == 1, 'S09_W21_EXACT_CLAIM_OWNER_CAPTURE')
+        stderr = capture.children[0][1]/'stderr'
+        node_status = None
+        stage_pattern = re.compile(rb'^PNDR_PROTECTION_TIMING stage=(ARCHIVE_AUDIT|MATERIAL_ENCODE|UPLOAD|READBACK) event=(START|END)\b')
+        with stderr.open('rb') as output:
+            output.seek(0, os.SEEK_END)
+            def observe():
+                nonlocal node_status
+                if owner['future'].done():
+                    owner['future'].result()
+                    raise RuntimeError('S09_W21_ORIGINAL_CLAIM_OWNER_STOPPED')
+                for _ in range(32):
+                    start = output.tell()
+                    line = output.readline(4096)
+                    if len(line) < 4096 and not line.endswith(b'\n'):
+                        output.seek(start)
+                        break
+                    progress = stage_pattern.match(line)
+                    if progress:
+                        stage = '_'.join(field.decode() for field in progress.groups())
+                        self.record_timing(f'{original_label}-protection', started, stage)
+                node = self.api(n, 'get_payment_status', tx_id_hex=transaction)
+                need(node['tx_id_hex'] == transaction, 'S09_W21_EXACT_CLAIM_CHECKPOINT_TRANSACTION')
+                if node['status'] != node_status:
+                    node_status = node['status']
+                    self.record_timing(f'{original_label}-checkpoint', started, node_status)
+                return node['checkpoint_height'] if node_status == 'CHECKPOINTED' else None
+            height = self.until(observe, lambda h: type(h) is int,
+                'S09_W21_ORIGINAL_NATIVE_CLAIM_CHECKPOINT', seconds=stage_budget)
+        self.until(self.height, lambda h: h>height+1,
+            'S09_W21_NATIVE_CLAIM_SIGNED_FOLLOW_ON', seconds=max(0, until-time.monotonic()))
+        return height
+
+    def cold_claim_original(self, n, label, command, request_sha, transaction):
+        response = self.query_claim_original(n, label+'-cold-original', label, command, request_sha, transaction)
+        if not self.claim_signed_successor(response):
+            self.intake(n, label+'-cold-sync', require_selected_cut=True)
+            response = self.query_claim_original(n, label+'-cold-original-refreshed', label,
+                command, request_sha, transaction)
+        need(self.claim_signed_successor(response), 'S09_W21_COLD_QUERY_SIGNED_SUCCESSOR')
+        return response
 
     def observe_uncertain(self,n,label,operation):
         # Commands without a native command ID cannot use CommandStatus. The
@@ -983,15 +1564,32 @@ class Journey(native.Journey):
         need(value.get('state')=='COMPLETED','S09_RETAINED_OFFER_MUTATION_PENDING')
         return value['result']
 
-    def intake(self,n,label,transaction=None):
+    def intake(self,n,label,transaction=None,*,require_selected_cut=False):
         if getattr(self,'resuming_bootstrap',False):
             label += '-resume-'+self.service_restore_id
         target = max(1,self.height()-1)
         self.until(self.height,lambda h:h>target,'S09_INTAKE_SIGNED_SUCCESSOR',seconds=240)
         self.history(target+1); self.start_recovery_history(target+1)
-        self.resident(n,label+'-sync','sync')
-        result = self.resident(n,label+'-discover','discover')['response']
-        need(result['status'] in ('accepted','observed'),'S09_INTAKE_REFUSED')
+        sync = self.resident(n,label+'-sync','sync')['response']
+        if require_selected_cut:
+            need(sync['status'] not in ('refused', 'stopped'), 'S09_W21_SELECTED_SYNC_REFUSED')
+            serial = 0
+            def selected():
+                nonlocal serial
+                serial += 1
+                response = self.resident(n, f'{label}-selected-{serial}', 'status')['response']
+                need(response['status'] not in ('refused', 'stopped'), 'S09_W21_SELECTED_SYNC_REFUSED')
+                return response.get('payload') or {}
+            self.until(selected, lambda status:
+                status.get('verified_height', 0) >= target
+                and status.get('private_scan_height') == status['verified_height']
+                and status.get('seed_only_guard') is False
+                and status.get('contradiction_guard') is False
+                and status.get('paused') is False,
+                'S09_W21_SELECTED_SIGNED_OWNER_CUT', seconds=240)
+        else:
+            result = self.resident(n,label+'-discover','discover')['response']
+            need(result['status'] in ('accepted','observed'),'S09_INTAKE_REFUSED')
         if transaction is not None:
             serial = 0
             def observed():
@@ -1083,12 +1681,17 @@ class Journey(native.Journey):
         need(offline['status']=='PASS' and offline['actual_epoch_blocks']==5
              and offline['block_interval_ms']==12000,'S09_OFFLINE_PROFILE_REQUIRED')
         self.enroll_parent()
+        wallet_resume = getattr(self, 'w21_pre_effect_resume', False)
+        claim_resume = getattr(self, 'w21_claim_resume', False)
         success = False
         try:
             if self.service_restore_id is not None:
                 private_dir(ROOT/'service-inputs/w')
+                restore = (dict(CEC_W21_S09_FIRST_RETENTION_SHA256=
+                    self.application_selection['context']['retained-services.json']) if wallet_resume
+                    else dict(CEC_SWAPS_S09_RETENTION_ID=self.service_restore_id))
                 self.timed('original_stopped_service_restore',lambda:phase(self.capture,self.roles,'restore-services',
-                    CEC_SWAPS_S09_RETENTION_ID=self.service_restore_id))
+                    **restore))
                 self.service_restore_completed = True
             if self.resuming and all((ROOT/'history'/f'{kind}-{height}.json').is_file()
                     for height in range(1,12) for kind in ('block','commit','replay')):
@@ -1101,26 +1704,35 @@ class Journey(native.Journey):
                 print(json.dumps(dict(stage=name,status='PASS',height=self.height(),epoch_blocks=5)),flush=True)
             self.history(11); self.start_recovery_history(11)
             btc = module('s09_core',C/'scripts/cec-swap-btc-s09-local.py')
+            if ROOT == base.W21_S09_ROOT and not (wallet_resume or claim_resume):
+                self.timed('owner_financial_initialization', lambda: self.step('create', 1))
+                self.timed('selected_external_enrollment', lambda: self.step('external-enrollment', 1))
             core_started = time.monotonic()
-            with btc.LocalCore() as self.core:
+            with btc.LocalCore(ROOT) as self.core:
                 if self.core.validated_setup is not None:
                     setup = self.core.validated_setup
+                    if wallet_resume:
+                        self.core.verify_original_unspent_setup(self.capture.deadline_ns)
                     self.record_timing('bitcoin_original_start_and_validate',core_started,'PASS')
                 else:
-                    need(not self.finalizing,'S09_FINALIZE_ORIGINAL_CORE_REQUIRED')
+                    need(not (self.finalizing or wallet_resume or claim_resume),'S09_ORIGINAL_CORE_REQUIRED')
                     setup = self.timed('bitcoin_fresh_setup',self.core.preflight)
                     self.timings.append(dict(name='bitcoin_startup_to_setup',seconds=time.monotonic()-core_started,status='PASS',nested='bitcoin_fresh_setup'))
                 if (ROOT/'create-result.json').exists():
                     need(read(ROOT/'create-result.json')==dict(status='PASS',owners=3,authenticated_genesis=True),
                          'S09_ORIGINAL_OWNER_INITIALIZATION_RECEIPT')
                 else:
-                    need(not self.finalizing,'S09_FINALIZE_ORIGINAL_OWNERS_REQUIRED')
+                    need(not (self.finalizing or wallet_resume or claim_resume),'S09_ORIGINAL_OWNERS_REQUIRED')
                     self.timed('owner_financial_initialization',lambda:self.step('create',1))
                 if not self.service_restore_completed:
-                    need(not self.finalizing,'S09_FINALIZE_ORIGINAL_SERVICE_RESTORE_REQUIRED')
+                    need(not (self.finalizing or wallet_resume or claim_resume),'S09_ORIGINAL_SERVICE_RESTORE_REQUIRED')
                     self.step('service-bootstrap',1)
                 self.timed('provider_initialization',self.start_providers)
-                if self.finalizing:
+                if self.w21_native_claim_resume:
+                    self.resume_native_claim(setup)
+                elif claim_resume:
+                    self.resume_bitcoin_claim(setup)
+                elif self.finalizing:
                     self.finalize_original(setup)
                 else:
                     if self.resuming_bootstrap:
@@ -1128,7 +1740,8 @@ class Journey(native.Journey):
                         self.open_resident(2,money=True); self.open_resident(1,money=True)
                         bootstrap = self.timed('original_bootstrap_continuation',self.resume_bootstrap)
                     else:
-                        self.timed('owner_protection_and_recovery_readback',lambda:self.step('protect',1))
+                        if not wallet_resume:
+                            self.timed('owner_protection_and_recovery_readback',lambda:self.step('protect',1))
                         contact_receipt = ROOT/'contacts-result.json'
                         if self.resuming and contact_receipt.exists():
                             need(read(contact_receipt)==dict(status='PASS',owners=3,
@@ -1154,6 +1767,8 @@ class Journey(native.Journey):
                     self.open_resident(2,money=True); self.open_resident(1,money=True)
                     self.require_tail('native_fund_and_intakes')
                     approvals = read(ROOT/'negotiation.json')['approvals']
+                    if ROOT == base.W21_S09_ROOT:
+                        self.core.refresh(self.total_deadline_ns)
                     funding = self.timed('native_fund',lambda:self.swap(2,'native-fund',dict(op='fund',
                         command_id=self.command_id('native-fund'),approval_id_hex=approvals['carol'],
                         claimant_root_hex=self.root_id(1),fee=1),financial=True))
@@ -1163,6 +1778,17 @@ class Journey(native.Journey):
                     imported = self.timed('original_escrow_import',lambda:self.swap(1,'native-import',dict(op='import_escrow',
                         approval_id_hex=approvals['bob'],funder_root_hex=self.root_id(2),funding_tx_hex=fund_tx,frame_b64='')))
                     need(imported['trade_id_hex']==trade,'S09_ORIGINAL_BILATERAL_TRADE')
+                    if ROOT == base.W21_S09_ROOT:
+                        try:
+                            self.resident(1, 'premature-native-claim', 'swap', approve=True,
+                                operation=dict(op='protective_claim',
+                                    command_id=self.command_id('premature-native-claim'),
+                                    trade_id_hex=trade, fee=1))
+                        except RuntimeError as error:
+                            need(str(error) == 'S09_OWNER_W21_S09_ACTION_PREVIEW',
+                                 'S09_W21_PREMATURE_CLAIM_WRONG_BOUNDARY')
+                        else:
+                            raise RuntimeError('S09_W21_PREMATURE_CLAIM_ADMITTED')
                     self.require_tail('bitcoin_fund_claim_observation')
                     funded = self.timed('bitcoin_fund',lambda:self.transact_bitcoin('external-fund',1,trade,
                         dict(kind='Fund',inputs=[setup['coins']['bob_funding']],
@@ -1171,22 +1797,242 @@ class Journey(native.Journey):
                         transaction_id_hex=funded['transaction_id_hex']))
                     self.timed('bitcoin_claim',lambda:self.transact_bitcoin('external-claim',2,trade,
                         dict(kind='Claim',fee_coin=setup['coins']['carol_claim_fee'],fee_sats=1000),secret=True))
-                    self.timed('bob_verified_public_secret',lambda:self.external('bob-public-secret',1,trade,dict(operation='observe')))
-                    self.require_tail('native_claim_and_intake')
-                    claimed = self.timed('native_protective_claim',lambda:self.swap(1,'native-claim',dict(op='protective_claim',
-                        command_id=self.command_id('native-claim'),trade_id_hex=trade,fee=1),financial=True))
-                    claim_tx = claimed['transaction_id_hex']; self.included(claim_tx)
-                    self.intake(1,'claim-bob',claim_tx)
-                    self.require_tail('onward_and_intakes')
-                    onward = self.timed('exact_payout_onward_transfer',lambda:self.transfer(1,'onward',0,39))
-                    self.finish_original(setup,bootstrap,trade,fund_tx,claim_tx,onward)
+                    self.settle_native_claim(setup, bootstrap, trade, fund_tx, funding.get('command_id'))
                 success = True
         finally:
             self.shutdown(success)
         if success:
             self.timed('independent_signed_H_H1_replay',self.verify_final)
 
-    def finish_original(self,setup,bootstrap,trade,fund_tx,claim_tx,onward):
+    def settle_native_claim(self, setup, bootstrap, trade, fund_tx, fund_command):
+        wallet_route = ROOT == base.W21_S09_ROOT
+        if wallet_route:
+            self.intake(1, 'native-claim-fresh-owner', require_selected_cut=True)
+        self.timed('bob_verified_public_secret',lambda:self.external('bob-public-secret',1,trade,dict(operation='observe')))
+        if wallet_route:
+            self.passive_swap_reads(1, trade, fund_tx)
+        self.require_tail('native_claim_and_intake')
+        claimed = self.timed('native_protective_claim',lambda:self.swap(1,'native-claim',dict(op='protective_claim',
+            command_id=self.command_id('native-claim'),trade_id_hex=trade,fee=1),
+            financial=True, lose_reply=wallet_route))
+        if not wallet_route:
+            self.included(claimed['transaction_id_hex'])
+        self.finish_native_claim(setup, bootstrap, trade, fund_tx, claimed, fund_command)
+
+    def finish_native_claim(self, setup, bootstrap, trade, fund_tx, claimed, fund_command):
+        wallet_route = ROOT == base.W21_S09_ROOT
+        claim_tx = claimed['transaction_id_hex']
+        self.intake(1,'claim-bob',claim_tx)
+        if wallet_route:
+            timeline = self.resident(1, 'included-native-claim-timeline', 'timeline',
+                operation=dict(op='status', trade_id_hex=trade))['timeline']
+            cec = timeline['cec']
+            originals = [item for item in cec['originals'] if item['action'] == 'claim']
+            need(bytes(timeline['trade']).hex() == trade
+                 and bytes(cec['resolution_transaction'] or []).hex() == claim_tx
+                 and len(originals) == 1
+                 and bytes(originals[0]['command']).hex() == claimed['command_id']
+                 and bytes(originals[0]['transaction'] or []).hex() == claim_tx
+                 and (originals[0]['inclusion'] or {}).get('successor') is not None,
+                 'S09_W21_TYPED_INCLUDED_NATIVE_CLAIM')
+        self.require_tail('onward_and_intakes')
+        onward = self.timed('exact_payout_onward_transfer',lambda:self.transfer(1,'onward',0,39))
+        commands = (fund_command, claimed['command_id']) if wallet_route else None
+        self.finish_original(setup,bootstrap,trade,fund_tx,claim_tx,onward,commands)
+
+    def reconcile_cold_native_claim(self, original):
+        command, digest, transaction = (original[k] for k in ('command', 'request_sha', 'transaction'))
+        observation_resume = getattr(self, 'w21_native_claim_observation_resume', False)
+        label = 'native-claim-observation-resume' if observation_resume else 'native-claim-resume'
+        def query(suffix):
+            response = self.query_claim_original(1, label+suffix, 'native-claim', command, digest, transaction,
+                allow_unknown=True)
+            if response is None:
+                return None
+            swap = response['swap']
+            operation = swap['original']
+            need(swap['retained'] is True and swap['trade_id_hex'] == original['trade']
+                 and swap['native_command_hex'] == original['native_command']
+                 and operation['action'] == 'claim' and operation['prepared'] is True
+                 and operation['proof_dispatched'] is True
+                 and bytes(operation['command']).hex() == command
+                 and bytes(operation['native_command']).hex() == original['native_command']
+                 and bytes(operation['transaction']).hex() == transaction,
+                 'S09_W21_COLD_QUERY_ORIGINAL_CLAIM_PROOF')
+            return response
+
+        self.open_resident(1, money=True)
+        response = query('-cold-original')
+        if not observation_resume:
+            self.verify_native_claim_bitcoin()
+        if self.claim_signed_successor(response):
+            return response
+        if response is not None:
+            self.intake(1, label+'-fresh-owner', require_selected_cut=True)
+            response = query('-cold-original-refreshed')
+            if self.claim_signed_successor(response):
+                return response
+            if response is not None:
+                self.continue_cold_native_claim(label, response)
+        self.wait_native_claim_checkpoint(1, transaction, label)
+        self.intake(1, label+'-inclusion-owner', require_selected_cut=True)
+        query_count = 0
+        def signed_query():
+            nonlocal query_count
+            query_count += 1
+            return query(f'-cold-original-included-{query_count}')
+        return self.until(signed_query, self.claim_signed_successor,
+            'S09_W21_COLD_QUERY_SIGNED_SUCCESSOR', seconds=240)
+
+    def continue_cold_native_claim(self, label, response):
+        swap = response['swap']
+        operation = swap['original']
+        transaction = swap['transaction_id_hex']
+        status = self.api(1, 'get_payment_status', tx_id_hex=transaction)
+        need(status['tx_id_hex'] == transaction and status['last_error'] is None
+             and status['status'] in ('UNKNOWN', 'PENDING_UNKNOWN', 'FINAL_NOT_YET_SPENDABLE', 'CHECKPOINTED'),
+             'S09_W21_COLD_QUERY_EXACT_NODE_STATUS')
+        if status['status'] != 'UNKNOWN' or operation['inclusion'] is not None or operation['acknowledged']:
+            return
+        protected = (swap['original_stage'] == 'historically_protected'
+                     and operation['historical_protection'] is True
+                     and operation['possibly_exposed'] is True
+                     and self.w21_native_claim_resume)
+        unprotected = (swap['original_stage'] == 'candidate_retained'
+                       and operation['historical_protection'] is False
+                       and not getattr(self, 'w21_native_claim_observation_resume', False))
+        need(protected or unprotected, 'S09_W21_COLD_PROTECTED_ORIGINAL_REQUIRES_SELECTED_CONTINUATION')
+        result = self.resident(1, label+'-exact-continue', 'continue_swap',
+            original_label='native-claim', approve=True)
+        continued = result['response']
+        command = response['command_id']
+        observed = continued.get('swap') or {}
+        need(result['local_request_id'] == command and continued.get('command_id') == command
+             and continued['status'] in ('accepted', 'observed')
+             and observed.get('transaction_id_hex') == transaction
+             and observed.get('native_command_hex') == swap['native_command_hex'],
+             'S09_W21_EXACT_ORIGINAL_CLAIM_CONTINUATION')
+        if protected and continued['status'] == 'accepted':
+            self.record_protected_native_claim_resume(label, command, swap['request_sha256_hex'], transaction)
+
+    def record_protected_native_claim_resume(self, label, command, request_sha, transaction):
+        capture = self.residents[1]['capture']
+        need(len(capture.children) == 1, 'S09_W21_EXACT_COLD_OWNER_CAPTURE')
+        marker = 'W21_S09_PROTECTED_CLAIM_CONTINUE stage=EXACT_SIGNED_ORIGINAL'
+        stderr = capture.children[0][1]/'stderr'
+        with stderr.open('rb') as output:
+            need(any(line.strip() == marker.encode() for line in output),
+                 'S09_W21_EXACT_PROTECTED_CLAIM_CONTINUATION_MARKER')
+        exact(ROOT/f'results/{label}-protected.json', base.encoded(dict(
+            command_id=command, command_request_sha256=request_sha,
+            transaction_id_hex=transaction, owner_capture=stderr.parent.name, marker=marker)))
+
+    def resume_native_claim(self, setup):
+        original = w21_native_claim_original(ROOT)
+        self.require_tail('native_claim_and_intake', record=False)
+        response = self.reconcile_cold_native_claim(original)
+        self.open_resident(2, money=True)
+        bootstrap = read(ROOT/'results/bootstrap.json')
+        claimed = dict(response['swap'], command_id=original['command'])
+        self.finish_native_claim(setup, bootstrap, original['trade'], original['native_fund'],
+            claimed, original['fund_command'])
+
+    def verify_native_claim_bitcoin(self):
+        first, claim = (read(ROOT/'results'/f'external-terminal-{label}.json')
+                        for label in ('external-fund', 'external-claim'))
+        delivery = claim['checked_delivery']
+        block = delivery['block']
+        txid = bytes.fromhex(claim['transaction_id_hex'])[::-1].hex()
+        tx = self.core.rpc('getrawtransaction', [txid, 'true'], deadline_ns=self.capture.deadline_ns)
+        fund_tx = bytes.fromhex(first['transaction_id_hex'])[::-1].hex()
+        need(claim['owner'] == 2 and claim['action'] == delivery['path'] == 'Claim'
+             and tx['txid'] == txid and tx['blockhash'] == block['hash']
+             and tx['hash'] == bytes(delivery['wtxid'])[::-1].hex()
+             and tx['confirmations'] >= 2
+             and self.core.rpc('getblockhash', [str(block['height'])],
+                               deadline_ns=self.capture.deadline_ns) == block['hash']
+             and sum(row['txid'] == fund_tx and row['vout'] == 0 for row in tx['vin']) == 1,
+             'S09_W21_ORIGINAL_BITCOIN_CLAIM_CURRENT_CANONICAL')
+
+    def resume_bitcoin_claim(self, setup):
+        original = w21_claim_original(ROOT)
+        trade, fund_tx, attempt = original['trade'], original['native_fund'], original['claim_attempt']
+        bootstrap = read(ROOT/'results/bootstrap.json')
+        self.included(bootstrap['transaction'])
+        self.included(fund_tx)
+        self.open_resident(2, money=True)
+        self.open_resident(1, money=True)
+        label = ('claim-preflight-resume' if self.service_restore_id == W21_CLAIM_PREFLIGHT_RESTORE
+                 else 'claim-resume')
+        observed = self.resident(2, label+'-original-native-fund', 'query',
+            original_label='native-fund')['response']
+        backing = observed.get('swap') or {}
+        need(observed['status'] == 'observed' and observed['command_id'] == original['fund_command']
+             and backing.get('trade_id_hex') == trade and backing.get('transaction_id_hex') == fund_tx
+             and backing['original']['historical_protection'] is True
+             and backing['original']['inclusion'] is not None,
+             'S09_W21_COLD_ORIGINAL_PROTECTED_NATIVE_FUND')
+        self.verify_claim_resume_core(setup)
+        self.require_tail('bitcoin_fund_claim_observation', record=False)
+        self.intake(2, label+'-fresh-owner', require_selected_cut=True)
+        self.core.refresh(self.capture.deadline_ns)
+        if self.service_restore_id == W21_CLAIM_PREFLIGHT_RESTORE:
+            try:
+                self.resident(2, label+'-early-refund', 'swap', approve=False,
+                    operation=dict(op='refund', command_id=self.command_id(label+'-early-refund'),
+                                   trade_id_hex=trade, fee=1))
+            except RuntimeError as problem:
+                need(str(problem) == 'S09_OWNER_W21_S09_ACTION_PREVIEW',
+                     'S09_W21_EARLY_REFUND_WRONG_BOUNDARY')
+            else:
+                raise RuntimeError('S09_W21_EARLY_REFUND_PREVIEW_ADMITTED')
+        checked = self.resident(2, label+'-unsigned-original', 'inspect_bitcoin_claim_retry',
+            original_label='external-claim-sign')
+        unsigned = checked['attempt']
+        before = checked['before_sign']
+        funding = read(ROOT/'results/external-terminal-external-fund.json')['canonical_charge']
+        need(bytes(unsigned['attempt']).hex() == attempt
+             and bytes(before['trade']).hex() == trade and unsigned['fee_sats'] == 1000
+             and unsigned['transaction'] is None and unsigned['dispatch_attempted'] is False
+             and unsigned['observed_in_mempool'] is False
+             and unsigned['current_confirmation'] is None
+             and unsigned['historical_confirmation'] is None
+             and before['bitcoin_funding'] == funding and checked['response'] is None,
+             'S09_W21_COLD_ORIGINAL_UNSIGNED_CLAIM_ATTEMPT')
+        retry = self.resident(2, label+'-same-sign', 'retry_bitcoin_claim_sign',
+            original_label='external-claim-sign', approve=True)
+        response = retry['response']
+        need(response['status'] == 'observed'
+             and retry['local_request_id'] == checked['local_request_id']
+             and retry['command_request_sha256'] == checked['command_request_sha256']
+             and retry['attempt'] == unsigned
+             and retry['before_sign']['original_reply_sha256'] == before['original_reply_sha256']
+             and response['swap']['trade_id_hex'] == trade,
+             'S09_W21_SIGN_SAME_RETAINED_CLAIM')
+        self.complete_bitcoin('external-claim', 2, trade, attempt, response['swap'], 'Claim')
+        self.settle_native_claim(setup, bootstrap, trade, fund_tx, original['fund_command'])
+
+    def verify_claim_resume_core(self, setup):
+        funding = read(ROOT/'results/external-terminal-external-fund.json')
+        receipt = funding['checked_delivery']
+        block = receipt['block']
+        txid, vout = receipt['outpoint'].rsplit(':', 1)
+        need(funding['owner'] == 1 and funding['action'] == 'Fund'
+             and bytes.fromhex(funding['transaction_id_hex'])[::-1].hex() == txid
+             and receipt['paid'] == 1000 and receipt['principal_sats'] == 1000000
+             and self.core.rpc('getblockhash', [str(block['height'])],
+                               deadline_ns=self.capture.deadline_ns) == block['hash'],
+             'S09_W21_ORIGINAL_BITCOIN_FUND_CANONICAL_BLOCK')
+        account = module('s09_claim_resume_accounting', C/'scripts/swaps_s09_accounting.py')
+        fee = next(row for row in setup['setup_transactions'] if row['kind'] == 'carol_claim_fee')
+        for coin_id, index, sats in ((txid, vout, receipt['principal_sats']),
+                                     (fee['transaction'], str(fee['vout']), fee['satoshis'])):
+            coin = self.core.rpc('gettxout', [coin_id, index, 'true'],
+                                 deadline_ns=self.capture.deadline_ns)
+            need(coin is not None and coin['confirmations'] >= 2 and account.sats(coin['value']) == sats,
+                 'S09_W21_ORIGINAL_ESCROW_AND_CLAIM_FEE_UNSPENT')
+
+    def finish_original(self,setup,bootstrap,trade,fund_tx,claim_tx,onward,commands=None):
         observations = {}
         for n,actor in ((1,'bob'),(2,'carol')):
             self.refresh_terminal_history()
@@ -1199,8 +2045,10 @@ class Journey(native.Journey):
                  'S09_TERMINAL_ORIGINAL_NATIVE_RESOLUTION')
         self.close_resident(1,'final-bob-stop'); self.close_resident(2,'final-carol-stop')
         if not getattr(self,'reuse_financial_captures',False):
-            self.capture_financial(2,'native-fund',self.command_id('native-fund'),fund_tx)
-            self.capture_financial(1,'native-claim',self.command_id('native-claim'),claim_tx)
+            fund_command, claim_command = commands or (
+                self.command_id('native-fund'), self.command_id('native-claim'))
+            self.capture_financial(2,'native-fund',fund_command,fund_tx)
+            self.capture_financial(1,'native-claim',claim_command,claim_tx)
         snapshot_label=('final-additional-'+str(self.additional_attempt)
             if hasattr(self,'additional_attempt') else 'final')
         final = self.timed('final_shared_reopened_wallet_cut',lambda:self.snapshot(snapshot_label))
@@ -1275,27 +2123,36 @@ class Journey(native.Journey):
             original_deadline_monotonic_ns=self.total_deadline_ns))
 
     def negotiate(self,setup):
-        self.open_resident(2)
-        carol = self.offer(2,'carol-identity',dict(operation='identity',command_id=self.command_id('carol-identity')))['identity_hex']
+        wallet_route = ROOT == base.W21_S09_ROOT
+        issuer, peer = (1, 2) if wallet_route else (2, 1)
+        roles = {1: 'external-contributor', 2: 'native-contributor'}
+        self.open_resident(issuer)
+        issuer_label = ROLES[issuer]+'-identity'
+        issuer_key = self.offer(issuer, issuer_label,
+            dict(operation='identity',command_id=self.command_id(issuer_label)))['identity_hex']
         context = read(ROOT/'native-context.json')
         expires = int(time.time())+18000
         draft = dict(format='CEC-NAM-SWAP-ADVERTISEMENT-v2',offer_id=list(os.urandom(32)),
-            issuer=list(bytes.fromhex(carol)),context=context,native_asset=[0]*32,
+            issuer=list(bytes.fromhex(issuer_key)),context=context,native_asset=[0]*32,
             external=dict(family='bitcoin',genesis=list(bytes.fromhex(setup['genesis'])[::-1]),
-                protocol='p2wsh-sha256-timestamp-cltv-v1'),issuer_role='native-contributor',
+                protocol='p2wsh-sha256-timestamp-cltv-v1'),issuer_role=roles[issuer],
             native_atoms='40',external_atoms='1000000',expires_at=expires)
-        published = self.offer(2,'publish',dict(operation='publish',command_id=self.command_id('publish'),
+        published = self.offer(issuer,'publish',dict(operation='publish',command_id=self.command_id('publish'),
             advertisement_b64=base64.b64encode(base.encoded(draft)).decode()))
-        exported = self.resident(2,'market-ad','export_public',original_label='publish')
+        exported = self.resident(issuer,'market-ad','export_public',original_label='publish')
         public_path = Path(exported['public_advertisement_file'])
         public = base64.b64encode(public_path.read_bytes()).decode()
-        need(not (ROOT/'trade.json').exists() and not (ROOT/'resident-1').exists(),
-             'S09_AD_PUBLISHED_BEFORE_SELECTED_BUYER_IDENTITY')
-        self.open_resident(1)
-        preview = self.swap(1,'preview-public-ad',dict(op='offer',operation=dict(operation='preview',advertisement_b64=public)))
+        need(not (ROOT/'trade.json').exists() and not (ROOT/f'resident-{peer}').exists(),
+             'S09_AD_PUBLISHED_BEFORE_SELECTED_PEER_IDENTITY')
+        self.open_resident(peer)
+        preview = self.swap(peer,'preview-public-ad',dict(op='offer',operation=dict(operation='preview',advertisement_b64=public)))
         need(preview['signature_verified'] and preview['context_matches'] and not preview['expired'],
              'S09_INDEPENDENT_PUBLIC_PREVIEW')
-        bob = self.offer(1,'bob-identity',dict(operation='identity',command_id=self.command_id('bob-identity')))['identity_hex']
+        peer_label = ROLES[peer]+'-identity'
+        peer_key = self.offer(peer, peer_label,
+            dict(operation='identity',command_id=self.command_id(peer_label)))['identity_hex']
+        identities = {issuer: issuer_key, peer: peer_key}
+        bob, carol = identities[1], identities[2]
         self.close_resident(1,'bob-policy-handoff-stop'); self.close_resident(2,'carol-policy-handoff-stop')
         now = int(time.time())
         timing = dict(quote_expiry=expires,last_new_exposure=expires+300,
@@ -1309,26 +2166,38 @@ class Journey(native.Journey):
         self.step('trade-requests')
         selected = read(ROOT/'trade.json')
         self.open_resident(2,money=True); self.open_resident(1,money=True)
-        proposal = self.offer(2,'propose',dict(operation='propose',command_id=self.command_id('propose'),
+        proposal = self.offer(issuer,'propose',dict(operation='propose',command_id=self.command_id('propose'),
             advertisement_b64=published['advertisement_b64'],request_id_hex=os.urandom(32).hex(),
-            terms_b64=selected['terms_b64'],role='native-contributor'))
-        acceptance = self.offer(1,'accept',dict(operation='accept',command_id=self.command_id('accept'),
-            proposal_b64=proposal['proposal_b64'],terms_b64=selected['terms_b64'],role='external-contributor'))
-        final = self.offer(2,'finalize',dict(operation='finalize',command_id=self.command_id('finalize'),
+            terms_b64=selected['terms_b64'],role=roles[issuer]))
+        acceptance = self.offer(peer,'accept',dict(operation='accept',command_id=self.command_id('accept'),
+            proposal_b64=proposal['proposal_b64'],terms_b64=selected['terms_b64'],role=roles[peer]))
+        final = self.offer(issuer,'finalize',dict(operation='finalize',command_id=self.command_id('finalize'),
             acceptance_b64=acceptance['acceptance_b64']))
         need(final['signed_terms_b64']==acceptance['signed_terms_b64'],'S09_RECIPROCAL_BILATERAL_TERMS')
+        if wallet_route:
+            save(ROOT/'w21-s09-accepted-quote.json', dict(
+                schema='cec-wallet-w21-s09-accepted-quote-v1',
+                acceptance_b64=acceptance['acceptance_b64']))
         approvals = {}
         for n,actor in ((2,'carol'),(1,'bob')):
             expected = read(ROOT/'requests'/f'expected-{actor}.json')
             approvals[actor] = self.swap(n,'approve-'+actor,dict(op='approve',
                 agreement_b64=final['signed_terms_b64'],**expected))['approval_id_hex']
-        save(ROOT/'negotiation.json',dict(schema='cec-swaps-s09-live-negotiation-v1',
+        receipt = dict(schema='cec-swaps-s09-live-negotiation-v1',
             offer_id_hex=published['offer_id_hex'],terms_digest=selected['terms_digest'],
             identities=dict(carol=carol,bob=bob),approvals=approvals,
-            public_advertisement=str(public_path.relative_to(ROOT)),
-            ad_before_buyer_identity=True,managed_one_use_authority=True))
+            public_advertisement=str(public_path.relative_to(ROOT)),managed_one_use_authority=True)
+        if wallet_route:
+            receipt.update(issuer='bob', ad_before_peer_identity=True)
+        else:
+            receipt['ad_before_buyer_identity'] = True
+        save(ROOT/'negotiation.json', receipt)
 
     def external(self,label,n,trade,operation,secret=False):
+        if ROOT == base.W21_S09_ROOT and operation['operation'] in ('prepare_bitcoin', 'sign_bitcoin', 'submit'):
+            # The owner refreshes its authenticated view for native-bound
+            # external work. Publish a current signed successor for that read.
+            self.refresh_terminal_history()
         self.core.refresh()
         return self.swap(n,label,dict(op='external',trade_id_hex=trade,operation=operation),secret=secret)
 
@@ -1336,6 +2205,9 @@ class Journey(native.Journey):
         prepared = self.external(label+'-prepare',n,trade,dict(operation='prepare_bitcoin',action=action))
         attempt = prepared['attempt_id_hex']
         signed = self.external(label+'-sign',n,trade,dict(operation='sign_bitcoin',attempt_id_hex=attempt,preimage_hex=None),secret=secret)
+        return self.complete_bitcoin(label,n,trade,attempt,signed,action['kind'])
+
+    def complete_bitcoin(self,label,n,trade,attempt,signed,kind):
         submitted = self.external(label+'-submit',n,trade,dict(operation='submit',attempt_id_hex=attempt))
         need(submitted['transaction_id_hex']==signed['transaction_id_hex'],'S09_ORIGINAL_SIGNED_BITCOIN_BYTES')
         serial = 0
@@ -1345,8 +2217,8 @@ class Journey(native.Journey):
             if charge is not None: break
             self.core.mine(2); serial += 1
         delivered = self.external(label+'-delivery',n,trade,dict(operation='verify_delivery',
-            transaction_id_hex=submitted['transaction_id_hex'],action=action['kind']))
-        exact(ROOT/'results'/f'external-terminal-{label}.json',base.encoded(dict(owner=n,action=action['kind'],
+            transaction_id_hex=submitted['transaction_id_hex'],action=kind))
+        exact(ROOT/'results'/f'external-terminal-{label}.json',base.encoded(dict(owner=n,action=kind,
             attempt_id_hex=attempt,transaction_id_hex=submitted['transaction_id_hex'],canonical_charge=charge,
             checked_delivery=delivered['checked_delivery'])))
         return submitted
@@ -1428,7 +2300,9 @@ class Journey(native.Journey):
                  'S09_FINAL_OWNED_CLEANUP_REQUIRED')
             summary['full_replay_sha256'] = sha(folder/'stdout')
             save(self.closure_path('final-replay.json'),summary)
-            journey.update(status='S09_P2_LOCAL_BTC_OFFER_BOOTSTRAP_PASS',
+            status = ('W21_S09_SIGNED_LOCAL_JOURNEY_PASS' if ROOT == base.W21_S09_ROOT
+                      else 'S09_P2_LOCAL_BTC_OFFER_BOOTSTRAP_PASS')
+            journey.update(status=status,
                 final_replay_sha256=sha(self.closure_path('final-replay.json')),
                 external_accounting_sha256=sha(self.closure_path('external-accounting.json')),
                 final_replay_file=self.closure_path('final-replay.json').name,
@@ -1440,9 +2314,10 @@ class Journey(native.Journey):
 
 
 def main():
+    global ROOT
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('plan','prepare','run','resume','resume-bootstrap','finalize'))
-    parser.add_argument('--root',type=Path,required=True)
+    parser.add_argument('action',choices=('plan','prepare','run','resume','resume-bootstrap','resume-claim','resume-native-claim','finalize'))
+    parser.add_argument('--root',required=True)
     parser.add_argument('--plan',type=Path)
     parser.add_argument('--roles',type=Path)
     parser.add_argument('--engine-guard-candidate',type=Path)
@@ -1451,7 +2326,16 @@ def main():
     parser.add_argument('--restore-services-id')
     parser.add_argument('--additional-runs-authority',type=Path)
     args = parser.parse_args()
+    if args.root == str(base.W21_S09_ROOT):
+        need(args.action in ('plan', 'prepare', 'run', 'resume', 'resume-claim', 'resume-native-claim'),
+             'S09_W21_FRESH_OR_STOPPED_ROUTE')
+        ROOT = base.W21_S09_ROOT
+        base.ROOT = ROOT
+    need(args.root == str(ROOT), 'S09_EXACT_ROOT_SPELLING')
+    args.root = Path(args.root)
     need(args.root == ROOT and not ROOT.is_symlink(), 'S09_EXACT_ROOT')
+    need(args.action not in ('resume-claim', 'resume-native-claim') or ROOT == base.W21_S09_ROOT,
+         'S09_W21_CLAIM_RESUME_ONLY')
     need(args.additional_runs_authority is None or args.action=='finalize',
          'S09_ADDITIONAL_RUNS_FINAL_OBSERVATION_ONLY')
     if args.action == 'plan':
@@ -1470,10 +2354,11 @@ def main():
              for p in (args.plan,args.roles,args.engine_guard_candidate)), 'S09_PREPARE_INPUTS')
         prepare(args)
     else:
-        need(args.restore_services_id is None or args.action in ('resume','resume-bootstrap','finalize'),'S09_RESTORE_IS_ORIGINAL_RESUME_ONLY')
+        resume_actions = ('resume','resume-bootstrap','resume-claim','resume-native-claim','finalize')
+        need(args.restore_services_id is None or args.action in resume_actions,'S09_RESTORE_IS_ORIGINAL_RESUME_ONLY')
         need(args.roles is None and args.plan is None and args.engine_guard_candidate is None,
              'S09_RUN_USES_ORIGINAL_SELECTION')
-        need((args.action in ('resume','resume-bootstrap','finalize') and args.application_selection is not None
+        need((args.action in resume_actions and args.application_selection is not None
               and args.application_selection_sha256 is not None)
              or (args.action=='run' and args.application_selection is None
                  and args.application_selection_sha256 is None),
@@ -1499,9 +2384,10 @@ def main():
             os.execve(argv[0],argv,{**os.environ,'CEC_SWAPS_S09_NAMESPACE':'1','CEC_LAB_REPOSITORY':str(C)})
         for name in ('p','q','r','service-inputs','public-contacts'):
             (ROOT/name).chmod(0o700)
-        journey=Journey(resume=args.action in ('resume','resume-bootstrap','finalize'),resume_bootstrap=args.action=='resume-bootstrap',finalize=args.action=='finalize',application_selection=args.application_selection,
+        journey=Journey(resume=args.action in resume_actions,resume_bootstrap=args.action=='resume-bootstrap',finalize=args.action=='finalize',application_selection=args.application_selection,
             application_selection_sha256=args.application_selection_sha256,
-            service_restore_id=args.restore_services_id,additional_runs_authority=args.additional_runs_authority)
+            service_restore_id=args.restore_services_id,additional_runs_authority=args.additional_runs_authority,
+            resume_claim=args.action=='resume-claim',resume_native_claim=args.action=='resume-native-claim')
         try:
             journey.execute()
         finally:

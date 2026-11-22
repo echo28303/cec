@@ -2,11 +2,25 @@
 //! custody, IPC command approval and durable originals; files only schedule it.
 use super::*;
 use crate::{
-    native_session::NativeWallet,
+    interactive_authority::Session,
+    native_network::{
+        AccountRoute, InstalledNetwork, NativeNetwork, NetworkConfiguration, NetworkKind,
+        ReleaseDefault,
+    },
+    native_session::{
+        ExternalChain, NativeSwapQuoteContext, NativeSwapRuntime, NativeWallet, PreFundSwapPolicy,
+        SwapQuoteReview,
+    },
+    native_swap_quote::{FixedQuoteExpectation, SwapQuotePolicy},
+    native_swap_quote_source::SwapQuoteSelector,
     protected_setup::{Credential, ProtectedSetup, Protection, SelectedOwner},
     runtime_client::{OperatorResult, RetainedCommand},
     runtime_ipc::{RuntimeResponse, TypedRuntimeCommand},
     wallet_accounts::{AccountBinding, AccountContext},
+};
+use cec_swap_core::{
+    nam_offer::{Acceptance, BitcoinFamily, PublicExternal, SignedAdvertisement},
+    nam_terms::{ExpectedTerms, External, Role, Terms},
 };
 use zeroize::Zeroizing;
 
@@ -41,6 +55,380 @@ pub(super) fn password(root: &Path, n: usize) -> Check<Zeroizing<Vec<u8>>> {
     let bytes = Zeroizing::new(read(&fixture_inputs(root, n).join("fixture-password"), 32)?);
     need(bytes.len() == 32, "S09_PROTECTED_PASSWORD")?;
     Ok(bytes)
+}
+
+struct W21SwapWallet {
+    wallet: NativeWallet,
+    session: Session,
+    network: NativeNetwork,
+    account: AccountRoute,
+}
+
+struct W21SwapSelection {
+    terms: Terms,
+    role: Role,
+    policy: cec_swap_btc::nam::SelectedLocalPolicy,
+    pin: PinnedFile,
+}
+
+struct W21ResidentSwap {
+    runtime: NativeSwapRuntime,
+    network: NativeNetwork,
+    account: AccountRoute,
+    selected: W21SwapSelection,
+    quote: NativeSwapQuoteContext,
+}
+
+impl W21ResidentSwap {
+    fn read_fixed_quote(
+        &mut self,
+        root: &Path,
+        wallet: &NativeWallet,
+        requested: &crate::swap_owner::Command,
+    ) -> Check<SwapQuoteReview> {
+        let ad = read(
+            &root.join("public-offers/market-ad.json"),
+            cec_swap_core::nam_offer::MAX_PUBLIC_ENVELOPE,
+        )?;
+        let signed = ck(
+            SignedAdvertisement::from_json(&ad),
+            "W21_S09_INDEPENDENT_SIGNED_AD",
+        )?;
+        let accepted: Value = ck(
+            serde_json::from_slice(&read(&root.join("w21-s09-accepted-quote.json"), 131072)?),
+            "W21_S09_RETAINED_BILATERAL_QUOTE",
+        )?;
+        need(
+            accepted["schema"] == "cec-wallet-w21-s09-accepted-quote-v1",
+            "W21_S09_ACCEPTED_QUOTE_SCHEMA",
+        )?;
+        let acceptance = ck(
+            cec_api::decode(
+                accepted["acceptance_b64"]
+                    .as_str()
+                    .ok_or("W21_S09_ACCEPTANCE_BYTES")?,
+                cec_swap_core::nam_offer::MAX_PRIVATE_ENVELOPE,
+            ),
+            "W21_S09_ACCEPTANCE_CODEC",
+        )?;
+        let terms = &self.selected.terms;
+        let External::Bitcoin { genesis, .. } = terms.external else {
+            return Err("W21_S09_SELECTED_BITCOIN_ONLY".into());
+        };
+        let role = self.selected.role;
+        let (own, pay_atoms) = match role {
+            Role::NativeContributor => (terms.native_identity, terms.native_atoms.to_string()),
+            Role::ExternalContributor => {
+                (terms.external_identity, terms.external_atoms.to_string())
+            }
+        };
+        if let crate::swap_owner::Command::Approve {
+            agreement_b64,
+            expected_b64,
+            role: requested_role,
+            identity_hex,
+        } = requested
+        {
+            let agreement = ck(
+                Acceptance::from_json(&acceptance),
+                "W21_S09_CANONICAL_ACCEPTANCE",
+            )?
+            .agreement;
+            let expected = ck(
+                ExpectedTerms::new(terms, role, own),
+                "W21_S09_INDEPENDENT_APPROVAL_EXPECTATION",
+            )?;
+            need(
+                *requested_role == role
+                    && identity_hex == &hex::encode(own)
+                    && expected_b64 == &cec_api::encode(&expected.encode_private())
+                    && agreement_b64
+                        == &cec_api::encode(&ck(
+                            agreement.canonical(),
+                            "W21_S09_CANONICAL_AGREEMENT",
+                        )?),
+                "W21_S09_SELECTED_APPROVAL_MATCHES_ORIGINAL",
+            )?;
+        }
+        let external = PublicExternal::Bitcoin {
+            genesis,
+            protocol: BitcoinFamily::P2wshSha256TimestampCltvV1,
+        };
+        let expectation = ck(
+            FixedQuoteExpectation::new(
+                terms,
+                role,
+                own,
+                PreFundSwapPolicy::Bitcoin(self.selected.policy.clone()),
+            ),
+            "W21_S09_INDEPENDENT_FIXED_EXPECTATION",
+        )?;
+        let policy = ck(
+            SwapQuotePolicy::new(
+                terms.context.clone(),
+                terms.native_asset,
+                external.clone(),
+                role,
+                ck(signed.digest(), "W21_S09_EXACT_AD_DIGEST")?,
+                Some(expectation),
+            ),
+            "W21_S09_EXACT_QUOTE_POLICY",
+        )?;
+        let selector = SwapQuoteSelector {
+            native: terms.context.clone(),
+            native_asset: terms.native_asset,
+            external,
+            role,
+            pay_atoms,
+        };
+        if role == Role::NativeContributor {
+            ck(
+                self.quote.preview_direct(
+                    wallet,
+                    &self.network,
+                    &self.account,
+                    &selector,
+                    &policy,
+                    &ad,
+                    Some(&acceptance),
+                    None,
+                ),
+                "W21_S09_S08_COUNTERPARTY_QUOTE",
+            )
+        } else {
+            ck(
+                self.quote.preview_own_direct(
+                    wallet,
+                    &self.network,
+                    &self.account,
+                    &selector,
+                    &policy,
+                    &ad,
+                    &acceptance,
+                ),
+                "W21_S09_OWN_TERMS_REVIEW",
+            )
+        }
+    }
+}
+
+impl Run {
+    pub(super) fn is_w21_swap_fixture(&self) -> bool {
+        self.root == Path::new(cec_core::pndr_swaps_s09_binding::W21_S09_ROOT)
+            && self.swaps_s09_journey()
+    }
+
+    fn w21_swap_selection(&self, n: usize) -> Check<Option<W21SwapSelection>> {
+        let selection = self.root.join("trade.json");
+        if !self.is_w21_swap_fixture() || !matches!(n, 1 | 2) || !selection.exists() {
+            return Ok(None);
+        }
+        let selected: Value = ck(
+            serde_json::from_slice(&read(&selection, 131072)?),
+            "W21_S09_TRADE_SELECTION",
+        )?;
+        let terms = ck(
+            serde_json::from_value::<Terms>(selected["terms"].clone()),
+            "W21_S09_REVIEWED_TERMS",
+        )?;
+        let pin: PinnedFile = ck(
+            serde_json::from_value(selected["w21_s09_bitcoin_policy"].clone()),
+            "W21_S09_BITCOIN_POLICY_PIN",
+        )?;
+        let native = ck(
+            crate::swap_owner::native_context_for_descriptor(self.genesis.ledger().descriptor()),
+            "W21_S09_INSTALLED_NATIVE_CONTEXT",
+        )?;
+        need(
+            pin.path == self.root.join("w21-s09-bitcoin-policy.json")
+                && terms.context == native
+                && selected["terms_digest"]
+                    == hex::encode(ck(terms.digest(), "W21_S09_REVIEWED_TERMS_DIGEST")?)
+                && selected["terms_b64"]
+                    == cec_api::encode(&ck(terms.canonical(), "W21_S09_CANONICAL_REVIEWED_TERMS")?),
+            "W21_S09_EXACT_REVIEWED_TRADE_SELECTION",
+        )?;
+        let policy = ck(
+            serde_json::from_slice::<crate::native_session::swap_custody::SelectedBitcoinPolicy>(
+                &ck(pin.private_bytes(32768), "W21_S09_PINNED_BITCOIN_POLICY")?,
+            ),
+            "W21_S09_BITCOIN_POLICY_CODEC",
+        )?
+        .policy;
+        ck(policy.check(&terms), "W21_S09_TERMS_POLICY")?;
+        let role = if n == 1 {
+            Role::ExternalContributor
+        } else {
+            Role::NativeContributor
+        };
+        Ok(Some(W21SwapSelection {
+            terms,
+            role,
+            policy,
+            pin,
+        }))
+    }
+
+    fn w21_open_swap_wallet(&self, n: usize, password: &[u8]) -> Check<W21SwapWallet> {
+        need(
+            self.is_w21_swap_fixture() && matches!(n, 1 | 2),
+            "W21_S09_PARTICIPANT_SCOPE",
+        )?;
+        let directory = vault(&self.root, n);
+        let id = ck(
+            serde_json::from_value(meta(&self.root, n)?["id"].clone()),
+            "S09_VAULT_ID",
+        )?;
+        self.s09_with_environment(|env| {
+            let binding = self.s09_binding(n, env)?;
+            let context = binding.context;
+            let installed = ck(
+                NetworkConfiguration::new(
+                    vec![InstalledNetwork {
+                        id: context.network,
+                        label: "W21 S09 isolated CEC".into(),
+                        kind: NetworkKind::Testnet,
+                        context,
+                        enabled: true,
+                        release_qualified: true,
+                    }],
+                    ReleaseDefault::PublicTestnet {
+                        testnet: context.network,
+                    },
+                ),
+                "W21_S09_INSTALLED_NATIVE_SELECTION",
+            )?;
+            let mut custody = ck(
+                ProtectedSetup::open(&directory, id, credential(password)),
+                "W21_S09_PROTECTED_CUSTODY",
+            )?;
+            let mut network = ck(
+                NativeNetwork::open(&mut custody, credential(password), installed),
+                "W21_S09_NATIVE_NETWORK",
+            )?;
+            let account = ck(
+                AccountRoute::authenticate(&custody, &binding),
+                "W21_S09_DERIVED_ACCOUNT",
+            )?;
+            drop(custody);
+            let opening = ck(
+                NativeWallet::begin_open(&directory, id),
+                "W21_S09_NATIVE_OPENING",
+            )?;
+            let (wallet, session) = ck(
+                opening.open(credential(password), &binding, &self.request(n), env),
+                "W21_S09_NATIVE_CURRENT_FACTOR",
+            )?;
+            ck(
+                network.attach_native(&wallet, &session),
+                "W21_S09_NATIVE_NETWORK_SESSION",
+            )?;
+            Ok(W21SwapWallet {
+                wallet,
+                session,
+                network,
+                account,
+            })
+        })
+    }
+
+    fn w21_enroll_external_accounts(&self) -> Check {
+        need(
+            self.is_w21_swap_fixture(),
+            "W21_S09_EXTERNAL_ENROLLMENT_SCOPE",
+        )?;
+        let native = ck(
+            crate::swap_owner::native_context_for_descriptor(self.genesis.ledger().descriptor()),
+            "W21_S09_NATIVE_CONTEXT",
+        )?;
+        let bitcoin = ExternalChain::bitcoin_regtest();
+        // S07 enrolls an independent key pair. This inert local identity only
+        // fills the EVM custody slot and does not select a network service.
+        let evm = ExternalChain::EvmLocal {
+            identity: cec_swap_base::native_eth::Identity {
+                chain: cec_swap_base::native_eth::LOCAL_CHAIN,
+                genesis: Sha256::digest(b"CEC-W21-S09-inactive-EVM-fixture").into(),
+                escrow: [0x82; 20],
+                escrow_code_hash: cec_swap_base::code_hash(&[0x60, 0, 0x60, 0, 0xfd]),
+                local_fixture: true,
+            },
+        };
+        let mut actors = serde_json::Map::new();
+        for (n, name) in [(1, "bob"), (2, "carol")] {
+            let pass = password(&self.root, n)?;
+            let W21SwapWallet {
+                mut wallet,
+                session,
+                network,
+                account,
+            } = self.w21_open_swap_wallet(n, &pass)?;
+            let enrolled = ck(
+                wallet.external_swap_accounts(&session, &network, &account, credential(&pass)),
+                "W21_S09_EXISTING_EXTERNAL_CUSTODY",
+            )?;
+            if let Some(enrolled) = enrolled {
+                need(
+                    enrolled.bitcoin.chain == bitcoin && enrolled.evm.chain == evm,
+                    "W21_S09_EXTERNAL_CUSTODY_EXACT_PAIR",
+                )?;
+            } else {
+                let preview = ck(
+                    wallet.prepare_external_swap_enrollment(
+                        &session,
+                        &network,
+                        &account,
+                        random(),
+                        bitcoin.clone(),
+                        evm.clone(),
+                    ),
+                    "W21_S09_EXTERNAL_ENROLLMENT_PREVIEW",
+                )?;
+                ck(
+                    wallet.enroll_external_swap_accounts(
+                        &session,
+                        &network,
+                        &account,
+                        &preview,
+                        credential(&pass),
+                    ),
+                    "W21_S09_EXTERNAL_ENROLLMENT_FACTOR",
+                )?;
+            }
+            ck(wallet.close(), "W21_S09_STOPPED_ENROLLMENT_CLOSE")?;
+            let W21SwapWallet {
+                wallet,
+                session,
+                network,
+                account,
+            } = self.w21_open_swap_wallet(n, &pass)?;
+            let quote_context = ck(
+                wallet.open_swap_quote_context(
+                    &session,
+                    &network,
+                    &account,
+                    &native,
+                    credential(&pass),
+                ),
+                "W21_S09_SAME_CUSTODY_READBACK",
+            )?;
+            let public_key = ck(
+                quote_context.selected_bitcoin_public_key(&wallet, &network, &account),
+                "W21_S09_SELECTED_BITCOIN_PUBLIC_KEY",
+            )?;
+            actors.insert(name.into(), json!({"pubkey":public_key.to_string()}));
+            ck(wallet.close(), "W21_S09_STOPPED_READBACK_CLOSE")?;
+        }
+        need(
+            actors["bob"] != actors["carol"],
+            "W21_S09_INDEPENDENT_EXTERNAL_KEYS",
+        )?;
+        save(
+            &self.root.join("s09-external-accounts.json"),
+            &json!({
+                "schema":"cec-wallet-w21-s09-selected-bitcoin-accounts-v1", "actors":actors,
+            }),
+        )
+    }
 }
 /// Called before genesis. Financial and negotiation keys stay in protected
 /// custody. Independent fixture factors stay outside the managed vault paths;
@@ -562,6 +950,8 @@ pub(super) struct Request {
     #[serde(default)]
     pub(super) approve: Option<bool>,
     #[serde(default)]
+    lose_reply: Option<bool>,
+    #[serde(default)]
     pub(super) selector: Option<crate::pndr_disclosure::DisclosureSelector>,
     #[serde(default)]
     pub(super) preview_digest_hex: Option<String>,
@@ -659,34 +1049,90 @@ impl Run {
         config["history_target"] = Value::Null;
         let configuration: OwnerRuntimeConfig =
             ck(serde_json::from_value(config), "S09_RESIDENT_CONFIG")?;
-        let (mut wallet, session) = self.s09_with_environment(|env| {
-            ck(
-                NativeWallet::open(
-                    &vault(&self.root, n),
-                    id,
-                    credential(&pass),
-                    &self.s09_binding(n, env)?,
-                    &self.request(n),
-                    env,
-                ),
-                "S09_NATIVE_CURRENT_AUTHENTICATION",
-            )
-        })?;
         let opened = Instant::now();
-        let started = if let Some((parent, hook)) = native_ready_handoff()? {
-            need(parent <= deadline, "S09_ORIGINAL_NATIVE_PARENT")?;
-            wallet.start_with_native_ready(&session, configuration, parent, hook)
+        let (mut wallet, session, mut w21) = if let Some(selected) = self.w21_swap_selection(n)? {
+            let W21SwapWallet {
+                mut wallet,
+                session,
+                network,
+                account,
+            } = self.w21_open_swap_wallet(n, &pass)?;
+            let quote = ck(
+                wallet.open_swap_quote_context(
+                    &session,
+                    &network,
+                    &account,
+                    &selected.terms.context,
+                    credential(&pass),
+                ),
+                "W21_S09_SELECTED_QUOTE_CONTEXT",
+            )?;
+            let (parent, ready) = match native_ready_handoff()? {
+                Some((parent, hook)) => {
+                    need(parent <= deadline, "W21_S09_ORIGINAL_NATIVE_PARENT")?;
+                    (parent, Some(hook))
+                }
+                None => (deadline, None),
+            };
+            let runtime = ck(
+                wallet
+                    .start_native_bitcoin_swaps_inner(
+                        &session,
+                        configuration,
+                        parent,
+                        &network,
+                        &account,
+                        &selected.terms.context,
+                        selected.role,
+                        &selected.pin,
+                        credential(&pass),
+                        ready,
+                    )
+                    .inspect_err(|error| {
+                        eprintln!("W21_S09_RESIDENT_START owner={n} class={error}")
+                    }),
+                "W21_S09_TYPED_RESIDENT_START",
+            )?;
+            (
+                wallet,
+                session,
+                Some(W21ResidentSwap {
+                    runtime,
+                    network,
+                    account,
+                    selected,
+                    quote,
+                }),
+            )
         } else {
-            wallet.start(&session, configuration, deadline)
+            let (mut wallet, session) = self.s09_with_environment(|env| {
+                ck(
+                    NativeWallet::open(
+                        &vault(&self.root, n),
+                        id,
+                        credential(&pass),
+                        &self.s09_binding(n, env)?,
+                        &self.request(n),
+                        env,
+                    ),
+                    "S09_NATIVE_CURRENT_AUTHENTICATION",
+                )
+            })?;
+            let started = if let Some((parent, hook)) = native_ready_handoff()? {
+                need(parent <= deadline, "S09_ORIGINAL_NATIVE_PARENT")?;
+                wallet.start_with_native_ready(&session, configuration, parent, hook)
+            } else {
+                wallet.start(&session, configuration, deadline)
+            };
+            ck(
+                started.inspect_err(|error| {
+                    // WalletError Display is a closed code, never factor material.
+                    eprintln!("S09_PROTECTED_RESIDENT_START owner={n} class={error}");
+                }),
+                "S09_PROTECTED_RESIDENT_START",
+            )?;
+            (wallet, session, None)
         };
-        ck(
-            started.inspect_err(|error| {
-                // WalletError Display is a closed code; no selected configuration,
-                // request bytes or factor material is formatted.
-                eprintln!("S09_PROTECTED_RESIDENT_START owner={n} class={error}");
-            }),
-            "S09_PROTECTED_RESIDENT_START",
-        )?;
         eprintln!(
             "S09_TIMING stage=PROTECTED_OWNER_OPEN owner={n} elapsed_ms={} scope=authenticated_vault_selected_owner_runtime_locked_audits",
             opened.elapsed().as_millis()
@@ -736,17 +1182,50 @@ impl Run {
                         })
                         && request.sequence == sequence
                         && valid_label(&request.label)
-                        && (self.swaps_s18_journey()
+                        && (self.swaps_s18_journey() || self.is_w21_swap_fixture()
                             || request.approve.is_none()
                                 && request.selector.is_none()
-                                && request.preview_digest_hex.is_none()),
+                                && request.preview_digest_hex.is_none())
+                        && (self.is_w21_swap_fixture() || request.lose_reply.is_none()),
                     "S09_RESIDENT_REQUEST_SCOPE",
                 )?;
                 let mut stop = false;
                 let command_started = Instant::now();
-                let outcome = self.s09_resident_command(
-                    n, &wallet, &session, &client, &requests, &request, &mut stop,
-                );
+                let outcome = match request.action.as_str() {
+                    "swap" | "bitcoin_claim_sign" | "timeline" | "continue_swap" | "query"
+                    | "inspect_bitcoin_claim_retry" | "retry_bitcoin_claim_sign"
+                        if w21.is_some() =>
+                    {
+                        self.w21_resident_swap(
+                            n,
+                            &pass,
+                            &wallet,
+                            &session,
+                            &client,
+                            &requests,
+                            &request,
+                            w21.as_mut().ok_or("W21_S09_SELECTED_RUNTIME")?,
+                        )
+                    }
+                    "swap" | "bitcoin_claim_sign"
+                        if self.is_w21_swap_fixture()
+                            && !matches!(
+                                request.operation.as_ref(),
+                                Some(crate::swap_owner::Command::Offer {
+                                    operation: crate::swap_offer::Command::Identity { .. }
+                                        | crate::swap_offer::Command::Publish { .. }
+                                        | crate::swap_offer::Command::Preview { .. }
+                                        | crate::swap_offer::Command::Status { .. }
+                                        | crate::swap_offer::Command::Query { .. },
+                                })
+                            ) =>
+                    {
+                        Err("W21_S09_TYPED_RESIDENT_REQUIRED".into())
+                    }
+                    _ => self.s09_resident_command(
+                        n, &wallet, &session, &client, &requests, &request, &mut stop,
+                    ),
+                };
                 let response = match outcome {
                     Ok(value) => json!({"ok":true,"result":value}),
                     Err(class) => json!({"ok":false,"error_class":class}),
@@ -773,6 +1252,404 @@ impl Run {
         )?;
         result
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn w21_resident_swap(
+        &self,
+        n: usize,
+        pass: &[u8],
+        wallet: &NativeWallet,
+        session: &Session,
+        client: &RuntimeClient,
+        requests: &Path,
+        request: &Request,
+        lane: &mut W21ResidentSwap,
+    ) -> Check<Value> {
+        use crate::swap_owner::{Command as Swap, ExternalCommand};
+        let label = &request.label;
+        let lose_reply = request.lose_reply == Some(true);
+        if matches!(
+            request.action.as_str(),
+            "inspect_bitcoin_claim_retry" | "retry_bitcoin_claim_sign"
+        ) {
+            let retry = request.action == "retry_bitcoin_claim_sign";
+            need(
+                n == 2
+                    && request.original_label.as_deref() == Some("external-claim-sign")
+                    && request.approve == retry.then_some(true)
+                    && request.operation.is_none()
+                    && request.lose_reply.is_none()
+                    && label != "external-claim-sign",
+                "W21_S09_EXACT_REFUSED_BITCOIN_CLAIM_SIGN",
+            )?;
+            let retained = original(client, requests, "external-claim-sign")?;
+            let prior_path = self
+                .swap_result_directory(n)
+                .join("external-claim-sign.json");
+            let prior: OperatorResult = ck(
+                serde_json::from_slice(&read(&prior_path, 262144)?),
+                "W21_S09_ORIGINAL_REFUSAL_EVIDENCE",
+            )?;
+            let expected = ck(
+                OperatorResult::before_delivery(client, &retained),
+                "W21_S09_ORIGINAL_CLAIM_SIGN_IDENTITY",
+            )?;
+            need(
+                prior.schema == expected.schema
+                    && prior.local_request_id == expected.local_request_id
+                    && prior.retained_request_file == expected.retained_request_file
+                    && prior.original_command_id == expected.original_command_id,
+                "W21_S09_ORIGINAL_REFUSAL_RETAINED_IDENTITY",
+            )?;
+            let original_reply_sha256: Id = Sha256::digest(ck(
+                serde_json::to_vec(&prior.response),
+                "W21_S09_ORIGINAL_REFUSAL_BYTES",
+            )?)
+            .into();
+            let marker = requests.join(format!(
+                "{}.bitcoin-claim-sign-after-fresh-history-v1.json",
+                retained.local_request_id()
+            ));
+            if retry {
+                need(
+                    !marker.exists(),
+                    "W21_S09_SIGN_RETRY_REQUIRES_ORIGINAL_RECONCILIATION",
+                )?;
+            }
+            let actions = ck(
+                lane.runtime.actions(wallet, &lane.network, &lane.account),
+                "W21_S09_SELECTED_ACTIONS",
+            )?;
+            let maximum_cec_age = lane.selected.terms.timing.max_observation_age;
+            let mut evidence = None;
+            let response = if retry {
+                let response = ck(
+                    actions.retry_fixture_bitcoin_claim_sign(
+                        &retained,
+                        maximum_cec_age,
+                        credential(pass),
+                        |witness| {
+                            if witness.original_reply_sha256 != original_reply_sha256 {
+                                return Err(crate::WalletError::RecoveryGuarded);
+                            }
+                            let record = serde_json::to_vec(&json!({
+                                "schema":"cec-wallet-w21-s09-bitcoin-claim-sign-retry-v1",
+                                "local_request_id":retained.local_request_id(),
+                                "command_request_sha256":retained.request_sha256_hex(),
+                                "before_sign":witness,
+                            }))
+                            .map_err(|_| crate::WalletError::Artifact)?;
+                            setup::write_new(&marker, &record)?;
+                            evidence = Some(
+                                serde_json::to_value(witness)
+                                    .map_err(|_| crate::WalletError::Artifact)?,
+                            );
+                            Ok(())
+                        },
+                    ),
+                    "W21_S09_SAME_ORIGINAL_BITCOIN_CLAIM_SIGN",
+                )?;
+                let mut output = expected;
+                output.response = response.clone();
+                save(
+                    &self.swap_result_directory(n).join(format!("{label}.json")),
+                    &output,
+                )?;
+                Some(response)
+            } else {
+                let witness = ck(
+                    actions.inspect_fixture_bitcoin_claim_retry(&retained, maximum_cec_age),
+                    "W21_S09_UNSIGNED_ORIGINAL_BITCOIN_CLAIM",
+                )?;
+                need(
+                    witness.original_reply_sha256 == original_reply_sha256,
+                    "W21_S09_ORIGINAL_REFUSAL_RESPONSE_MATCH",
+                )?;
+                evidence = Some(ck(
+                    serde_json::to_value(witness),
+                    "W21_S09_BITCOIN_RETRY_WITNESS_CODEC",
+                )?);
+                None
+            };
+            let evidence = evidence.ok_or("W21_S09_ORIGINAL_BITCOIN_ATTEMPT_WITNESS")?;
+            return Ok(json!({"local_request_id":retained.local_request_id(),
+                "command_request_sha256":retained.request_sha256_hex(),"attempt":evidence["attempt"],
+                "before_sign":evidence,"response":response}));
+        }
+        if request.action == "query" {
+            need(!lose_reply, "W21_S09_QUERY_IS_NOT_DELIVERY")?;
+            let original_label = request
+                .original_label
+                .as_deref()
+                .filter(|label| valid_label(label))
+                .ok_or("W21_S09_ORIGINAL_LABEL")?;
+            let retained = original(client, requests, original_label)?;
+            let is_native_swap = matches!(
+                retained.command(),
+                TypedRuntimeCommand::Swap {
+                    operation: Swap::Fund { .. }
+                        | Swap::ProtectiveClaim { .. }
+                        | Swap::Refund { .. },
+                }
+            );
+            let response = if is_native_swap {
+                let id = ck(
+                    hex::decode(retained.command_id().ok_or("W21_S09_ORIGINAL_COMMAND")?),
+                    "W21_S09_ORIGINAL_ID",
+                )?;
+                let actions = ck(
+                    lane.runtime.actions(wallet, &lane.network, &lane.account),
+                    "W21_S09_SELECTED_ACTIONS",
+                )?;
+                ck(
+                    actions.query_original_fixture(ck(id.try_into(), "W21_S09_ORIGINAL_ID")?),
+                    "W21_S09_TYPED_QUERY_ORIGINAL",
+                )?
+            } else {
+                ck(
+                    client.query_original(&retained),
+                    "W21_S09_EXACT_RETAINED_QUERY",
+                )?
+            };
+            let mut output = ck(
+                OperatorResult::before_delivery(client, &retained),
+                "W21_S09_QUERY_RESULT",
+            )?;
+            output.response = response;
+            new_dir(&self.swap_result_directory(n))?;
+            save(
+                &self.swap_result_directory(n).join(format!("{label}.json")),
+                &output,
+            )?;
+            return Ok(
+                json!({"local_request_id":retained.local_request_id(),"command_id":retained.command_id(),"command_request_sha256":retained.request_sha256_hex(),"response":output.response}),
+            );
+        }
+        if request.action == "timeline" {
+            let Some(Swap::Status {
+                trade_id_hex: Some(trade),
+            }) = &request.operation
+            else {
+                return Err("W21_S09_TIMELINE_TRADE".into());
+            };
+            need(
+                request.approve.is_none() && !lose_reply,
+                "W21_S09_PASSIVE_TIMELINE_ONLY",
+            )?;
+            let actions = ck(
+                lane.runtime.actions(wallet, &lane.network, &lane.account),
+                "W21_S09_SELECTED_ACTIONS",
+            )?;
+            return Ok(
+                json!({"timeline":ck(actions.timeline(hash(trade)?), "W21_S09_TYPED_PASSIVE_TIMELINE")?}),
+            );
+        }
+
+        if request.action == "continue_swap" {
+            need(
+                request.approve == Some(true) && !lose_reply,
+                "W21_S09_EXPLICIT_RECONCILIATION",
+            )?;
+            let label = request
+                .original_label
+                .as_deref()
+                .filter(|label| valid_label(label))
+                .ok_or("W21_S09_ORIGINAL_LABEL")?;
+            let retained = original(client, requests, label)?;
+            let id = ck(
+                hex::decode(retained.command_id().ok_or("W21_S09_ORIGINAL_COMMAND")?),
+                "W21_S09_ORIGINAL_ID",
+            )?;
+            let actions = ck(
+                lane.runtime.actions(wallet, &lane.network, &lane.account),
+                "W21_S09_SELECTED_ACTIONS",
+            )?;
+            let mut preview = ck(
+                actions.preview_reconcile(ck(id.try_into(), "W21_S09_ORIGINAL_ID")?),
+                "W21_S09_RECONCILIATE_ORIGINAL_FIRST",
+            )?;
+            ck(
+                actions.publish_preview(&mut preview, |_| ()),
+                "W21_S09_RECONCILIATION_REVIEW",
+            )?;
+            let approved = ck(
+                actions.approve(preview, credential(pass)),
+                "W21_S09_EXACT_RECONCILIATION_CONSENT",
+            )?;
+            let response = ck(
+                actions.deliver_fixture(approved, false),
+                "W21_S09_CONTINUE_EXACT_ORIGINAL",
+            )?;
+            return Ok(json!({"local_request_id":retained.local_request_id(),"response":response}));
+        }
+
+        let mut operation = request
+            .operation
+            .clone()
+            .ok_or("W21_S09_SELECTED_SWAP_ACTION")?;
+        if request.action == "bitcoin_claim_sign" {
+            need(n == 2, "W21_S09_NATIVE_CONTRIBUTOR_SECRET_CUSTODY")?;
+            let Swap::External {
+                operation: ExternalCommand::SignBitcoin { preimage_hex, .. },
+                ..
+            } = &mut operation
+            else {
+                return Err("W21_S09_EXACT_BITCOIN_CLAIM_SIGN".into());
+            };
+            need(preimage_hex.is_none(), "W21_S09_PREIMAGE_WALLET_ONLY")?;
+            let secret = ck(
+                wallet.read_secret(session, &self.owner(n).join("swap-secret"), 32),
+                "W21_S09_ORIGINAL_PREIMAGE",
+            )?;
+            need(secret.len() == 32, "W21_S09_EXACT_PREIMAGE_LENGTH")?;
+            *preimage_hex = Some(hex::encode(&*secret));
+        }
+        if matches!(
+            &operation,
+            Swap::Status { .. }
+                | Swap::Offer {
+                    operation: crate::swap_offer::Command::Preview { .. }
+                        | crate::swap_offer::Command::Status { .. }
+                        | crate::swap_offer::Command::Query { .. }
+                }
+        ) {
+            need(!lose_reply, "W21_S09_LOST_REPLY_ONLY_ON_CLAIM")?;
+            let response = ck(
+                client.managed_call(TypedRuntimeCommand::Swap { operation }, None),
+                "W21_S09_EXPLICIT_OWNER_READ",
+            )?;
+            return Ok(json!({"response":response}));
+        }
+        need(
+            operation.valid()
+                && operation.admission().is_none()
+                && (!lose_reply || matches!(&operation, Swap::ProtectiveClaim { .. }))
+                && request.approve.is_some(),
+            "W21_S09_EXACT_MANUAL_ACTION",
+        )?;
+        let original_label_path = requests.join(format!("{label}.retained"));
+        if original_label_path.exists() {
+            let retained = original(client, requests, label)?;
+            if let Some(original_id) = retained.command_id() {
+                match &mut operation {
+                    Swap::Fund { command_id, .. }
+                    | Swap::ProtectiveClaim { command_id, .. }
+                    | Swap::Refund { command_id, .. } => *command_id = original_id.into(),
+                    _ => (),
+                }
+            }
+            let selected = Zeroizing::new(ck(
+                serde_json::to_vec(&TypedRuntimeCommand::Swap { operation }),
+                "W21_S09_SELECTED_COMMAND_ENCODING",
+            )?);
+            let saved = Zeroizing::new(ck(
+                serde_json::to_vec(retained.command()),
+                "W21_S09_RETAINED_COMMAND_ENCODING",
+            )?);
+            need(
+                selected == saved,
+                "W21_S09_EXACT_ORIGINAL_COMMAND_UNCHANGED",
+            )?;
+            let response = if retained.command_id().is_some() {
+                ck(
+                    client.query_original(&retained),
+                    "W21_S09_READ_PREVIOUS_ORIGINAL",
+                )?
+            } else {
+                ck(
+                    client.recorded_response(&retained),
+                    "W21_S09_RECORDED_ORIGINAL",
+                )?
+                .ok_or("W21_S09_UNKNOWN_ORIGINAL")?
+            };
+            return Ok(
+                json!({"local_request_id":retained.local_request_id(),"command_id":retained.command_id(),"command_request_sha256":retained.request_sha256_hex(),"response":response}),
+            );
+        }
+        let quote = if matches!(&operation, Swap::Approve { .. } | Swap::Fund { .. }) {
+            Some(lane.read_fixed_quote(&self.root, wallet, &operation)?)
+        } else {
+            None
+        };
+        let actions = ck(
+            lane.runtime.actions(wallet, &lane.network, &lane.account),
+            "W21_S09_SELECTED_ACTIONS",
+        )?;
+        let mut preview = match operation {
+            Swap::Approve { .. } => {
+                actions.preview_terms(&lane.quote, quote.as_ref().ok_or("W21_S09_TERMS_QUOTE")?)
+            }
+            Swap::Fund {
+                approval_id_hex,
+                claimant_root_hex,
+                fee,
+                ..
+            } => actions.preview_fund(
+                &lane.quote,
+                quote.as_ref().ok_or("W21_S09_FUND_QUOTE")?,
+                hash(&approval_id_hex)?,
+                hash(&claimant_root_hex)?,
+                fee,
+            ),
+            Swap::ProtectiveClaim {
+                trade_id_hex, fee, ..
+            } => actions.preview_claim(hash(&trade_id_hex)?, fee),
+            Swap::Refund {
+                trade_id_hex, fee, ..
+            } => actions.preview_refund(hash(&trade_id_hex)?, fee),
+            other => actions.preview_fixture_owner_command(other),
+        }
+        .map_err(|error| {
+            eprintln!("W21_S09_ACTION_PREVIEW owner={n} class={error}");
+            "W21_S09_ACTION_PREVIEW"
+        })?;
+        let reviewed = ck(
+            ck(
+                actions.publish_preview(&mut preview, |review| serde_json::to_value(review)),
+                "W21_S09_NATIVE_ACTION_DISPLAY",
+            )?,
+            "W21_S09_ACTION_DISPLAY_CODEC",
+        )?;
+        if request.approve == Some(false) {
+            return Ok(
+                json!({"state":"OWNER_DENIED","approved":false,"retained":false,"dispatched":false,"review":reviewed}),
+            );
+        }
+        let approved = ck(
+            actions.approve(preview, credential(pass)),
+            "W21_S09_CURRENT_FACTOR_EXACT_APPROVAL",
+        )?;
+        let id = approved.retained_id().to_owned();
+        let retained = ck(client.load(&id), "W21_S09_OWNER_RETAINED_BYTES")?;
+        ck(
+            setup::write_new(&original_label_path, id.as_bytes()),
+            "W21_S09_RETAINED_ORIGINAL_LABEL",
+        )?;
+        let response = ck(
+            actions.deliver_fixture(approved, lose_reply),
+            "W21_S09_DELIVER_ORIGINAL_ONCE",
+        )?;
+        if lose_reply {
+            need(
+                matches!(response.status, crate::runtime_ipc::ResponseStatus::Unknown),
+                "W21_S09_REAL_CLAIM_REPLY_LOSS",
+            )?;
+        }
+        let mut output = ck(
+            OperatorResult::before_delivery(client, &retained),
+            "W21_S09_ORIGINAL_RESULT",
+        )?;
+        output.response = response;
+        new_dir(&self.swap_result_directory(n))?;
+        save(
+            &self.swap_result_directory(n).join(format!("{label}.json")),
+            &output,
+        )?;
+        Ok(
+            json!({"local_request_id":id,"command_id":retained.command_id(),"command_request_sha256":retained.request_sha256_hex(),"response":output.response,"review":reviewed}),
+        )
+    }
+
     pub(super) fn s09_resident_command(
         &self,
         n: usize,
@@ -1193,6 +2070,7 @@ impl Run {
 
 pub(super) fn dispatch(run: &Run, phase: &str, target: u64) -> Check {
     match phase {
+        "external-enrollment" if run.is_w21_swap_fixture() => run.w21_enroll_external_accounts(),
         "service-bootstrap" => run.s09_service_bootstrap(),
         "retain-services" => run.s09_retain_services(),
         "restore-services" => run.s09_restore_services(),
@@ -1433,6 +2311,10 @@ impl Run {
                     .chain(std::iter::once((n, true)))
                 {
                     let (root_hex, raw) = self.card(peer, change)?;
+                    if self.is_w21_swap_fixture() {
+                        accept_w21_contact(wallet, session, client, root_hex, &raw)?;
+                        continue;
+                    }
                     let command = TypedRuntimeCommand::ContactPayment {
                         operation: Command::VerifyContact {
                             root_hex: root_hex.clone(),
@@ -1475,6 +2357,89 @@ impl Run {
             &self.root.join("contacts-result.json"),
             &json!({"status":"PASS","owners":self.protected_owner_count(),"trusted_current_contacts_per_owner":self.protected_owner_count()+1,"managed_one_use_authority":true}),
         )
+    }
+}
+
+fn accept_w21_contact(
+    wallet: &NativeWallet,
+    session: &Session,
+    client: &RuntimeClient,
+    root_hex: String,
+    raw: &[u8],
+) -> Check {
+    use crate::pndr_api::ContactAcceptanceState;
+
+    let label = "enrolled current owner";
+    let history_b64 = vec![cec_api::encode(raw)];
+    let lookup = Command::Contact {
+        root_hex: root_hex.clone(),
+    };
+    let existing = ck(
+        client.contact_payment(lookup.clone()),
+        "W21_S09_CONTACT_ORIGINAL_LOOKUP",
+    )?;
+    let Response::ContactPreview { review, acceptance } = ck(
+        client.contact_payment(Command::PreviewContact {
+            root_hex: root_hex.clone(),
+            label: label.into(),
+            history_b64: history_b64.clone(),
+        }),
+        "W21_S09_AUTHENTICATE_CURRENT_CONTACT_OFFER",
+    )? else {
+        return Err("W21_S09_EXACT_CONTACT_PREVIEW_REQUIRED".into());
+    };
+    let matches_review = |contact: &crate::pndr_api::ContactView| {
+        contact.root_hex == review.root_hex
+            && contact.label == label
+            && contact.bundle_id_hex == review.bundle_id_hex
+            && contact.policy_commitment_hex == review.policy_commitment_hex
+            && contact.bundle_generation == review.bundle_generation
+            && contact.valid_until == review.valid_until
+    };
+    match (existing, acceptance) {
+        (Response::Contact { contact }, ContactAcceptanceState::CurrentAccepted) => {
+            return need(matches_review(&contact), "W21_S09_EXISTING_CONTACT_MATCHES_EXACT_OFFER");
+        }
+        (Response::ContactAbsent { .. }, ContactAcceptanceState::Unaccepted) => (),
+        _ => return Err("W21_S09_EXISTING_CONTACT_REQUIRES_INDEPENDENT_REVIEW".into()),
+    }
+
+    // The stable semantic acceptance identity is scoped to this exact owner,
+    // contact history, selected destination, validity, and visible label.
+    let reviewed_bytes = ck(serde_json::to_vec(&review), "W21_S09_CONTACT_REVIEW_BYTES")?;
+    let acceptance_id_hex = hex::encode(cec_nam::digest(
+        b"CEC/W21-S09/fixture-contact-acceptance/v1",
+        &[&reviewed_bytes, label.as_bytes()],
+    ));
+    let operation = Command::AcceptContact {
+        acceptance_id_hex,
+        review: review.clone(),
+        label: label.into(),
+        history_b64,
+    };
+    let retained = ck(
+        client.retain(TypedRuntimeCommand::ContactPayment {
+            operation: operation.clone(),
+        }),
+        "W21_S09_EXACT_CONTACT_ACCEPTANCE_RETAIN",
+    )?;
+    let result = deliver(wallet, session, client, &retained)?;
+    need(
+        matches!(result.status, ResponseStatus::Unknown)
+            || (result.status == ResponseStatus::Observed
+                && result.contact_payment.is_some_and(|observed| observed.valid_for(&operation))),
+        "W21_S09_EXACT_CONTACT_ACCEPTANCE_REFUSED",
+    )?;
+
+    // A reply gap retains the original. Only the independent owner lookup can
+    // establish the accepted policy now selected for delivery.
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Ok(Response::Contact { contact }) = client.contact_payment(lookup.clone()) {
+            return need(matches_review(&contact), "W21_S09_ACCEPTED_CONTACT_MATCHES_REVIEW");
+        }
+        need(Instant::now() < end, "W21_S09_CONTACT_ACCEPTANCE_OBSERVATION_PENDING")?;
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -1772,16 +2737,36 @@ impl Run {
             setup::private_directory(&self.root),
             "S09_SERVICE_RESTORE_ROOT",
         )?;
-        let (id, selected_id) =
-            selected_service_retention_id()?.ok_or("S09_SERVICE_RESTORE_EXPLICIT_ID")?;
-        need(
-            latest_service_retention_id(&self.root)? == Some(selected_id),
-            "S09_SERVICE_RESTORE_LATER_STATE_EXISTS",
-        )?;
-        let suffix = format!("-{id}");
+        let first_receipt = std::env::var("CEC_W21_S09_FIRST_RETENTION_SHA256").ok();
+        let (id, suffix) = match (selected_service_retention_id()?, first_receipt.as_deref()) {
+            (Some((id, selected_id)), None) => {
+                need(
+                    latest_service_retention_id(&self.root)? == Some(selected_id),
+                    "S09_SERVICE_RESTORE_LATER_STATE_EXISTS",
+                )?;
+                let suffix = format!("-{id}");
+                (id, suffix)
+            }
+            (None, Some(expected)) if self.is_w21_swap_fixture() => {
+                need(
+                    crate::pndr_api::hex_id(expected, 64)
+                        && latest_service_retention_id(&self.root)?.is_none(),
+                    "W21_S09_SERVICE_RESTORE_ONLY_FIRST_COMPLETE_GENERATION",
+                )?;
+                ("first".to_owned(), String::new())
+            }
+            _ => return Err("S09_SERVICE_RESTORE_EXPLICIT_ID".into()),
+        };
         let receipt_path = self.root.join(format!("retained-services{suffix}.json"));
+        let receipt_bytes = read(&receipt_path, 512 * 1024 * 1024)?;
+        if let Some(expected) = first_receipt {
+            need(
+                hex::encode(Sha256::digest(&receipt_bytes)) == expected,
+                "W21_S09_SERVICE_RESTORE_FIRST_RECEIPT_PIN",
+            )?;
+        }
         let receipt: Value = ck(
-            serde_json::from_slice(&read(&receipt_path, 512 * 1024 * 1024)?),
+            serde_json::from_slice(&receipt_bytes),
             "S09_SERVICE_RESTORE_COMPLETE_RECEIPT",
         )?;
         need(

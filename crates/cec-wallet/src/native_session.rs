@@ -16,6 +16,15 @@ pub use swap_custody::{
     resume_staged_external_swap_backup, stage_external_swap_backup, stage_external_swap_for_existing_restore,
 };
 #[cfg(feature = "pndr-local-network-candidate")]
+#[path = "native_swap_actions.rs"]
+mod swap_actions;
+#[cfg(feature = "pndr-local-network-candidate")]
+pub use swap_actions::{
+    ApprovedNativeSwap, NativeBitcoinSwapAction, NativeBitcoinSwapReview, NativeSwapActionError,
+    NativeSwapActionPreview, NativeSwapActionReview, NativeSwapActions, NativeSwapReceipt,
+    NativeSwapRuntime, NativeSwapTermsReview,
+};
+#[cfg(feature = "pndr-local-network-candidate")]
 #[path = "native_staking_actions.rs"]
 mod staking_actions;
 #[cfg(feature = "pndr-local-network-candidate")]

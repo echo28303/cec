@@ -373,8 +373,11 @@ pub const SWAPS_S18_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r2",
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S18-P2/r3",
 ];
-pub const SWAPS_S09_ROOTS: [&str; 1] =
-    ["/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S09-P2/r1"];
+pub const W21_S09_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec/.local/w21-swap/s09-v1";
+pub const SWAPS_S09_ROOTS: [&str; 2] = [
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S09-P2/r1",
+    W21_S09_ROOT,
+];
 pub const SWAPS_S07_ROOTS: [&str; 1] =
     ["/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S07/r1"];
 /// One fresh funded monitoring/recovery fixture; historical allowances are not reused.

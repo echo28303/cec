@@ -1256,6 +1256,7 @@ impl TypedRuntimeCommand {
                 | crate::swap_owner::Command::Claim { command_id, .. }
                 | crate::swap_owner::Command::ProtectiveClaim { command_id, .. }
                 | crate::swap_owner::Command::Refund { command_id, .. }
+                | crate::swap_owner::Command::NativeOriginal { command_id, .. }
                 | crate::swap_owner::Command::Continue { command_id } => Some(command_id),
                 crate::swap_owner::Command::Offer { operation } => operation.command_id(),
                 _ => None,

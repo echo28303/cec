@@ -3978,32 +3978,57 @@ impl CheckedOwnerOperation {
     }
 }
 
+pub(crate) struct SwapInputSelection {
+    principal: Option<(u64, Id, Id)>,
+    selected: Vec<Id>,
+    commitments: Vec<Id>,
+    fee_total: u64,
+}
+
+impl SwapInputSelection {
+    fn commitment(&self, wallet: Id, native: &cec_nam::swap::NativeIntent) -> Id {
+        let inputs = self.selected.iter().zip(&self.commitments)
+            .flat_map(|(nullifier, commitment)| [nullifier.as_slice(), commitment.as_slice()])
+            .collect::<Vec<_>>();
+        cec_nam::digest(
+            b"CEC/NATIVE-SWAP/input-selection/v1",
+            &[
+                &wallet,
+                &native.native_bindings,
+                &native.terms,
+                self.principal.as_ref().map(|(_, id, _)| id.as_slice()).unwrap_or_default(),
+                &cec_nam::digest(b"CEC/NATIVE-SWAP/inputs/v1", &inputs),
+            ],
+        )
+    }
+
+    pub(crate) fn facts(
+        &self,
+        wallet: Id,
+        native: &cec_nam::swap::NativeIntent,
+    ) -> crate::native_swap_action_review::InputFacts {
+        crate::native_swap_action_review::InputFacts {
+            principal_input_atoms: self.principal.map(|(amount, _, _)| amount),
+            fee_input_count: (self.selected.len() - usize::from(self.principal.is_some())) as u8,
+            fee_input_atoms: self.fee_total,
+            commitment: self.commitment(wallet, native),
+        }
+    }
+}
+
 impl WalletV2 {
-    /// Select one principal and separate CEC fee notes, including for CEC
-    /// principal. A refusal never creates a consolidation payment.
-    fn pndr_select_swap(
+    /// Select and authenticate candidate inputs without creating an opening,
+    /// allocating a delivery sequence, or reserving any note.
+    pub(crate) fn pndr_swap_inputs(
         &mut self,
         view: &mut VerifiedIncremental,
-        command: Id,
-        trade: &crate::wallet_store::swap_owner_store::TradeData,
+        command: Option<Id>,
+        trade: Option<&crate::wallet_store::swap_owner_store::TradeData>,
         branch: cec_nam::swap::Branch,
-        admission: Option<crate::WalletAdmissionPolicy>,
+        native: &cec_nam::swap::NativeIntent,
         fee: u64,
-        preimage: Option<Id>,
-    ) -> Result<(
-        IntentData,
-        Vec<cec_nam::proof::SpendWitness>,
-        crate::wallet_store::swap_owner_store::SwapPlanData,
-    )> {
-        use crate::wallet_store::swap_owner_store::{PathData, SwapPlanData};
-        use cec_nam::{
-            note::{NATIVE, Opening},
-            swap::Branch,
-        };
-        let actual = crate::swap_owner::native_context(view)?;
-        let (approval, escrow) = trade.restore(&actual, self.nam_owner()?.bytes())?;
-        let native = approval.intent();
-        let owner = self.nam_owner()?;
+    ) -> Result<SwapInputSelection> {
+        use cec_nam::{note::NATIVE, swap::Branch};
         let mut available = Vec::new();
         let mut after = None;
         loop {
@@ -4021,7 +4046,7 @@ impl WalletV2 {
                     continue;
                 }
                 drop(self.pndr_nam_eligible_data(view, row.nullifier)?);
-                available.push((opening.amount, row.nullifier, opening.asset));
+                available.push((opening.amount, row.nullifier, opening.asset, row.commitment));
             }
             if rows.len() < 128 {
                 break;
@@ -4031,12 +4056,10 @@ impl WalletV2 {
         // A selected successor authorizes only the original Claim fee note.
         // Keep normal eligibility, current-spend and lock checks above.
         if branch == Branch::Claim {
-            if let Some(grant) = self
-                .store
-                .swap_monitor(&trade.id)?
-                .and_then(|row| row.successor)
+            let trade = trade.ok_or(WalletError::History)?;
+            if let Some(grant) = self.store.swap_monitor(&trade.id)?.and_then(|row| row.successor)
             {
-                if grant.native_command != command
+                if Some(grant.native_command) != command
                     || grant.escrow != trade.escrow
                     || grant.consumption != trade.consumption
                 {
@@ -4049,7 +4072,7 @@ impl WalletV2 {
                 if note.commitment != grant.fee_note {
                     return Err(WalletError::RecoveryGuarded);
                 }
-                available.retain(|(_, nf, _)| *nf == grant.fee_nullifier);
+                available.retain(|(_, nf, _, _)| *nf == grant.fee_nullifier);
             }
         }
         available.sort();
@@ -4057,7 +4080,7 @@ impl WalletV2 {
             Some(
                 *available
                     .iter()
-                    .find(|(a, _, asset)| *asset == native.asset && *a >= native.principal)
+                    .find(|(amount, _, asset, _)| *asset == native.asset && *amount >= native.principal)
                     .ok_or(WalletError::Consolidation)?,
             )
         } else {
@@ -4066,14 +4089,14 @@ impl WalletV2 {
         let mut selected = principal.map(|p| vec![p.1]).unwrap_or_default();
         let mut fee_inputs = available
             .iter()
-            .filter(|(_, nf, asset)| *asset == NATIVE && !selected.contains(nf))
+            .filter(|(_, nf, asset, _)| *asset == NATIVE && !selected.contains(nf))
             .copied()
             .collect::<Vec<_>>();
         let mut fee_total = 0u64;
         if fee > 0 {
             if let Some(input) = fee_inputs
                 .iter()
-                .find(|(amount, _, _)| *amount >= fee)
+                .find(|(amount, _, _, _)| *amount >= fee)
                 .copied()
             {
                 selected.push(input.1);
@@ -4095,6 +4118,60 @@ impl WalletV2 {
             }
         }
         selected.sort();
+        let commitments = selected.iter().map(|selected| {
+            available.iter().find(|(_, nullifier, _, _)| nullifier == selected)
+                .map(|(_, _, _, commitment)| *commitment)
+                .ok_or(WalletError::History)
+        }).collect::<Result<_>>()?;
+        Ok(SwapInputSelection {
+            principal: principal.map(|(amount, nullifier, asset, _)| (amount, nullifier, asset)),
+            selected,
+            commitments,
+            fee_total,
+        })
+    }
+}
+
+impl WalletV2 {
+    /// Select one principal and separate CEC fee notes, including for CEC
+    /// principal. A refusal never creates a consolidation payment.
+    fn pndr_select_swap(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        command: Id,
+        trade: &crate::wallet_store::swap_owner_store::TradeData,
+        branch: cec_nam::swap::Branch,
+        admission: Option<crate::WalletAdmissionPolicy>,
+        fee: u64,
+        preimage: Option<Id>,
+        reviewed_inputs: Option<Id>,
+    ) -> Result<(
+        IntentData,
+        Vec<cec_nam::proof::SpendWitness>,
+        crate::wallet_store::swap_owner_store::SwapPlanData,
+    )> {
+        use crate::wallet_store::swap_owner_store::{PathData, SwapPlanData};
+        use cec_nam::{
+            note::{NATIVE, Opening},
+            swap::Branch,
+        };
+        let actual = crate::swap_owner::native_context(view)?;
+        let (approval, escrow) = trade.restore(&actual, self.nam_owner()?.bytes())?;
+        let native = approval.intent();
+        let owner = self.nam_owner()?;
+        let selection = self.pndr_swap_inputs(view, Some(command), Some(trade), branch, native, fee)?;
+        if let Some(reviewed) = reviewed_inputs {
+            let wallet = self.store.joint_head()?.wallet_identity().map_err(|_| WalletError::History)?;
+            if selection.commitment(wallet, native) != reviewed {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        let SwapInputSelection {
+            principal,
+            selected,
+            fee_total,
+            ..
+        } = selection;
         let mut witnesses = Vec::new();
         let mut inputs = Vec::new();
         for nf in &selected {
@@ -4490,6 +4567,7 @@ impl WalletV2 {
                     approval.admission,
                     approval.fee,
                     approval.preimage,
+                    approval.reviewed_inputs,
                 )?;
                 let request = crate::NamPaymentRequest {
                     admission: approval.admission,

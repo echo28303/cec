@@ -3270,7 +3270,7 @@ pub(crate) mod atomic_note {
             .map_err(|e| serde::de::Error::custom(format!("{e:?}")))
     }
 }
-mod atomic_fee {
+pub(crate) mod atomic_fee {
     use serde::{Deserialize, Deserializer, Serializer};
     pub fn serialize<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&value.to_string())
@@ -3283,7 +3283,7 @@ mod atomic_fee {
     }
 }
 
-mod optional_fee {
+pub(crate) mod optional_fee {
     use serde::{Deserialize, Deserializer, Serializer};
     pub fn serialize<S: Serializer>(value: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error> {
         serde::Serialize::serialize(&value.map(|n| n.to_string()), serializer)

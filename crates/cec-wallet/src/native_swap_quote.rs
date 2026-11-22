@@ -12,7 +12,7 @@ use cec_swap_core::{
         Acceptance, BitcoinFamily, MAX_PRIVATE_ENVELOPE, MAX_PUBLIC_ENVELOPE, PublicExternal,
         SignedAdvertisement, SignedCancellation,
     },
-    nam_terms::{EvmAsset, ExpectedTerms, External, NativeContext, Role, Terms},
+    nam_terms::{EvmAsset, ExpectedTerms, External, NativeContext, Role, SignedTerms, Terms},
 };
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -429,6 +429,18 @@ impl SwapQuote {
     }
 }
 
+/// The native consumer can use the checked agreement, independently pinned
+/// expectation and S08 projection together. Only the projection leaves Rust.
+pub(crate) struct CheckedSwapQuote {
+    pub(crate) display: SwapQuote,
+    pub(crate) agreement: Option<Box<CheckedSwapAgreement>>,
+}
+
+pub(crate) struct CheckedSwapAgreement {
+    pub(crate) signed: SignedTerms,
+    pub(crate) expected: ExpectedTerms,
+}
+
 pub(crate) fn verify_quote(
     advertisement: &[u8],
     acceptance: Option<&[u8]>,
@@ -437,11 +449,15 @@ pub(crate) fn verify_quote(
     policy: &SwapQuotePolicy,
     accounts: &ExternalSwapAccounts,
     now: u64,
-) -> Result<SwapQuote> {
+    own_listing: bool,
+) -> Result<CheckedSwapQuote> {
     let ad: SignedAdvertisement = decode(advertisement, MAX_PUBLIC_ENVELOPE)?;
     let account = policy.check_selector(selector, accounts)?;
     let digest = ad.verify().map_err(|_| SwapQuoteError::Offer)?;
-    let (pay_atoms, receive_atoms) = check_ad(&ad, digest, selector, policy, now)?;
+    let (pay_atoms, receive_atoms) = check_ad(&ad, digest, selector, policy, now, own_listing)?;
+    if own_listing && acceptance.is_none() {
+        return Err(SwapQuoteError::Policy);
+    }
     if let Some(bytes) = cancellation {
         let cancellation: SignedCancellation = decode(bytes, MAX_PUBLIC_ENVELOPE)?;
         cancellation
@@ -454,10 +470,10 @@ pub(crate) fn verify_quote(
         if acceptance.proposal.ad != ad {
             return Err(SwapQuoteError::Offer);
         }
-        return fixed_quote(&acceptance, digest, account, accounts.owner, policy, now);
+        return fixed_quote(acceptance, digest, account, accounts.owner, policy, now);
     }
     let ad = ad.advertisement;
-    Ok(SwapQuote::Indicative(IndicativeSwapQuote {
+    let display = SwapQuote::Indicative(IndicativeSwapQuote {
         offer_id: ad.offer_id,
         advertisement_digest: digest,
         source: QuoteOrigin::DirectImport,
@@ -474,20 +490,24 @@ pub(crate) fn verify_quote(
         availability: QuoteAvailability::Unverified,
         execution: QuoteExecution::Disabled,
         limitations: limitations(),
-    }))
+    });
+    Ok(CheckedSwapQuote {
+        display,
+        agreement: None,
+    })
 }
 
 pub(crate) fn verify_discovered_quote(
-    acceptance: &Acceptance,
+    acceptance: Acceptance,
     selector: &SwapQuoteSelector,
     policy: &SwapQuotePolicy,
     accounts: &ExternalSwapAccounts,
     now: u64,
-) -> Result<SwapQuote> {
+) -> Result<CheckedSwapQuote> {
     let account = policy.check_selector(selector, accounts)?;
     let ad = &acceptance.proposal.ad;
     let digest = acceptance.proposal.binding.ad_digest;
-    check_ad(ad, digest, selector, policy, now)?;
+    check_ad(ad, digest, selector, policy, now, false)?;
     // The canonical Acceptance verifier reauthenticates this exact embedded
     // ad, its digest, both identities and the complete private whole fill.
     fixed_quote(acceptance, digest, account, accounts.owner, policy, now)
@@ -499,13 +519,23 @@ fn check_ad(
     selector: &SwapQuoteSelector,
     policy: &SwapQuotePolicy,
     now: u64,
+    own_listing: bool,
 ) -> Result<(String, String)> {
     let ad = &signed.advertisement;
+    let issuer_matches = if own_listing {
+        ad.issuer_role == policy.role
+            && policy
+                .fixed
+                .as_ref()
+                .is_some_and(|fixed| fixed.expected.identity() == ad.issuer)
+    } else {
+        ad.issuer_role != policy.role
+    };
     if digest != policy.ad_digest
         || ad.context != policy.native
         || ad.native_asset != policy.native_asset
         || ad.external != policy.external
-        || ad.issuer_role == policy.role
+        || !issuer_matches
     {
         return Err(SwapQuoteError::Policy);
     }
@@ -520,13 +550,13 @@ fn check_ad(
 }
 
 fn fixed_quote(
-    acceptance: &Acceptance,
+    acceptance: Acceptance,
     ad_digest: Id,
     account: &ExternalAccountIdentity,
     owner: Id,
     policy: &SwapQuotePolicy,
     now: u64,
-) -> Result<SwapQuote> {
+) -> Result<CheckedSwapQuote> {
     let fixed = policy.fixed.as_ref().ok_or(SwapQuoteError::Policy)?;
     let terms = &acceptance.agreement.offer.terms;
     policy.check_time(now)?;
@@ -544,7 +574,7 @@ fn fixed_quote(
     }
     let ad = &acceptance.proposal.ad.advertisement;
     let (pay_atoms, receive_atoms) = amounts(policy.role, terms.native_atoms, terms.external_atoms);
-    Ok(SwapQuote::Fixed(Box::new(FixedSwapQuote {
+    let display = SwapQuote::Fixed(Box::new(FixedSwapQuote {
         offer_id: ad.offer_id,
         advertisement_digest: ad_digest,
         source: QuoteOrigin::DirectImport,
@@ -571,7 +601,14 @@ fn fixed_quote(
         availability: QuoteAvailability::Unverified,
         execution: QuoteExecution::Disabled,
         limitations: limitations(),
-    })))
+    }));
+    Ok(CheckedSwapQuote {
+        display,
+        agreement: Some(Box::new(CheckedSwapAgreement {
+            signed: acceptance.agreement,
+            expected: fixed.expected.clone(),
+        })),
+    })
 }
 
 fn public_external(external: &External) -> PublicExternal {
