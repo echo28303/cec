@@ -35,7 +35,7 @@ func syncEncodeTest(t *testing.T, value interface{}) []byte {
 }
 
 func TestSyncRequestExactSchema(t *testing.T) {
-	for _, command := range []string{"status", "catch_up_once"} {
+	for _, command := range []string{"status", syncSignerStatus, "catch_up_once"} {
 		request := syncTestRequest(t, command)
 		decoded, err := decodeSyncRequest(syncEncodeTest(t, request))
 		if err != nil || decoded.Command != command || !decoded.Context.valid() {
@@ -93,10 +93,12 @@ func TestSyncEpochCanonicalEncodingAndDuplicateRefusal(t *testing.T) {
 			t.Fatal("duplicate epoch authority accepted")
 		}
 	}
-	status := syncTestRequest(t, "status")
-	status["expected_control_epoch"] = "1"
-	if _, err := decodeSyncRequest(syncEncodeTest(t, status)); err == nil {
-		t.Fatal("status caller selected the server epoch")
+	for _, command := range []string{"status", syncSignerStatus} {
+		status := syncTestRequest(t, command)
+		status["expected_control_epoch"] = "1"
+		if _, err := decodeSyncRequest(syncEncodeTest(t, status)); err == nil {
+			t.Fatal("status caller selected the server epoch")
+		}
 	}
 }
 

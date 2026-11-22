@@ -18,6 +18,7 @@ import (
 
 const (
 	syncControlSchema       = "cec-native-sync-control-v0"
+	syncSignerStatus        = "signer_status"
 	syncControlSocketName   = "sync-control.sock"
 	syncMaxRequestBytes     = 1024 * 1024
 	syncMaxCommitBytes      = 512 * 1024
@@ -55,11 +56,21 @@ type syncRequest struct {
 	CommitResponse       json.RawMessage
 }
 
+type syncSigningHistory struct {
+	PublicKeyHex     string `json:"public_key_hex"`
+	Height           string `json:"height"`
+	Round            int32  `json:"round"`
+	Step             int8   `json:"step"`
+	JournalSequence  string `json:"journal_sequence"`
+	JournalTipSHA256 string `json:"journal_tip_sha256"`
+}
+
 type syncResponse struct {
-	PrivateSigningHeight string `json:"private_signing_height"`
-	SignerUsable         bool   `json:"signer_usable"`
-	SignerReason         string `json:"signer_reason"`
-	Schema               string `json:"schema"`
+	PrivateSigningHeight string              `json:"private_signing_height"`
+	SignerUsable         bool                `json:"signer_usable"`
+	SignerReason         string              `json:"signer_reason"`
+	SigningHistory       *syncSigningHistory `json:"signing_history,omitempty"`
+	Schema               string              `json:"schema"`
 	syncContext
 	RequestID         string `json:"request_id"`
 	SessionNonce      string `json:"session_nonce"`
@@ -213,7 +224,7 @@ func decodeSyncRequest(raw []byte) (syncRequest, error) {
 		return request, syncProtocolError()
 	}
 	command, ok := syncString(fields["command"])
-	if !ok || (command != "status" && command != "catch_up_once") {
+	if !ok || (command != "status" && command != syncSignerStatus && command != "catch_up_once") {
 		return request, syncProtocolError()
 	}
 	required := []string{"schema", "command", "run_id", "cec_config_hash", "genesis_sha256", "node_id", "request_id", "session_nonce"}
@@ -240,7 +251,7 @@ func decodeSyncRequest(raw []byte) (syncRequest, error) {
 	if values["schema"] != syncControlSchema || !request.Context.valid() || !syncHex(request.RequestID, 16) || (request.SessionNonce != "" && !syncHex(request.SessionNonce, 32)) {
 		return syncRequest{}, syncProtocolError()
 	}
-	if command == "status" {
+	if command != "catch_up_once" {
 		return request, nil
 	}
 	if !syncHex(request.SessionNonce, 32) {

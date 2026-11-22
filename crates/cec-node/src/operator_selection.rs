@@ -1,4 +1,4 @@
-//! Exact private S10 fixture selection. The caller supplies the separately
+//! Exact private S10/S11 fixture selection. The caller supplies the separately
 //! selected manifest digest. No process arguments come from that manifest.
 use crate::runtime::{self, Config};
 use cec_api::{Code, Result, id};
@@ -45,6 +45,14 @@ struct Manifest {
     authorization_sha256_hex: String,
     node_config_sha256_hex: String,
     roles: Roles,
+    #[serde(default)]
+    signer_public_key_hex: Option<String>,
+    #[serde(default)]
+    signer_key_file_sha256_hex: Option<String>,
+    #[serde(default)]
+    initial_journal_sha256_hex: Option<String>,
+    #[serde(default)]
+    initial_file_pv_sha256_hex: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -134,24 +142,41 @@ pub struct Selection {
     context: NetworkContext,
     directories: Vec<(PathBuf, Identity)>,
     files: Vec<FilePin>,
-    cache: (PathBuf, Identity, FilePin, FilePin),
+    cache: Option<(PathBuf, Identity, FilePin, FilePin)>,
+    signer: Option<SignerPins>,
+}
+
+struct SignerPins {
+    public_key: Id,
+    initial_history: [FilePin; 2],
+    journal_identity: Identity,
+    owner_lock: FilePin,
 }
 
 impl Selection {
     pub fn read(root: &Path, expected_manifest_sha: Id) -> Result<Self> {
-        if !profile::checked_run_root(root)
-            || !root
-                .file_name()
-                .and_then(|p| p.to_str())
-                .is_some_and(|name| {
-                    name.len() <= 64
-                        && name.starts_with("s10-")
-                        && name.len() > 4
-                        && name
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                })
-        {
+        Self::read_for(root, expected_manifest_sha, false)
+    }
+
+    pub(super) fn read_signer(root: &Path, expected_manifest_sha: Id) -> Result<Self> {
+        Self::read_for(root, expected_manifest_sha, true)
+    }
+
+    fn read_for(root: &Path, expected_manifest_sha: Id, signer: bool) -> Result<Self> {
+        let (prefix, filename, schema) = if signer {
+            (
+                "s11-",
+                "s11-operator.json",
+                "cec-s11-local-signer-selection-v1",
+            )
+        } else {
+            (
+                "s10-",
+                "s10-operator.json",
+                "cec-s10-local-node-selection-v1",
+            )
+        };
+        if !runtime::local_operator_root_name(root).is_some_and(|name| name.starts_with(prefix)) {
             return Err(Code::WrongProfile);
         }
         let slot = root.join(SLOT);
@@ -181,10 +206,9 @@ impl Selection {
         .map(|path| Ok((path.clone(), Identity::from(&private_directory(&path)?))))
         .collect::<Result<Vec<_>>>()?;
 
-        let (manifest_pin, raw) =
-            read_pinned(&root.join("s10-operator.json"), 4096, expected_manifest_sha)?;
+        let (manifest_pin, raw) = read_pinned(&root.join(filename), 4096, expected_manifest_sha)?;
         let manifest: Manifest = serde_json::from_slice(&raw).map_err(|_| Code::Malformed)?;
-        if manifest.schema != "cec-s10-local-node-selection-v1"
+        if manifest.schema != schema
             || manifest.source_commit.len() != 40
             || !manifest
                 .source_commit
@@ -325,16 +349,72 @@ impl Selection {
             .filter(|floor| *floor > 0)
             .ok_or(Code::WrongProfile)?;
 
-        let cache = slot.join("s10-disposable-cache");
-        let cache_id = Identity::from(&private_directory(&cache)?);
-        let (owner_pin, _) =
-            read_pinned(&cache.join("owner"), 4096, Sha256::digest(CACHE_TAG).into())?;
-        let payload = cache.join("component.cache");
-        let (payload_pin, _) = read_pinned(&payload, 4096, Sha256::digest(CACHE_COMPONENT).into())?;
-        if payload_pin.1.identity.device != cache_id.device {
-            return Err(Code::WrongProfile);
-        }
+        let signer = match (
+            signer,
+            manifest.signer_public_key_hex,
+            manifest.signer_key_file_sha256_hex,
+            manifest.initial_journal_sha256_hex,
+            manifest.initial_file_pv_sha256_hex,
+        ) {
+            (true, Some(public_key), Some(key_sha), Some(journal_sha), Some(state_sha)) => {
+                let public_key = id(&public_key)?;
+                if id_value(&selected["comet_public_key_hex"])? != public_key {
+                    return Err(Code::WrongNetwork);
+                }
+                let key_path = native_config.join("priv_validator_key.json");
+                // Hash the private key file without interpreting or projecting its contents.
+                let key = hashed_file(&key_path, id(&key_sha)?, 4096, true)?;
+                let journal = guard.join("journal.bin");
+                let (journal_pin, initial) =
+                    read_pinned(&journal, METADATA_MAX, id(&journal_sha)?)?;
+                let created = journal_create_record(&initial)?;
+                let identity = &created["data"];
+                if identity["public_key"] != hex::encode(public_key)
+                    || identity["key_sha256"] != key_sha
+                    || identity["node_id"] != config.engine_node_id
+                    || identity["home"].as_str() != slot.join("engine").to_str()
+                    || identity["guard_directory"].as_str() != guard.to_str()
+                {
+                    return Err(Code::WrongNetwork);
+                }
+                let file_pv = hashed_file(
+                    &slot.join("engine/data/priv_validator_state.json"),
+                    id(&state_sha)?,
+                    4096,
+                    true,
+                )?;
+                let owner_lock = guard.join("owner.lock");
+                let owner_lock_meta = private_file(&owner_lock)?;
+                if owner_lock_meta.nlink() != 1 || public_key == [0; 32] {
+                    return Err(Code::LocalAuthRequired);
+                }
+                files.push(key);
+                Some(SignerPins {
+                    public_key,
+                    journal_identity: journal_pin.1.identity,
+                    initial_history: [journal_pin, file_pv],
+                    owner_lock: FilePin(owner_lock, Stamp::from(&owner_lock_meta)),
+                })
+            }
+            (false, None, None, None, None) => None,
+            _ => return Err(Code::WrongProfile),
+        };
+        let cache = if signer.is_none() {
+            let cache = slot.join("s10-disposable-cache");
+            let cache_id = Identity::from(&private_directory(&cache)?);
+            let (owner_pin, _) =
+                read_pinned(&cache.join("owner"), 4096, Sha256::digest(CACHE_TAG).into())?;
+            let payload = cache.join("component.cache");
+            let (payload_pin, _) =
+                read_pinned(&payload, 4096, Sha256::digest(CACHE_COMPONENT).into())?;
+            if payload_pin.1.identity.device != cache_id.device {
+                return Err(Code::WrongProfile);
+            }
 
+            Some((cache, cache_id, owner_pin, payload_pin))
+        } else {
+            None
+        };
         let selected = Self {
             root: root.to_path_buf(),
             slot,
@@ -351,7 +431,8 @@ impl Selection {
             context,
             directories,
             files,
-            cache: (cache, cache_id, owner_pin, payload_pin),
+            cache,
+            signer,
         };
         selected.check()?;
         Ok(selected)
@@ -366,9 +447,42 @@ impl Selection {
         Ok(!self.root.starts_with(&other) && !other.starts_with(&self.root))
     }
 
+    pub(super) fn signer_public_key(&self) -> Option<Id> {
+        self.signer.as_ref().map(|value| value.public_key)
+    }
+
+    pub(super) fn check_initial_signer(&self) -> Result<()> {
+        if let Some(signer) = &self.signer {
+            signer.initial_history.iter().try_for_each(FilePin::check)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_guard_image(&self, pid: u32) -> Result<()> {
+        let path = self.root.join("bin/guard");
+        let pin = self
+            .files
+            .iter()
+            .find(|pin| pin.0 == path)
+            .ok_or(Code::WrongProfile)?;
+        let image = fs::metadata(format!("/proc/{pid}/exe")).map_err(|_| Code::Unavailable)?;
+        if Stamp::from(&image) != pin.1 {
+            return Err(Code::WrongNetwork);
+        }
+        Ok(())
+    }
+
     pub(super) fn check(&self) -> Result<()> {
         self.check_directory_identities()?;
-        self.files.iter().try_for_each(FilePin::check)
+        self.files.iter().try_for_each(FilePin::check)?;
+        if let Some(signer) = &self.signer {
+            signer.owner_lock.check()?;
+            let journal = private_file(&self.slot.join("guard/journal.bin"))?;
+            if journal.nlink() != 1 || Identity::from(&journal) != signer.journal_identity {
+                return Err(Code::RecoveryGuarded);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn check_directory_identities(&self) -> Result<()> {
@@ -381,7 +495,8 @@ impl Selection {
     }
 
     pub(super) fn check_cache(&self) -> Result<()> {
-        let (directory, expected, owner, payload) = &self.cache;
+        let (directory, expected, owner, payload) =
+            self.cache.as_ref().ok_or(Code::WrongProfile)?;
         if Identity::from(&private_directory(directory)?) != *expected {
             return Err(Code::WrongNetwork);
         }
@@ -392,7 +507,8 @@ impl Selection {
     pub(super) fn remove_cache_file(&self) -> Result<()> {
         use rustix::fs::{AtFlags, Mode, OFlags, open, unlinkat};
         self.check_cache()?;
-        let (directory, expected, owner, payload) = &self.cache;
+        let (directory, expected, owner, payload) =
+            self.cache.as_ref().ok_or(Code::WrongProfile)?;
         let opened = File::from(
             open(
                 directory,
@@ -413,6 +529,26 @@ impl Selection {
     pub(super) fn node_digest(&self) -> &str {
         &self.roles.node
     }
+}
+
+// Only the enrollment record from the independently pinned pristine journal
+// is needed to tie the expected key file hash to its public key and paths.
+fn journal_create_record(raw: &[u8]) -> Result<Value> {
+    let prefix: [u8; 4] = raw
+        .get(..4)
+        .ok_or(Code::RecoveryGuarded)?
+        .try_into()
+        .map_err(|_| Code::RecoveryGuarded)?;
+    let length = u32::from_be_bytes(prefix) as usize;
+    let bytes = raw
+        .get(4..)
+        .and_then(|body| body.get(..length))
+        .ok_or(Code::RecoveryGuarded)?;
+    let create: Value = serde_json::from_slice(bytes).map_err(|_| Code::RecoveryGuarded)?;
+    if create["sequence"].as_u64() != Some(1) || create["kind"] != "CREATE" {
+        return Err(Code::RecoveryGuarded);
+    }
+    Ok(create)
 }
 
 fn id_value(v: &Value) -> Result<Id> {
@@ -470,8 +606,17 @@ fn read_pinned(path: &Path, max: u64, digest: Id) -> Result<(FilePin, Vec<u8>)> 
 }
 
 fn executable_pin(path: &Path, digest: Id) -> Result<FilePin> {
+    if private_file(path)?.mode() & 0o7777 != 0o500 {
+        return Err(Code::LocalAuthRequired);
+    }
+    // Immutable managed artifacts may share links to a frozen object. Custody
+    // files need exclusively owned links.
+    hashed_file(path, digest, EXECUTABLE_MAX, false)
+}
+
+fn hashed_file(path: &Path, digest: Id, max: u64, exclusive: bool) -> Result<FilePin> {
     let meta = private_file(path)?;
-    if meta.mode() & 0o7777 != 0o500 || meta.len() == 0 || meta.len() > EXECUTABLE_MAX {
+    if (exclusive && meta.nlink() != 1) || meta.len() == 0 || meta.len() > max {
         return Err(Code::LocalAuthRequired);
     }
     let file = File::open(path).map_err(|_| Code::StorageFailure)?;

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -205,6 +206,142 @@ func syncNativeFixture(t *testing.T, count int) *syncTestNative {
 		return syncNativeSnapshot{State: copy, BlockSync: fixture.syncing}
 	}
 	return fixture
+}
+
+func TestSyncSignerStatusObservesWithoutAdvancingControl(t *testing.T) {
+	fixture := syncNativeFixture(t, 1)
+	control := fixture.control
+	control.operational = true
+	request := syncRequest{Context: control.context, Command: syncSignerStatus, RequestID: strings.Repeat("55", 16)}
+	evaluate := func() syncResponse {
+		return control.evaluate(request, control.ownerUID, fixture.now.Add(time.Second))
+	}
+	if response := evaluate(); response.Code != "COMMAND_OR_SESSION" || response.SigningHistory != nil {
+		t.Fatal("unselected profile exposed signing history")
+	}
+	history := &syncSigningHistory{PublicKeyHex: strings.Repeat("44", 32), Height: "8", Round: 2, Step: 3,
+		JournalSequence: "17", JournalTipSHA256: strings.Repeat("55", 32)}
+	calls := 0
+	waiting := true
+	control.observeSigner = func() syncSignerObservation {
+		calls++
+		return syncSignerObservation{native: control.snapshot(), history: history, waiting: waiting}
+	}
+	control.signerStatus = func() (string, bool, string) {
+		t.Fatal("signer_status read the independent legacy projection")
+		return "", false, ""
+	}
+	if response := evaluate(); response.Outcome != "BUSY" || response.Code != "SIGNER_NOT_READY" ||
+		response.SigningHistory != nil || response.SignerUsable || response.ControlEpoch != "0" {
+		t.Fatal("startup observation exposed uncertified history or changed the control epoch")
+	}
+	waiting = false
+	if response := evaluate(); response.Outcome != "STATUS" || response.Code != "OK" ||
+		response.SigningHistory != history || !response.SignerUsable || response.PrivateSigningHeight != "8" ||
+		response.NativeHeight != "7" || response.ControlEpoch != "0" || control.epoch.Load() != 0 {
+		t.Fatal("fresh signer observation changed the control epoch or lost its history")
+	}
+	request.SessionNonce = strings.Repeat("77", 32)
+	if response := evaluate(); response.Code != "IDENTITY_OR_SESSION" || response.SigningHistory != nil || calls != 2 {
+		t.Fatal("foreign signer status inspected native custody")
+	}
+	request.SessionNonce = control.nonce
+	control.epoch.Store(3)
+	control.pending = &syncRestartTicket{control: control}
+	if response := evaluate(); response.Code != "TRANSITION_PENDING" || response.SigningHistory != nil ||
+		control.pending == nil || control.epoch.Load() != 3 || calls != 2 {
+		t.Fatal("signer observation altered an ongoing transition")
+	}
+	control.pending = nil
+	history = nil
+	if response := evaluate(); response.Code != "NATIVE_HISTORY_UNAVAILABLE" || response.SignerUsable ||
+		response.SignerReason != "GUARDED" || response.SigningHistory != nil || control.epoch.Load() != 3 {
+		t.Fatal("unavailable native custody became signer readiness")
+	}
+}
+
+func TestSyncSignerHistoryReportsRetainedFilePVAndJournalTip(t *testing.T) {
+	options := fixture(t)
+	g := openTest(t, options)
+	vote := voteFor(g, 7, cmtproto.PrecommitType, true)
+	vote.Round = 2
+	if err := g.SignVote(g.bound.ChainID, vote); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Close(); err != nil {
+		t.Fatal(err)
+	}
+	g = openTest(t, options)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := g.currentState(); err != nil {
+		t.Fatal(err)
+	}
+	history := g.checkedSigningHistory(6)
+	if history == nil || history.PublicKeyHex != g.id.PublicKey || history.Height != "7" ||
+		history.Round != 2 || history.Step != 3 || history.JournalSequence != strconv.FormatUint(g.journal.sequence, 10) ||
+		history.JournalTipSHA256 != g.journal.tip || g.checkedSigningHistory(5) != nil {
+		t.Fatal("signer history failed to join the durable HRS and native floor")
+	}
+	if err := os.Truncate(g.journal.file.Name(), g.journal.size-1); err != nil {
+		t.Fatal(err)
+	}
+	if g.checkedSigningHistory(6) != nil {
+		t.Fatal("truncated journal reported healthy signing history")
+	}
+}
+
+func TestSyncSignerHistoryRefusesSameSizeJournalEdit(t *testing.T) {
+	options := fixture(t)
+	g := openTest(t, options)
+	if err := g.Close(); err != nil {
+		t.Fatal(err)
+	}
+	g = openTest(t, options)
+	vote := voteFor(g, 1, cmtproto.PrecommitType, true)
+	if err := g.SignVote(g.bound.ChainID, vote); err != nil {
+		t.Fatal(err)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if history := g.checkedSigningHistory(0); history == nil || history.Height != "1" {
+		t.Fatal("durable append did not refresh the observed journal stamp")
+	}
+	info, err := g.journal.file.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt an earlier record without modifying the size, mtime, or final
+	// checksum trailer. This is an owned isolated fixture with no native node.
+	var byteAtOffset [1]byte
+	if _, err := g.journal.file.ReadAt(byteAtOffset[:], 5); err != nil {
+		t.Fatal(err)
+	}
+	byteAtOffset[0] ^= 1
+	file, err := os.OpenFile(g.journal.file.Name(), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = file.WriteAt(byteAtOffset[:], 5)
+	closeErr := file.Close()
+	if err != nil || closeErr != nil {
+		t.Fatalf("same-size journal fixture edit: write=%v close=%v", err, closeErr)
+	}
+	if err := os.Chtimes(g.journal.file.Name(), info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	modified, err := g.journal.file.Stat()
+	if err != nil || modified.Size() != info.Size() || !modified.ModTime().Equal(info.ModTime()) {
+		t.Fatal("journal fixture changed size or mtime", err)
+	}
+	var checksum [32]byte
+	if _, err := g.journal.file.ReadAt(checksum[:], modified.Size()-int64(len(checksum))); err != nil ||
+		hex.EncodeToString(checksum[:]) != g.journal.tip {
+		t.Fatal("journal fixture trailer changed", err)
+	}
+	if g.checkedSigningHistory(0) != nil {
+		t.Fatal("an older same-size edit reported healthy signing history")
+	}
 }
 
 func (fixture *syncTestNative) signed(t *testing.T, header types.Header) types.SignedHeader {

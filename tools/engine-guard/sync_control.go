@@ -32,6 +32,12 @@ type syncNativeSnapshot struct {
 	BlockSync bool
 }
 
+type syncSignerObservation struct {
+	native  syncNativeSnapshot
+	history *syncSigningHistory
+	waiting bool
+}
+
 // snapshot and healthy are set only by the production constructor below.
 // Tests may instantiate this package-private type without starting an engine;
 // there is no command, environment switch, or production fake-state route.
@@ -53,6 +59,7 @@ type nativeSyncControl struct {
 	snapshot               func() syncNativeSnapshot
 	healthy                func() bool
 	signerStatus           func() (string, bool, string)
+	observeSigner          func() syncSignerObservation
 	now                    func() time.Time
 	tickets                chan *syncRestartTicket
 	pending                *syncRestartTicket
@@ -167,6 +174,44 @@ func newNativeSyncControl(options launchOptions, n *node.Node, g *guard) (*nativ
 			return syncNativeSnapshot{State: view.state, BlockSync: n.ConsensusReactor().WaitSync()}
 		}
 	}
+	if retained.S01ProfileHex == s01Profile && retained.ValidatorIndex >= 0 &&
+		operational != nil && operational.a7 != nil && operational.a7.Synthetic &&
+		operational.a7.Member == nil && successor == nil {
+		control.observeSigner = func() syncSignerObservation {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			if g.closed || g.halted || g.terminalFence != nil || g.pending != nil ||
+				g.bound == nil || *g.bound != retained || !n.IsRunning() || g.currentState() != nil {
+				return syncSignerObservation{}
+			}
+			before := n.ConsensusReactor().WaitSync()
+			view, err := g.readOperationalView()
+			if !n.IsRunning() {
+				return syncSignerObservation{}
+			}
+			if errors.Is(err, errOperationalHeadJoinPending) {
+				return syncSignerObservation{waiting: true}
+			}
+			if err != nil {
+				return syncSignerObservation{}
+			}
+			observation := syncSignerObservation{native: syncNativeSnapshot{State: view.state, BlockSync: before || n.ConsensusReactor().WaitSync()}}
+			_, eligible := operationalSigningIndex(view.state.Validators, g.id.PublicKey)
+			if !eligible || operational.a7.check(control.now(), view.floor.Height+1) != nil {
+				return observation
+			}
+			history := g.checkedSigningHistory(view.floor.Height)
+			if history == nil {
+				return observation
+			}
+			if observation.native.BlockSync {
+				observation.waiting = true
+				return observation
+			}
+			observation.history = history
+			return observation
+		}
+	}
 	control.signerStatus = func() (string, bool, string) {
 		g.mu.Lock()
 		defer g.mu.Unlock()
@@ -195,6 +240,31 @@ func newNativeSyncControl(options launchOptions, n *node.Node, g *guard) (*nativ
 		return !g.closed && !g.halted && g.terminalFence == nil && g.pending == nil && g.bound != nil && *g.bound == retained
 	}
 	return control, nil
+}
+
+// Called with g.mu held after the original custody and current native view
+// pass their checks. The retained digest is the checksum-chain tip validated
+// during the locked reopen and advanced only after durable journal append.
+func (g *guard) checkedSigningHistory(nativeHeight int64) *syncSigningHistory {
+	state, height, _, _, err := stateFields(g.expectedState)
+	if err != nil || nativeHeight < 0 || nativeHeight >= math.MaxInt64 || height > nativeHeight+1 {
+		return nil
+	}
+	journal := g.journal
+	if journal == nil || journal.sequence == 0 || journal.size <= 32 || !lowerHex(journal.tip, 32) {
+		return nil
+	}
+	info, err := journal.file.Stat()
+	var checksum [32]byte
+	if err != nil || info.Size() != journal.size || !journal.matchesStamp(info) {
+		return nil
+	}
+	if _, err = journal.file.ReadAt(checksum[:], journal.size-int64(len(checksum))); err != nil ||
+		hex.EncodeToString(checksum[:]) != journal.tip {
+		return nil
+	}
+	return &syncSigningHistory{PublicKeyHex: g.id.PublicKey, Height: state.Height, Round: state.Round, Step: state.Step,
+		JournalSequence: strconv.FormatUint(journal.sequence, 10), JournalTipSHA256: journal.tip}
 }
 
 // Only the original hash-bound genesis and completed mandatory PoP journal can
@@ -379,7 +449,7 @@ func (c *nativeSyncControl) verifyHint(state sm.State, raw []byte, deadline time
 
 func (c *nativeSyncControl) response(request syncRequest, view syncNativeSnapshot, outcome, code string) syncResponse {
 	floor, usable, reason := "", false, "UNAVAILABLE"
-	if c.signerStatus != nil {
+	if c.signerStatus != nil && request.Command != syncSignerStatus {
 		floor, usable, reason = c.signerStatus()
 	}
 	if c.closed.Load() || c.stopping {
@@ -410,7 +480,7 @@ func (c *nativeSyncControl) evaluate(request syncRequest, peerUID uint32, deadli
 	if c.closed.Load() {
 		return c.response(request, view, "BUSY", "STOPPING")
 	}
-	if c.operational && request.Command != "status" {
+	if c.operational && request.Command != "status" && request.Command != syncSignerStatus {
 		return refuse("OPERATIONAL_ENTRY_STATUS_ONLY")
 	}
 	if c.s07 && request.Command != "status" {
@@ -421,6 +491,40 @@ func (c *nativeSyncControl) evaluate(request syncRequest, peerUID uint32, deadli
 	}
 	if c.stopping {
 		return c.response(request, view, "BUSY", "STOPPING")
+	}
+	if request.Command == syncSignerStatus {
+		if c.observeSigner == nil {
+			return refuse("COMMAND_OR_SESSION")
+		}
+		if c.pending != nil {
+			return c.response(request, view, "BUSY", "TRANSITION_PENDING")
+		}
+		observation := c.observeSigner()
+		view = observation.native
+		if c.closed.Load() {
+			return c.response(request, view, "BUSY", "STOPPING")
+		}
+		if !c.now().Before(deadline) {
+			return refuse("DEADLINE")
+		}
+		if observation.waiting {
+			return c.response(request, view, "BUSY", "SIGNER_NOT_READY")
+		}
+		if observation.history == nil || !c.validState(view.State) {
+			response := refuse("NATIVE_HISTORY_UNAVAILABLE")
+			response.SignerReason = "GUARDED"
+			return response
+		}
+		response := c.response(request, view, "STATUS", "OK")
+		if response.SignerReason == "STOPPING" {
+			response.Outcome, response.Code = "BUSY", "STOPPING"
+			return response
+		}
+		response.PrivateSigningHeight = observation.history.Height
+		response.SignerUsable = true
+		response.SignerReason = "USABLE"
+		response.SigningHistory = observation.history
+		return response
 	}
 	if !c.healthy() {
 		return refuse("NATIVE_HISTORY_UNAVAILABLE")

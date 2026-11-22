@@ -2200,3 +2200,26 @@ Use that action's result and the owner's next status sample.
 Remove is offered only when the owner can confirm the stopped disposable
 cache selection. A stopped listener alone does not establish this state.
 [Native S10 caller contract](W21-W27-03-BACKEND.md#s10-optional-local-node).
+
+
+## W21–W27.03 S11 independent local signer
+
+In the isolated Linux development host, use the Operator panel to review the
+installer-selected signer and its public identity before setup. Ask for fresh
+local authentication and exact consent for setup and each later lifecycle
+action. Keep Enable, Start, Stop and Resume distinct. A changed selection or
+Lock invalidates prior consent and conceals the signer view. When the native
+owner is Busy, use the current action's result and acquire a new sample.
+
+Render **Signing ready** only for a current verified sample. Label the
+committed native cut, the signer's private H/R/S and journal cut, the
+incarnation and observation age. Show **Unknown** for unavailable or expired
+observations and **Guarded** for a native custody refusal. Label stopped
+receipts as historical. Report node synchronization and financial readiness
+separately. Local Stop can leave consensus duties in force.
+
+Show **Unavailable** for signer recovery and transfer. Keep file selection,
+process arguments, private signer material and consensus signing messages
+outside the renderer. Ordinary wallet and backup screens have no signer
+activation affordance. The current signer controls are confined to the
+isolated host. [Native S11 contract](W21-W27-03-BACKEND.md#s11-independent-local-signer)

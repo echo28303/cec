@@ -637,6 +637,19 @@ fn assemble_application(
     .map_err(error::store)
 }
 
+/// The bounded wallet operator and its ordinary node child share this root
+/// check. Both select an S01 installation in the active local namespace.
+pub(crate) fn local_operator_root_name(root: &Path) -> Option<&str> {
+    let name = root.file_name()?.to_str()?;
+    (name.len() > 4
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && cec_core::dpos_s01_candidate::checked_run_root(root))
+    .then_some(name)
+}
+
 async fn run_inner<App, Wrap>(config: Config, create: bool, wrap: Wrap) -> Result<()>
 where
     App: cec_abci::NativeApplication,
@@ -653,11 +666,8 @@ where
             .as_deref()
             .and_then(Path::parent)
             .is_some_and(|root| {
-                cec_core::dpos_s01_candidate::checked_run_root(root)
-                    && root
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with("s10-"))
+                local_operator_root_name(root)
+                    .is_some_and(|name| name.starts_with("s10-") || name.starts_with("s11-"))
                     && config.anchor_sync.guard_directory == root.join("v3/guard")
             });
     if publish_owner_startup {

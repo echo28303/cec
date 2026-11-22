@@ -407,6 +407,13 @@ impl FileCut {
     }
 }
 
+/// An observation from the original owned guard, held across Stop and Resume.
+pub(super) struct SigningAnchor {
+    pub sequence: u64,
+    pub tip: Id,
+    pub hrs: (u64, u32, u8),
+}
+
 pub(super) struct NativeCut {
     pub private_height: u64,
     pub journal_sequence: u64,
@@ -415,7 +422,7 @@ pub(super) struct NativeCut {
 }
 
 impl NativeCut {
-    pub fn read(selection: &Selection) -> Result<Self> {
+    pub fn read(selection: &Selection, anchor: Option<&SigningAnchor>) -> Result<Self> {
         let journal = selection.slot.join("guard/journal.bin");
         let file_pv = selection.slot.join("engine/data/priv_validator_state.json");
         let files = inventory([
@@ -429,7 +436,7 @@ impl NativeCut {
         let raw = crate::runtime::private(&journal, JOURNAL_LIMIT)?;
         let state = serde_json::from_slice::<Value>(&crate::runtime::private(&file_pv, 1_048_576)?)
             .map_err(|_| Code::RecoveryGuarded)?;
-        let (private_height, journal_sequence) = stopped_guard_cut(&raw, &state)?;
+        let (private_height, journal_sequence) = stopped_guard_cut(&raw, &state, anchor)?;
         let cut = Self {
             private_height,
             journal_sequence,
@@ -447,7 +454,11 @@ impl NativeCut {
 
 // B07 stopped evidence framing and FilePV join. The pinned guard owns full
 // semantic/signature validation on reopen; this does not construct authority.
-fn stopped_guard_cut(mut raw: &[u8], state: &Value) -> Result<(u64, u64)> {
+fn stopped_guard_cut(
+    mut raw: &[u8],
+    state: &Value,
+    anchor: Option<&SigningAnchor>,
+) -> Result<(u64, u64)> {
     let mut sequence = 0;
     let mut previous = [0_u8; 32];
     let mut last_commit = None;
@@ -471,6 +482,9 @@ fn stopped_guard_cut(mut raw: &[u8], state: &Value) -> Result<(u64, u64)> {
             || row["sequence"].as_u64() != Some(sequence)
             || row["previous"].as_str() != Some(hex::encode(previous).as_str())
         {
+            return Err(Code::RecoveryGuarded);
+        }
+        if anchor.is_some_and(|anchor| sequence == anchor.sequence && digest != anchor.tip) {
             return Err(Code::RecoveryGuarded);
         }
         match row["kind"].as_str() {
@@ -499,6 +513,16 @@ fn stopped_guard_cut(mut raw: &[u8], state: &Value) -> Result<(u64, u64)> {
         .as_str()
         .and_then(|s| s.parse().ok())
         .ok_or(Code::RecoveryGuarded)?;
+    if let Some(anchor) = anchor {
+        let round = state["round"].as_u64().ok_or(Code::RecoveryGuarded)?;
+        let step = state["step"].as_u64().ok_or(Code::RecoveryGuarded)?;
+        let (floor, prior_round, prior_step) = anchor.hrs;
+        if sequence < anchor.sequence
+            || (height, round, step) < (floor, prior_round.into(), prior_step.into())
+        {
+            return Err(Code::RecoveryGuarded);
+        }
+    }
     Ok((height, sequence))
 }
 
@@ -560,11 +584,50 @@ mod tests {
     }
 
     #[test]
+    fn stopped_history_extends_authenticated_live_anchor() {
+        let state = json!({"height":"7","round":1,"step":3});
+        let mut raw = Vec::new();
+        let prepared = append(&mut raw, [0; 32], 1, "PREPARE", json!({}));
+        let tip = append(
+            &mut raw,
+            prepared,
+            2,
+            "COMMIT",
+            json!({"native_state_hex": hex::encode(serde_json::to_vec(&state).unwrap())}),
+        );
+        let anchor = SigningAnchor {
+            sequence: 2,
+            tip,
+            hrs: (7, 1, 3),
+        };
+        assert_eq!(stopped_guard_cut(&raw, &state, Some(&anchor)), Ok((7, 2)));
+        let fork = SigningAnchor {
+            tip: [9; 32],
+            ..anchor
+        };
+        assert_eq!(
+            stopped_guard_cut(&raw, &state, Some(&fork)),
+            Err(Code::RecoveryGuarded)
+        );
+        let rewind = SigningAnchor {
+            hrs: (7, 2, 1),
+            ..anchor
+        };
+        assert_eq!(
+            stopped_guard_cut(&raw, &state, Some(&rewind)),
+            Err(Code::RecoveryGuarded)
+        );
+    }
+
+    #[test]
     fn native_barrier_requires_complete_joined_private_file_pv() {
         let state = json!({"height":"7","round":0,"step":3});
         let mut raw = Vec::new();
         let prepared = append(&mut raw, [0; 32], 1, "PREPARE", json!({}));
-        assert_eq!(stopped_guard_cut(&raw, &state), Err(Code::RecoveryGuarded));
+        assert_eq!(
+            stopped_guard_cut(&raw, &state, None),
+            Err(Code::RecoveryGuarded)
+        );
         append(
             &mut raw,
             prepared,
@@ -574,10 +637,10 @@ mod tests {
                 "native_state_hex":hex::encode(serde_json::to_vec(&state).unwrap()),
             }),
         );
-        assert_eq!(stopped_guard_cut(&raw, &state), Ok((7, 2)));
-        assert!(stopped_guard_cut(&raw, &json!({"height":"8"})).is_err());
-        assert!(stopped_guard_cut(&raw[..raw.len() - 1], &state).is_err());
+        assert_eq!(stopped_guard_cut(&raw, &state, None), Ok((7, 2)));
+        assert!(stopped_guard_cut(&raw, &json!({"height":"8"}), None).is_err());
+        assert!(stopped_guard_cut(&raw[..raw.len() - 1], &state, None).is_err());
         raw[6] ^= 1;
-        assert!(stopped_guard_cut(&raw, &state).is_err());
+        assert!(stopped_guard_cut(&raw, &state, None).is_err());
     }
 }

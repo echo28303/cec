@@ -7,9 +7,10 @@ mod selection;
 
 pub use selection::{NetworkContext, Roles, Selection};
 
+use crate::anchor_sync::control::{Client, Context, Outcome, Reply};
 use cec_api::{Code, Request, Result};
 use cec_core::{Id, dpos_s01_candidate as profile};
-use process::{Actor, NativeCut, WriterCut};
+use process::{Actor, NativeCut, SigningAnchor, WriterCut};
 use rustix::process::Signal;
 use serde::Serialize;
 use serde_json::Value;
@@ -17,6 +18,7 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::Path,
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -64,6 +66,64 @@ impl Phase {
     }
 }
 
+/// A separately selected installation owned by the local test installer.
+pub struct SignerSelection(Selection);
+
+impl SignerSelection {
+    pub fn read(root: &Path, expected_manifest_sha: Id) -> Result<Self> {
+        Selection::read_signer(root, expected_manifest_sha).map(Self)
+    }
+
+    pub fn context(&self) -> NetworkContext {
+        self.0.context()
+    }
+
+    pub fn disjoint_from(&self, path: &Path) -> Result<bool> {
+        self.0.disjoint_from(path)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignerState {
+    NotEnrolled,
+    Stopped,
+    Enabled,
+    Starting,
+    SigningReady,
+    Unknown,
+    Guarded,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SignerObservation {
+    pub source: &'static str,
+    pub public_key_hex: String,
+    pub height: u64,
+    pub round: u32,
+    pub step: u8,
+    pub journal_sequence: u64,
+    pub journal_tip_sha256: String,
+    pub committed_height: u64,
+    pub block_id_hash: String,
+    pub app_hash: String,
+    pub owner_generation: u64,
+    pub control_epoch: u64,
+    pub incarnation: String,
+    pub sampled_unix_ms: u64,
+    pub fresh_for_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SignerStatus {
+    pub state: SignerState,
+    pub network: Option<NetworkContext>,
+    pub enrolled_profile_hex: Option<String>,
+    pub public_key_hex: Option<String>,
+    pub current: Option<SignerObservation>,
+    pub last_stop: Option<StopReceipt>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Preflight {
     pub context: NetworkContext,
@@ -81,6 +141,8 @@ pub struct Preflight {
     pub minimum_available_inodes: u64,
     pub resources: Resources,
     pub native_preflight_passed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signer_public_key_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -177,6 +239,7 @@ pub struct OperatorNode {
     guard: Option<Actor>,
     stopped: Option<Stopped>,
     last_health: Option<Health>,
+    signer_anchor: Option<SigningAnchor>,
     failure: Option<Code>,
 }
 
@@ -193,8 +256,20 @@ impl OperatorNode {
             guard: None,
             stopped: None,
             last_health: None,
+            signer_anchor: None,
             failure: None,
         }
+    }
+
+    pub fn new_signer(selection: SignerSelection) -> Self {
+        Self::new(selection.0)
+    }
+
+    pub fn setup_signer_binding(&self) -> Result<Id> {
+        if self.selection.signer_public_key().is_none() {
+            return Err(Code::WrongProfile);
+        }
+        self.action_binding(Action::Enable)
     }
 
     pub fn preflight(&self) -> Result<Preflight> {
@@ -220,6 +295,7 @@ impl OperatorNode {
             minimum_available_inodes: s.minimum_available_inodes,
             resources: self.resources(None),
             native_preflight_passed: self.native_preflight_passed,
+            signer_public_key_hex: s.signer_public_key().map(hex::encode),
         }
     }
 
@@ -255,7 +331,10 @@ impl OperatorNode {
             self.selection.check()?;
         }
         match action {
-            Action::Enable | Action::Start => process::unused(&self.selection)?,
+            Action::Enable | Action::Start => {
+                self.selection.check_initial_signer()?;
+                process::unused(&self.selection)?;
+            }
             Action::Resume | Action::Remove => process::verify_used(&self.selection)?,
             Action::Stop => {}
         }
@@ -361,6 +440,99 @@ impl OperatorNode {
         }
     }
 
+    pub fn signer_owner_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Sample the live owned guard. The public node API and historical stop
+    /// receipts cannot turn an absent current observation into readiness.
+    pub fn observe_signer(&mut self) -> SignerStatus {
+        let (state, current) = match self.phase {
+            Phase::Available | Phase::Stopped => (SignerState::Stopped, None),
+            Phase::Enabled => (SignerState::Enabled, None),
+            Phase::Synchronizing | Phase::Draining => (SignerState::Starting, None),
+            Phase::Unknown | Phase::Removed => (SignerState::Unknown, None),
+            Phase::Running => match self.current_signer() {
+                Ok(current) => (SignerState::SigningReady, Some(current)),
+                Err(Code::RecoveryGuarded | Code::WrongNetwork | Code::LocalAuthRequired) => {
+                    (SignerState::Guarded, None)
+                }
+                Err(_) => (SignerState::Unknown, None),
+            },
+        };
+        let public_key = self.selection.signer_public_key();
+        SignerStatus {
+            state,
+            network: public_key.map(|_| self.selection.context()),
+            enrolled_profile_hex: public_key.map(|_| hex::encode(profile::profile())),
+            public_key_hex: public_key.map(hex::encode),
+            current,
+            last_stop: self.stopped.as_ref().map(|s| s.receipt.clone()),
+        }
+    }
+
+    fn current_signer(&mut self) -> Result<SignerObservation> {
+        if !self.actors_alive() {
+            return Err(Code::Unavailable);
+        }
+        let selection = &self.selection;
+        let public_key = hex::encode(selection.signer_public_key().ok_or(Code::WrongProfile)?);
+        selection.check()?;
+        let guard_pid = self.guard.as_ref().ok_or(Code::Unavailable)?.pid();
+        selection.check_guard_image(guard_pid)?;
+        let context = Context {
+            run_id: selection.config.anchor_sync.run_id.clone(),
+            cec_config_hash: selection.config.config_hash_hex.clone(),
+            genesis_sha256: selection.config.engine_genesis_sha256_hex.clone(),
+            node_id: selection.config.engine_node_id.clone(),
+        };
+        // The host interface is synchronous. Keep its bounded local exchange
+        // independent of any Tokio runtime that the host itself uses.
+        let reply = std::thread::scope(|threads| {
+            threads
+                .spawn(|| {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|_| Code::Unavailable)?;
+                    let client = Client::open(
+                        &selection.config.anchor_sync.guard_directory,
+                        context,
+                        Arc::new(tokio::sync::Semaphore::new(1)),
+                    )?;
+                    runtime.block_on(client.signer_status(guard_pid, API_TIMEOUT))
+                })
+                .join()
+                .map_err(|_| Code::Unavailable)?
+        })?;
+        selection.check_guard_image(guard_pid)?;
+        selection.check()?;
+        if !self.actors_alive() {
+            return Err(Code::Unavailable);
+        }
+        let observation = signer_observation(reply, public_key, self.generation)?;
+        if let Some(stopped) = &self.stopped
+            && (observation.height < stopped.native.private_height
+                || observation.journal_sequence < stopped.native.journal_sequence)
+        {
+            return Err(Code::RecoveryGuarded);
+        }
+        let anchor = SigningAnchor {
+            sequence: observation.journal_sequence,
+            tip: cec_api::id(&observation.journal_tip_sha256)?,
+            hrs: (observation.height, observation.round, observation.step),
+        };
+        if let Some(prior) = &self.signer_anchor
+            && (anchor.sequence < prior.sequence
+                || anchor.hrs < prior.hrs
+                || (anchor.sequence == prior.sequence && anchor.tip != prior.tip))
+        {
+            return Err(Code::RecoveryGuarded);
+        }
+        self.signer_anchor = Some(anchor);
+        Ok(observation)
+    }
+
     fn advance_generation(&mut self) -> Result<()> {
         self.generation = self.generation.checked_add(1).ok_or(Code::SafetyHalt)?;
         Ok(())
@@ -452,6 +624,16 @@ impl OperatorNode {
                     {
                         return Err(Code::RecoveryGuarded);
                     }
+                    if self.selection.signer_public_key().is_some() {
+                        match self.current_signer() {
+                            Ok(_) => {}
+                            Err(Code::Unavailable | Code::NotReady) => {
+                                process::wait_ready_poll(deadline)?;
+                                continue;
+                            }
+                            Err(code) => return Err(code),
+                        }
+                    }
                     match self.read_metrics() {
                         Ok(_) if self.actors_alive() => {
                             require_current(cancelled)?;
@@ -529,7 +711,7 @@ impl OperatorNode {
         }
         s.check_directory_identities()?;
         let _native_locks = process::native_locks(s, true)?;
-        let native = NativeCut::read(s)?;
+        let native = NativeCut::read(s, self.signer_anchor.as_ref())?;
 
         node.signal(Signal::TERM)?;
         node.wait_exit(Instant::now() + DRAIN_LIMIT)?;
@@ -761,6 +943,55 @@ fn barrier_sequence(event: &Value) -> Result<u64> {
     event["durable_sequence"]
         .as_u64()
         .ok_or(Code::RecoveryGuarded)
+}
+
+fn signer_observation(
+    reply: Reply,
+    public_key_hex: String,
+    owner_generation: u64,
+) -> Result<SignerObservation> {
+    if reply.outcome == Outcome::Refused && reply.code != "DEADLINE" {
+        return Err(Code::RecoveryGuarded);
+    }
+    if reply.outcome != Outcome::Status || reply.block_sync || reply.transition_pending {
+        return Err(Code::NotReady);
+    }
+    let history = reply.signing_history.ok_or(Code::NotReady)?;
+    if history.public_key_hex != public_key_hex {
+        return Err(Code::WrongNetwork);
+    }
+    let committed_height: u64 = reply.native_height.parse().map_err(|_| Code::Malformed)?;
+    let height = history.height.parse().map_err(|_| Code::Malformed)?;
+    if height == 0
+        || committed_height == 0
+        || reply.block_id_hash.len() != 64
+        || reply.app_hash.len() != 64
+    {
+        return Err(Code::NotReady);
+    }
+    if height > committed_height.saturating_add(1) {
+        return Err(Code::RecoveryGuarded);
+    }
+    Ok(SignerObservation {
+        source: "owned-native-guard",
+        public_key_hex,
+        height,
+        round: history.round,
+        step: history.step,
+        journal_sequence: history
+            .journal_sequence
+            .parse()
+            .map_err(|_| Code::Malformed)?,
+        journal_tip_sha256: history.journal_tip_sha256,
+        committed_height,
+        block_id_hash: reply.block_id_hash,
+        app_hash: reply.app_hash,
+        owner_generation,
+        control_epoch: reply.control_epoch.parse().map_err(|_| Code::Malformed)?,
+        incarnation: reply.session_nonce,
+        sampled_unix_ms: unix_ms().ok_or(Code::Unavailable)?,
+        fresh_for_ms: API_TIMEOUT.as_millis() as u64,
+    })
 }
 
 fn financial_drain(node: &mut Actor) -> Result<u64> {

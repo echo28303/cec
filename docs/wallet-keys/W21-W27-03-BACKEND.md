@@ -231,7 +231,7 @@ the selected isolated fixture. [Native Activity example](../../crates/cec-wallet
 | S09 Swap actions | [Native swap actions and originals](#s09-native-swap-actions-and-originals) bind the selected protected account to one local Bitcoin and CEC swap owner. |
 | S09 Swap actions | `swap_owner` and [S18 integration](../swaps/s18-integration.md) own the selected local BTC/CEC lifecycle. The amended cooperative window passed and the original window fit failed. A passive host observation must avoid effectful reconciliation. |
 | S10 Node | [Optional local node](#s10-optional-local-node) gives the native host explicit controls for a private fixture through the existing guarded lifecycle. Non-signing release availability, production resources and closed-wallet policy are separate. |
-| S11 Signer | `tools/engine-guard` owns independent keys and durable signing history. Recovery needs original private signer custody and its qualified guard. |
+| S11 Signer | [Independent local signer](#s11-independent-local-signer) uses the existing guard and bounded local owner. Imported signer activation is unavailable. |
 | S12 Operator | The live registry and `cec-node` health own selected local evidence. Registration, edits and critical actions require their own authority and exact approval. S00 starts no operator role. |
 | S13 Repeat | `native_activity`, protected drafts and `native_send_planning` supply prerequisites. Manual Repeat still needs an eligible completed outgoing original and a fresh unapproved draft. Recurring schedules were removed in W26.01. |
 | S14 App grants | Native session, draft storage and runtime IPC supply internal seams. Authenticated per-app grants, attributed drafts and immediate durable revocation remain future work. Existing IPC supplies no external client grant. |
@@ -859,3 +859,62 @@ ordinary node. The fixture harness independently verifies signed history
 and the before/after stopped cut. Resource values are host samples. A
 configured free-disk floor is a runtime setting. Production resource
 ceilings and W29.02 background behavior remain unselected.
+
+
+## S11 independent local signer
+
+The isolated Linux host uses `native_local_node::signer_test_service` through
+the existing `s10-local-node-test` feature. The trusted installer independently
+pins the fresh S01 installation manifest and passes the opaque
+`SignerSelection`. It selects the exact original role, native configuration,
+consensus public key, executable and private custody. It authenticates
+12-second blocks and five-block epochs. Ordinary Open, Send, Stake, Swap,
+Backup and Restore leave the optional operator slot empty. Release operator
+availability remains as described in S10.
+
+1. Use `preview_local_test_signer_setup` for the exact protected Derived account
+   and current installed network. The existing native preflight verifies the
+   selected installation. Obtain a fresh local sensitive grant for the
+   review and pass it to `apply_local_test_signer_setup`. Setup enrolls the
+   selection in the current host only.
+2. Review and approve Enable, Start, Stop and Resume separately through
+   `preview_local_test_signer` and `apply_local_test_signer`. Reviews bind
+   CURRENT, the installed network revision and the owner generation. Lock
+   revokes fresh actions before joining the incumbent through the existing
+   safe stop path. An uncertain stop requires guarded original-state
+   reconciliation.
+3. Read `local_test_signer_status` for the enrolled signer and a fresh current
+   observation when available. The host queries the selected guard through
+   its private owner socket and authenticates the peer process. It returns the
+   selected network and public key, native H/R/S, journal sequence and tip
+   digest, native committed block and app hash, process incarnation and
+   freshness. The current sample is distinct from the historical Stop receipt,
+   verified public commit history and financial readiness. The status command
+   leaves the catch-up epoch and signing journal untouched.
+
+Stop uses the S10 order with financial drain, guard exit and private-state
+inspection while ABCI is still alive, then application close. The stopped
+journal must extend the held live tip. Resume accepts only the same original
+selected custody and stopped files. The native guard checks the complete
+private journal and its signatures through EOF under lock before signing.
+Private H/R/S alone cannot establish completeness. Stopping leaves existing
+validator duties and previously recorded votes in force.
+
+### Signer backup and recovery
+
+A future complete backup needs an independently protected validator key,
+FilePV last-sign state, all guard records through the source cut, original
+identity and binding, lock and directory identity metadata, exact network,
+genesis, role, profile, configuration and executable pins, verified signed
+chain history, and any held handover, rotation or terminal obligations.
+Independent verification would need an authenticated reference for the exact
+source cut and prior private history. Public replay cannot supply an
+unobserved private vote. Ordinary FullWallet and its companions carry wallet
+custody only.
+
+`signer_recovery()` returns **Unavailable**. A stopped file copy carries no
+management lease. The current adapter has no portable signer backup or
+activation command. Active restore, transfer, rotation and failover require
+complete original private history and enforced exclusive retirement across
+possible locations. Local locks protect the selected filesystem. Cross-host
+retirement and exceptional custody recovery require separate assurance.

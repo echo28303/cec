@@ -15,9 +15,11 @@ use crate::{
 };
 
 pub(crate) struct Selected {
-    owner: OperatorNode,
-    context: NetworkContext,
-    account: Id,
+    pub(super) owner: OperatorNode,
+    pub(super) context: NetworkContext,
+    pub(super) account: Id,
+    // Only the S11 lane is enrolled against an exact network-store revision.
+    pub(super) signer_selection: Option<Id>,
 }
 
 /// Host-renderable, ephemeral review. The displayed facts confer no authority.
@@ -27,6 +29,7 @@ pub struct Review {
     selection: Id,
     owner: Id,
     approval: ActionPreview,
+    signer: bool,
 }
 
 impl Review {
@@ -43,11 +46,11 @@ impl Review {
     }
 }
 
-fn refused<T>(_: T) -> WalletError {
+pub(super) fn refused<T>(_: T) -> WalletError {
     WalletError::RecoveryGuarded
 }
 
-fn same_context(wallet: AccountContext, node: &NetworkContext) -> bool {
+pub(super) fn same_context(wallet: AccountContext, node: &NetworkContext) -> bool {
     wallet.network == node.network
         && wallet.configuration == node.configuration
         && wallet.profile == node.profile
@@ -56,6 +59,32 @@ fn same_context(wallet: AccountContext, node: &NetworkContext) -> bool {
 
 fn action_digest(selection: Id, owner: Id) -> Id {
     cec_nam::digest(b"CEC/S10/local-node-action/v1", &[&selection, &owner])
+}
+
+fn lifecycle_action(signer: bool) -> LocalAction {
+    if signer {
+        LocalAction::LocalSignerLifecycle
+    } else {
+        LocalAction::LocalNodeLifecycle
+    }
+}
+
+impl Selected {
+    pub(super) fn check(
+        &self,
+        signer: bool,
+        selection: Id,
+        account: Id,
+        context: AccountContext,
+    ) -> Result<()> {
+        if self.account != account
+            || !same_context(context, &self.context)
+            || self.signer_selection != signer.then_some(selection)
+        {
+            return Err(WalletError::Network);
+        }
+        Ok(())
+    }
 }
 
 impl NativeWallet {
@@ -90,6 +119,7 @@ impl NativeWallet {
                     owner: OperatorNode::new(selection),
                     context: native,
                     account,
+                    signer_selection: None,
                 });
                 Ok(native)
             })
@@ -104,15 +134,14 @@ impl NativeWallet {
         account: &AccountRoute,
     ) -> Result<Option<Observation>> {
         self.check_account_capability_scope()?;
-        let (_, account_id, context) = network.local_node_selection(self, session, account)?;
+        let (selection, account_id, context) =
+            network.local_node_selection(self, session, account)?;
         let observation = {
             let mut selected = self.local_node.try_lock().map_err(|_| WalletError::Busy)?;
             selected
                 .as_mut()
-                .map(|node| {
-                    if node.account != account_id || !same_context(context, &node.context) {
-                        return Err(WalletError::Network);
-                    }
+                .map(|node| -> Result<_> {
+                    node.check(false, selection, account_id, context)?;
                     Ok(node.owner.observe())
                 })
                 .transpose()?
@@ -133,15 +162,24 @@ impl NativeWallet {
         account: &AccountRoute,
         action: Action,
     ) -> Result<Review> {
+        self.preview_operator(session, network, account, action, false)
+    }
+
+    pub(super) fn preview_operator(
+        &self,
+        session: &Session,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+        action: Action,
+        signer: bool,
+    ) -> Result<Review> {
         self.check_account_capability_scope()?;
         let (selection, account_id, context) =
             network.local_node_selection(self, session, account)?;
         let (owner, facts) = {
             let mut selected = self.local_node.try_lock().map_err(|_| WalletError::Busy)?;
             let selected = selected.as_mut().ok_or(WalletError::RecoveryGuarded)?;
-            if selected.account != account_id || !same_context(context, &selected.context) {
-                return Err(WalletError::Network);
-            }
+            selected.check(signer, selection, account_id, context)?;
             let owner = selected.owner.action_binding(action).map_err(refused)?;
             let facts = selected.owner.preflight_for(action).map_err(refused)?;
             (owner, facts)
@@ -152,7 +190,7 @@ impl NativeWallet {
             .authority
             .preview_local(
                 session,
-                LocalAction::LocalNodeLifecycle,
+                lifecycle_action(signer),
                 &action_digest(selection, owner),
             )
             .map_err(refused)?;
@@ -162,6 +200,7 @@ impl NativeWallet {
             selection,
             owner,
             approval,
+            signer,
         })
     }
 
@@ -175,10 +214,22 @@ impl NativeWallet {
         review: Review,
         grant: &WireAuthorization,
     ) -> Result<()> {
+        self.apply_operator(session, network, account, review, grant, false)
+    }
+
+    pub(super) fn apply_operator(
+        &self,
+        session: &Session,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+        review: Review,
+        grant: &WireAuthorization,
+        signer: bool,
+    ) -> Result<()> {
         self.check_account_capability_scope()?;
         let (selection, account_id, context) =
             network.local_node_selection(self, session, account)?;
-        if review.selection != selection {
+        if review.selection != selection || review.signer != signer {
             return Err(WalletError::RecoveryGuarded);
         }
         let _vault = crate::protected_setup::current_read_lease(&self.directory)?;
@@ -186,7 +237,7 @@ impl NativeWallet {
         self.authority
             .consume_local_if(
                 grant,
-                LocalAction::LocalNodeLifecycle,
+                lifecycle_action(signer),
                 &action_digest(selection, review.owner),
                 || {
                     let denied = |_| AuthorityError::Refused;
@@ -196,9 +247,9 @@ impl NativeWallet {
                         .try_lock()
                         .map_err(|_| AuthorityError::Unavailable)?;
                     let selected = slot.as_ref().ok_or(AuthorityError::Refused)?;
-                    if selected.account != account_id || !same_context(context, &selected.context) {
-                        return Err(AuthorityError::Refused);
-                    }
+                    selected
+                        .check(signer, selection, account_id, context)
+                        .map_err(|_| AuthorityError::Refused)?;
                     admitted = Some((network, slot));
                     Ok(())
                 },

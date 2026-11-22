@@ -71,6 +71,32 @@ type journal struct {
 	tip      string
 	disk     diskOps
 	growing  bool
+	// Used only by the read-only signer observation. An unexpected change
+	// cannot be re-certified by a later append to the same open journal.
+	stamp   journalStamp
+	stamped bool
+}
+
+type journalStamp struct {
+	size     int64
+	modified syscall.Timespec
+	changed  syscall.Timespec
+}
+
+func journalMetadata(info os.FileInfo) (journalStamp, bool) {
+	if info == nil {
+		return journalStamp{}, false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return journalStamp{}, false
+	}
+	return journalStamp{size: stat.Size, modified: stat.Mtim, changed: stat.Ctim}, true
+}
+
+func (j *journal) matchesStamp(info os.FileInfo) bool {
+	stamp, ok := journalMetadata(info)
+	return j.stamped && ok && stamp == j.stamp
 }
 
 func newJournal(f *os.File, d diskOps) *journal {
@@ -87,6 +113,7 @@ func (j *journal) fitsFrame(length int64) bool {
 }
 
 func (j *journal) read(accept func(record) error) error {
+	initial, _ := j.file.Stat()
 	if _, err := j.file.Seek(0, io.SeekStart); err != nil {
 		return errors.New("journal seek")
 	}
@@ -138,7 +165,13 @@ func (j *journal) read(accept func(record) error) error {
 	if err != nil || info.Size() != j.size {
 		return errors.New("journal length changed or incomplete EOF")
 	}
-	return sameNamedFile(j.file)
+	if err = sameNamedFile(j.file); err != nil {
+		return err
+	}
+	before, beforeOK := journalMetadata(initial)
+	after, afterOK := journalMetadata(info)
+	j.stamp, j.stamped = after, beforeOK && afterOK && before == after
+	return nil
 }
 
 func (j *journal) append(kind string, data interface{}, stage string) (uint64, error) {
@@ -149,6 +182,7 @@ func (j *journal) append(kind string, data interface{}, stage string) (uint64, e
 	if err != nil || s.Size() != j.size {
 		return 0, errors.New("journal length changed")
 	}
+	j.stamped = j.matchesStamp(s)
 	body, err := json.Marshal(data)
 	if err != nil {
 		return 0, errors.New("journal payload encoding")
@@ -191,6 +225,11 @@ func (j *journal) append(kind string, data interface{}, stage string) (uint64, e
 	j.sequence = r.Sequence
 	j.tip = hex.EncodeToString(checksum[:])
 	j.size += int64(len(frame))
+	if j.stamped {
+		info, _ := j.file.Stat()
+		stamp, ok := journalMetadata(info)
+		j.stamp, j.stamped = stamp, ok && stamp.size == j.size
+	}
 	return r.Sequence, nil
 }
 

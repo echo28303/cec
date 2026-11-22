@@ -555,6 +555,7 @@ fn a7_financial_cut_requires_an_exact_healthy_guard_observation() {
         code: "OK".into(),
         native_height: "8".into(),
         private_signing_height: Some("8".into()),
+        signing_history: None,
         signer_usable: Some(true),
         signer_reason: Some("USABLE".into()),
         block_id_hash: "78".repeat(32),

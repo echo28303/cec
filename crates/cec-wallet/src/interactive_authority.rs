@@ -121,6 +121,10 @@ pub(crate) enum LocalAction {
     ExternalSwapRecovery,
     #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
     LocalNodeLifecycle,
+    #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
+    LocalSignerSetup,
+    #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
+    LocalSignerLifecycle,
 }
 #[derive(Clone)]
 pub(crate) struct AuthenticationStamp {

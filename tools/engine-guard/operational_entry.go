@@ -30,6 +30,8 @@ const lifecycleProjectionSchema = "cec-native-authority-b01-lifecycle-v1"
 const operationalProjectionSchema = "cec-native-authority-operational-entry-v1"
 const operationalMaxHeight = 4096
 
+var errOperationalHeadJoinPending = errors.New("operational native and CEC heads disagree")
+
 type operationalMember struct {
 	PoolHex      string `json:"pool_hex"`
 	OperatorHex  string `json:"operator_hex"`
@@ -605,9 +607,18 @@ func (g *guard) readOperationalView() (*operationalView, error) {
 		}
 	}
 	st, err := a.state.Load()
-	if err != nil || st.LastBlockHeight != p.Height || st.ChainID != p.ChainID || st.InitialHeight != 1 ||
-		!reflect.DeepEqual(st.ConsensusParams, *a.genesis.ConsensusParams) ||
-		p.AppHashHex != hex.EncodeToString(st.AppHash) || a.blocks.Height() != p.Height {
+	if err != nil || st.ChainID != p.ChainID || st.InitialHeight != 1 ||
+		!reflect.DeepEqual(st.ConsensusParams, *a.genesis.ConsensusParams) {
+		return nil, errors.New("operational native and CEC heads disagree")
+	}
+	blockHeight := a.blocks.Height()
+	if st.LastBlockHeight != p.Height || blockHeight != p.Height {
+		if a.view != nil && (p.Height < a.view.floor.Height || st.LastBlockHeight < a.view.floor.Height || blockHeight < a.view.floor.Height) {
+			return nil, errors.New("operational native or CEC head regressed")
+		}
+		return nil, errOperationalHeadJoinPending
+	}
+	if p.AppHashHex != hex.EncodeToString(st.AppHash) {
 		return nil, errors.New("operational native and CEC heads disagree")
 	}
 	sameView := a.view != nil && a.view.state.Equals(st) && reflect.DeepEqual(a.view.projection, p)

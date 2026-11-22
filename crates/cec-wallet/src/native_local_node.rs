@@ -20,3 +20,19 @@ pub const fn availability() -> Availability {
 
 #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
 pub mod test_service;
+
+/// Validator enrollment and management are available only in the selected
+/// isolated Linux development host.
+#[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
+pub mod signer_test_service;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SignerRecovery {
+    Unavailable,
+}
+
+/// Activating imported custody requires enforceable retirement of the original
+/// and complete private signing history. This host has no such transfer path.
+pub const fn signer_recovery() -> SignerRecovery {
+    SignerRecovery::Unavailable
+}

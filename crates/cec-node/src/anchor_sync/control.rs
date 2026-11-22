@@ -76,10 +76,24 @@ pub struct Reply {
     pub signer_usable: Option<bool>,
     #[serde(default)]
     pub signer_reason: Option<String>,
+    #[serde(default)]
+    pub signing_history: Option<SigningHistory>,
     pub block_id_hash: String,
     pub app_hash: String,
     pub block_sync: bool,
     pub transition_pending: bool,
+}
+
+/// Public identity and a metadata cut of the locked private signing history.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SigningHistory {
+    pub public_key_hex: String,
+    pub height: String,
+    pub round: u32,
+    pub step: u8,
+    pub journal_sequence: String,
+    pub journal_tip_sha256: String,
 }
 
 fn lower_hex(value: &str, bytes: usize) -> bool {
@@ -112,6 +126,7 @@ fn valid_code(outcome: Outcome, code: &str) -> bool {
                 | "REPLAY_OR_COOLDOWN"
                 | "LIFECYCLE_QUEUE_FULL"
                 | "VERIFIER_OCCUPIED"
+                | "SIGNER_NOT_READY"
         ),
         Outcome::Refused => matches!(
             code,
@@ -148,7 +163,13 @@ impl Reply {
     }
 }
 
-fn parse_reply(raw: &[u8], context: &Context, request: &str, session: &str) -> Result<Reply> {
+fn parse_reply_for(
+    raw: &[u8],
+    context: &Context,
+    request: &str,
+    session: &str,
+    signer_query: bool,
+) -> Result<Reply> {
     if raw.is_empty() || raw.len() > MAX_RESPONSE {
         return Err(Code::Malformed);
     }
@@ -177,7 +198,21 @@ fn parse_reply(raw: &[u8], context: &Context, request: &str, session: &str) -> R
                 .as_ref()
                 .is_none_or(|h| height(h).is_none()))
         || epoch(&reply.control_epoch).is_none()
-        || (reply.outcome == Outcome::Status && reply.control_epoch == "0")
+        || (!signer_query && reply.outcome == Outcome::Status && reply.control_epoch == "0")
+        || reply.signing_history.as_ref().is_some_and(|history| {
+            !signer_query
+                || reply.outcome != Outcome::Status
+                || reply.signer_usable != Some(true)
+                || reply.private_signing_height.as_ref() != Some(&history.height)
+                || history.step > 3
+                || (history.height == "0" && (history.round != 0 || history.step != 0))
+                || (history.height != "0" && history.step == 0)
+                || height(&history.height).is_none()
+                || epoch(&history.journal_sequence).is_none_or(|sequence| sequence == 0)
+                || !lower_hex(&history.public_key_hex, 32)
+                || !lower_hex(&history.journal_tip_sha256, 32)
+        })
+        || (signer_query && reply.outcome == Outcome::Status && reply.signing_history.is_none())
         || !(reply.block_id_hash.is_empty() || lower_hex(&reply.block_id_hash, 32))
         || !(reply.app_hash.is_empty() || lower_hex(&reply.app_hash, 32))
         || !valid_code(reply.outcome, &reply.code)
@@ -187,11 +222,12 @@ fn parse_reply(raw: &[u8], context: &Context, request: &str, session: &str) -> R
     Ok(reply)
 }
 
-fn request_body(
+fn request_body_for(
     context: &Context,
     request: &str,
     session: &str,
     catch_up: Option<(u64, u64, &[u8])>,
+    signer_query: bool,
 ) -> Result<Vec<u8>> {
     if !context.valid()
         || !lower_hex(request, 16)
@@ -201,7 +237,7 @@ fn request_body(
     }
     let mut raw = serde_json::to_vec(&json!({
         "schema": SCHEMA,
-        "command": if catch_up.is_some() { "catch_up_once" } else { "status" },
+        "command": if signer_query { "signer_status" } else if catch_up.is_some() { "catch_up_once" } else { "status" },
         "run_id": context.run_id,
         "cec_config_hash": context.cec_config_hash,
         "genesis_sha256": context.genesis_sha256,
@@ -343,6 +379,7 @@ impl Client {
         session: &str,
         catch_up: Option<(u64, u64, &[u8])>,
         remaining: Duration,
+        guard_pid: Option<u32>,
     ) -> Result<Reply> {
         let limit = remaining.min(EXCHANGE_TIMEOUT);
         if limit.is_zero() {
@@ -356,7 +393,8 @@ impl Client {
             let mut id = [0; 16];
             getrandom::fill(&mut id).map_err(|_| Code::Unavailable)?;
             let request = hex::encode(id);
-            let raw = request_body(&self.context, &request, session, catch_up)?;
+            let signer_query = guard_pid.is_some();
+            let raw = request_body_for(&self.context, &request, session, catch_up, signer_query)?;
             let socket = format!(
                 "/proc/self/fd/{}/sync-control.sock",
                 self.directory.as_raw_fd()
@@ -366,11 +404,10 @@ impl Client {
                 .await
                 .map_err(|_| Code::Unavailable)?;
             let after = self.socket_identity(socket).await?;
-            if stream
-                .peer_cred()
-                .map_err(|_| Code::LocalAuthRequired)?
-                .uid()
-                != self.owner
+            let peer = stream.peer_cred().map_err(|_| Code::LocalAuthRequired)?;
+            if peer.uid() != self.owner
+                || guard_pid
+                    .is_some_and(|pid| peer.pid().and_then(|p| u32::try_from(p).ok()) != Some(pid))
                 || before != after
             {
                 return Err(Code::LocalAuthRequired);
@@ -414,14 +451,20 @@ impl Client {
             {
                 return Err(Code::Malformed);
             }
-            parse_reply(&response, &self.context, &request, session)
+            parse_reply_for(&response, &self.context, &request, session, signer_query)
         })
         .await
         .map_err(|_| Code::Unavailable)?
     }
 
     pub async fn status(&self, session: Option<&str>, remaining: Duration) -> Result<Reply> {
-        self.exchange(session.unwrap_or(""), None, remaining).await
+        self.exchange(session.unwrap_or(""), None, remaining, None)
+            .await
+    }
+
+    #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
+    pub async fn signer_status(&self, guard_pid: u32, remaining: Duration) -> Result<Reply> {
+        self.exchange("", None, remaining, Some(guard_pid)).await
     }
 
     pub async fn catch_up_once(
@@ -432,8 +475,13 @@ impl Client {
     ) -> Result<Reply> {
         let h = status.usable_height().ok_or(Code::NotReady)?;
         let epoch = epoch(&status.control_epoch).ok_or(Code::Malformed)?;
-        self.exchange(&status.session_nonce, Some((h, epoch, commit)), remaining)
-            .await
+        self.exchange(
+            &status.session_nonce,
+            Some((h, epoch, commit)),
+            remaining,
+            None,
+        )
+        .await
     }
 }
 
@@ -701,6 +749,19 @@ mod tests {
             "native_height":"7","block_id_hash":"77".repeat(32),"app_hash":"88".repeat(32),
             "block_sync":false,"transition_pending":false})
     }
+    fn parse_reply(raw: &[u8], ctx: &Context, request: &str, nonce: &str) -> Result<Reply> {
+        parse_reply_for(raw, ctx, request, nonce, false)
+    }
+
+    fn request_body(
+        ctx: &Context,
+        request: &str,
+        nonce: &str,
+        catch_up: Option<(u64, u64, &[u8])>,
+    ) -> Result<Vec<u8>> {
+        request_body_for(ctx, request, nonce, catch_up, false)
+    }
+
     fn parse(value: &serde_json::Value) -> Result<Reply> {
         parse_reply(
             &serde_json::to_vec(value).unwrap(),
@@ -708,6 +769,46 @@ mod tests {
             &"55".repeat(16),
             &"66".repeat(32),
         )
+    }
+
+    #[test]
+    fn signer_query_requires_current_bound_history_without_catch_up_epoch() {
+        let mut value = reply();
+        value["control_epoch"] = json!("0");
+        value["private_signing_height"] = json!("8");
+        value["signer_usable"] = json!(true);
+        let sample = |value: &serde_json::Value| {
+            parse_reply_for(
+                &serde_json::to_vec(value).unwrap(),
+                &context(),
+                &"55".repeat(16),
+                "",
+                true,
+            )
+        };
+        assert!(sample(&value).is_err());
+        value["signing_history"] = json!({
+            "public_key_hex":"99".repeat(32),"height":"8","round":0,"step":3,
+            "journal_sequence":"19","journal_tip_sha256":"aa".repeat(32)
+        });
+        assert!(parse(&value).is_err());
+        let valid = sample(&value).unwrap();
+        assert_eq!(valid.signing_history.unwrap().height, "8");
+        assert!(
+            sample(&{
+                let mut wrong = value.clone();
+                wrong["run_id"] = json!("bb".repeat(16));
+                wrong
+            })
+            .is_err()
+        );
+        value["signing_history"]["height"] = json!("7");
+        assert!(sample(&value).is_err());
+        value.as_object_mut().unwrap().remove("signing_history");
+        value["signer_usable"] = json!(false);
+        value["outcome"] = json!("BUSY");
+        value["code"] = json!("SIGNER_NOT_READY");
+        assert_eq!(sample(&value).unwrap().outcome, Outcome::Busy);
     }
 
     #[test]
