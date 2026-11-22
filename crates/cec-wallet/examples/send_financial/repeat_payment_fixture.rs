@@ -44,9 +44,8 @@ fn activity(
     (window, key, status)
 }
 
-pub(super) fn refuse_pending(owner: &mut Owner, client: &Arc<RuntimeClient>, original: &Original) {
-    owner.network.set_hide_amounts(random(), false).unwrap();
-    let (window, key, status) = activity(owner, client, &original.id);
+fn refuse_pending(owner: &Owner, client: &Arc<RuntimeClient>, original: &str) {
+    let (window, key, status) = activity(owner, client, original);
     assert_ne!(status, NativeLogicalActivityStatus::Confirmed);
     assert!(matches!(
         owner.network.prepare_repeat_payment(
@@ -61,11 +60,10 @@ pub(super) fn refuse_pending(owner: &mut Owner, client: &Arc<RuntimeClient>, ori
         ),
         Err(NativeRepeatError::NotEligible | NativeRepeatError::ActivityIncomplete)
     ));
-    owner.network.set_hide_amounts(random(), true).unwrap();
     save(
         "s13-pending-original-refused.json",
         &json!({
-            "original": original.id, "observed_status": status,
+            "original": original, "observed_status": status,
             "financial_dispatch_counts": client.financial_dispatch_counts(),
         }),
     );
@@ -485,6 +483,7 @@ pub(super) fn approve_draft(owner: &mut Owner, client: &Arc<RuntimeClient>, orig
             .unwrap()
             .is_none()
     );
+    refuse_pending(owner, client, command_id);
     save(
         "s13-separate-approval.json",
         &json!({

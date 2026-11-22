@@ -470,7 +470,7 @@ fn configuration(context: AccountContext) -> NetworkConfiguration {
         enabled: true,
         release_qualified: true,
     }];
-    if fixture() == Fixture::W21Repeat {
+    if fixture().is_repeat_fixture() {
         let mut alternate = context;
         alternate.configuration[0] ^= 0x80;
         installed.push(InstalledNetwork {
@@ -524,6 +524,7 @@ fn main() {
         Fixture::S08DirectR1,
         Fixture::S08DirectR2,
         Fixture::W21Repeat,
+        Fixture::W21RepeatR2,
         Fixture::W21ProtectionRepair,
     ]
     .into_iter()

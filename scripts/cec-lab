@@ -4035,7 +4035,7 @@ def dpos_s06_run_path(path):
                           financial.parent / "s07/r3/native",
                           financial.parent / "s08/r1/native",
                           financial.parent / "s08/r2/native",
-                          repeat,
+                          repeat, repeat.parent.with_name("s13-r2") / "native",
                           wallet_w03_s08 / "r1/native",
                           wallet_w03_s07 / "r1/native", wallet_w03_s07 / "r2/native",
                           wallet_w03_s05 / "r1/native", wallet_w03_s05 / "r2/native",

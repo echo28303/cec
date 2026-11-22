@@ -21,6 +21,8 @@ pub const DIRECT_R2_ROOT: &str = crate::pndr_s28_grant::WALLET_W16_W20_S08_R2_RO
 pub const DIRECT_R2_BINDING_SCHEMA: &str = "cec-wallet-w16-w20-s08-direct-r2-binding-v1";
 pub const REPEAT_ROOT: &str = crate::pndr_s28_grant::WALLET_W21_W27_S13_ROOT;
 pub const REPEAT_BINDING_SCHEMA: &str = "cec-wallet-w21-w27-s13-repeat-binding-v1";
+pub const REPEAT_R2_ROOT: &str = crate::pndr_s28_grant::WALLET_W21_W27_S13_R2_ROOT;
+pub const REPEAT_R2_BINDING_SCHEMA: &str = "cec-wallet-w21-w27-s13-repeat-r2-binding-v1";
 
 pub fn lifecycle_binding_schema(root: &std::path::Path) -> Option<&'static str> {
     [
@@ -30,6 +32,7 @@ pub fn lifecycle_binding_schema(root: &std::path::Path) -> Option<&'static str> 
         (DIRECT_R1_ROOT, DIRECT_R1_BINDING_SCHEMA),
         (DIRECT_R2_ROOT, DIRECT_R2_BINDING_SCHEMA),
         (REPEAT_ROOT, REPEAT_BINDING_SCHEMA),
+        (REPEAT_R2_ROOT, REPEAT_R2_BINDING_SCHEMA),
     ]
         .into_iter()
         .find_map(|(path, schema)| (root.as_os_str() == std::path::Path::new(path).as_os_str()).then_some(schema))
@@ -51,6 +54,7 @@ pub fn is_wallet_financial_schema(value: &Value) -> bool {
                 | DIRECT_R1_BINDING_SCHEMA
                 | DIRECT_R2_BINDING_SCHEMA
                 | REPEAT_BINDING_SCHEMA
+                | REPEAT_R2_BINDING_SCHEMA
         )
     )
 }
@@ -326,6 +330,7 @@ mod tests {
                 DIRECT_R1_BINDING_SCHEMA,
                 DIRECT_R2_BINDING_SCHEMA,
                 REPEAT_BINDING_SCHEMA,
+                REPEAT_R2_BINDING_SCHEMA,
             ] {
                 if crossed_schema != schema {
                     let mut crossed_schema_binding = selected.clone();

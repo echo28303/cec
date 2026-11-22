@@ -19,7 +19,7 @@ const PRIVATE_NOTE: &str = "S08 installation-private annotation";
 
 fn principal() -> u64 {
     // Preserve the original three-note selection, with funds for a fresh review.
-    if fixture() == Fixture::W21Repeat { 500 } else { PRINCIPAL }
+    if fixture().is_repeat_fixture() { 500 } else { PRINCIPAL }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -142,7 +142,7 @@ fn live(env: &SetupEnvironment<'_>, workers: &Workers, selection: &Path, authori
     let owner_keys =
         std::array::from_fn(|i| cec_api::id(owners[i]["owner_key_hex"].as_str().unwrap()).unwrap());
     let baseline = monetary_counts(&env.genesis);
-    let repeat = fixture() == Fixture::W21Repeat;
+    let repeat = fixture().is_repeat_fixture();
     let mut capacity = None;
     let (mut wallets, services, _clock) = enroll(env, owner_keys, workers, |payer| {
         if !repeat {
@@ -402,9 +402,6 @@ fn live(env: &SetupEnvironment<'_>, workers: &Workers, selection: &Path, authori
     ));
     assert_eq!(client.financial_dispatch_counts(), (1, 1));
     save("direct-historical-receipt.json", &receipt);
-    if repeat {
-        repeat_payment_fixture::refuse_pending(sender, &client, &original);
-    }
 
     let address = authorization["nodes"][0]["api_address"].as_str().unwrap();
     let metrics_token =
@@ -758,7 +755,7 @@ fn cold(env: &SetupEnvironment<'_>, workers: &Workers) {
             "owner_sync":false,
         }),
     );
-    if fixture() == Fixture::W21Repeat {
+    if fixture().is_repeat_fixture() {
         repeat_payment_fixture::approve_draft(&mut sender, &client, &original);
         assert_eq!(client.ordinary_balances().unwrap(), balances);
         assert_eq!(client.financial_dispatch_counts(), (0, 0));

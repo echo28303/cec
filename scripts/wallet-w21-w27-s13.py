@@ -15,10 +15,10 @@ from cec_artifacts import NAME, Store, need, read_json, write_json
 
 
 SOURCE = Path(__file__).resolve().parents[1]
-ROOT = SOURCE / ".local/s13-r1"
-SCHEMA = "cec-wallet-w21-w27-s13-repeat-selection-v1"
-BINDING_SCHEMA = "cec-wallet-w21-w27-s13-repeat-binding-v1"
-SERVICE_SCOPE = b"CEC-W21-W27-S13-REPEAT-SERVICES-v1"
+ROOT = SOURCE / ".local/s13-r2"
+SCHEMA = "cec-wallet-w21-w27-s13-repeat-r2-selection-v1"
+BINDING_SCHEMA = "cec-wallet-w21-w27-s13-repeat-r2-binding-v1"
+SERVICE_SCOPE = b"CEC-W21-W27-S13-REPEAT-R2-SERVICES-v1"
 DPOS_S06_BUILD = "0d5eadefb88eb9357dfbef7d06745b5bd9c857ca3ea7e54ab211916a4a401ce8"
 GUARD = (SOURCE.parents[1] / "dpos-source/.local/engine-guard-builds/s06-fast-v3-01"
          / "evidence/candidate-lock.json")
