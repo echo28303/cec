@@ -935,7 +935,9 @@ the pool, administrator, sequence, metadata, signed cut and terms. Its canonical
 control has a fee of zero atoms and carries no monetary inputs or outputs.
 Metadata becomes effective at the included ledger position. The operator
 keeps the approval and exact original under protected custody and uses the
-selected ordinary node for submission. Local admission can leave the original
+selected ordinary node for submission. The writer must complete the
+authenticated financial handover and present a current compatible cut before
+the host can sign and dispatch. Local admission can leave the original
 unknown. Display inclusion and effect only from the independently authenticated
 signed successor and its checked ledger receipt. Commission edits, registration,
 financial enrollment, bond adjustments, retirement and key rotation are
@@ -955,7 +957,9 @@ current owned guard incarnation and public and private cuts. If the cut changes
 while approval is pending, return to a fresh review. The owner records the
 exact original before quiescing admission, joining the financial drain,
 stopping and checking the guard, then joining ABCI. It retains a protected
-receipt after the barriers. A failed or uncertain stop remains guarded.
+receipt after the barriers. The receipt separately reports whether financial
+duties are clear. A completed drain can retain an original reservation in
+durable custody. A failed or uncertain stop remains guarded.
 Use `local_operator_stop_original` under the original protected account to
 query the same ID, including from a cold host that never opens the signer.
 The receipt is historical and grants no activation authority. Resume still

@@ -282,7 +282,8 @@ def check_financial_history(root, through, *, expected_payment=None):
     return result
 
 
-def checked_stop(receipt, live, wallet, current, *, earlier_sequence=0, signed_height=None):
+def checked_stop(receipt, live, wallet, current, *, earlier_sequence=0, signed_height=None,
+                 financial_duties_clear=True):
     root = live.root
     home = root / f"v{MANAGED}"
     endpoints = s10.endpoints_for(live.nodes[MANAGED])
@@ -297,7 +298,8 @@ def checked_stop(receipt, live, wallet, current, *, earlier_sequence=0, signed_h
     journal_sha = hashlib.sha256(raw).hexdigest()
     need(receipt["state"] == "stopped" and receipt["current"] is None
          and all(stop[name] is True for name in ("financial_drained", "native_exited", "application_joined",
-                                                "endpoints_closed", "locks_released", "financial_duties_clear"))
+                                                "endpoints_closed", "locks_released"))
+         and stop["financial_duties_clear"] is financial_duties_clear
          and stop["final_durable_sequence"] >= stop["drain_durable_sequence"]
          and commits and commits[-1][1] == state
          and stop["private_height"] == max(int(native["height"]) for _, native in commits) == int(state["height"])

@@ -56,6 +56,29 @@ def stopped_identity(home):
     return {name: s10.file_identity(home / name) for name in paths}
 
 
+def checked_s12_stop(live, wallet, original, status):
+    cut = original["cut"]
+    generation = cut["owner_generation"]
+    node_log = live.role_home(MANAGED) / f"s10-node-{generation}.stdout"
+    events = [row for row in a8.b07.events(node_log) if row.get("event") == "APPLICATION_STOPPED"]
+    need(len(events) == 1, "S12_EXACT_OWNED_APPLICATION_STOPPED_EVENT")
+    event = events[0]
+    receipt = status["last_stop"]
+    reserves = event["reserve_count"]
+    need(event["abci_joined"] is True and event["application_signing_barrier"] is True
+         and event["active_workers"] == event["active_collectors"] == event["pending_payments"] == 0
+         and event["signing_halted"] is False and type(reserves) is int and reserves in (0, 1)
+         and event["durable_sequence"] == receipt["final_durable_sequence"],
+         "S12_STOPPED_RETAINED_FINANCIAL_DUTIES")
+    approved = {"journal_sequence": cut["journal_sequence"], "journal_tip_sha256": bytes(cut["journal_tip"]).hex(),
+                "height": cut["private_height"], "round": cut["private_round"], "step": cut["private_step"],
+                "public_key_hex": bytes(cut["signer_public_key"]).hex()}
+    stopped = s11.checked_stop(status, live, wallet, approved, financial_duties_clear=reserves == 0)
+    return {**stopped, "financial_duties_clear": receipt["financial_duties_clear"],
+            "retained_reservations": reserves, "pending_payments": event["pending_payments"],
+            "signing_halted": event["signing_halted"]}
+
+
 def joined_operator_cut(live, height, block_hash, *, financial=False):
     reply = live.api(MANAGED, "get_health")
     if not reply["ok"]:
@@ -231,7 +254,7 @@ def exercise(live, wallet_image, wallet, manifest, selection):
     settled_status = marker("wallet-stopped-status.json", 20)
     need(health["signer"]["state"] == "stopped" and health["signer"]["current"] is None
          and health["chain"]["observed"] is None, "S12_STOPPED_HEALTH_REFUSES_STALE_SIGNER_AS_CURRENT")
-    stopped = s11.checked_stop(settled_status, live, wallet, current)
+    stopped = checked_s12_stop(live, wallet, stop, settled_status)
     seconds["stop_until_checked_barriers_observed"] = time.monotonic() - stop_start
     stopped_files = stopped_identity(home)
     stopped_height = stopped["native"]["highest_private_height"]

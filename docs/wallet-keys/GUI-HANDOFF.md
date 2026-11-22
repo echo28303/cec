@@ -2241,6 +2241,8 @@ credentials and private signing messages outside the renderer.
 
 Present local Stop as its own reviewed critical action with fresh local
 authentication. Show the exact reviewed guard cut and that validator duties
-can continue after the service stops. If the reply is lost, reopen and look up
+can continue after the service stops. A completed Stop can retain financial
+duties. Show that receipt field separately from the process state.
+If the reply is lost, reopen and look up
 the same original. A historical Stop receipt does not authorize Resume or
 protocol exit. [Native S12 contract](W21-W27-03-BACKEND.md#s12-local-operator)
