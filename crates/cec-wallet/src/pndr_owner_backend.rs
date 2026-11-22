@@ -4052,6 +4052,7 @@ impl PndrOwnerBackend {
             TypedRuntimeCommand::ContactPayment {
                 operation: Command::Query { .. }
                     | Command::Continue { .. }
+                    | Command::RepeatRecipient { .. }
                     | Command::ObserveOriginal { .. }
                     | Command::IncomingActivity { .. }
                     | Command::PassiveActivity { .. }
@@ -4597,6 +4598,22 @@ impl PndrOwnerBackend {
                                 None => Response::ContactAbsent { root_hex },
                             };
                         self.response(ResponseStatus::Observed, observed, None)
+                    }
+                    Command::RepeatRecipient { leg } => {
+                        if self.authority.is_none() || self.recovered_observation {
+                            return Err(WalletError::RecoveryGuarded);
+                        }
+                        let recipient = self.wallet.pndr_repeat_recipient(
+                            &mut self.view,
+                            self.contact.own_root,
+                            &leg,
+                            now,
+                        )?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::RepeatRecipient { recipient },
+                            None,
+                        )
                     }
                     Command::PlanSend { request } => {
                         if self.frozen() {

@@ -1,4 +1,6 @@
 //! S08 ordinary Send over the managed actor's own socket and independent Check.
+#[path = "repeat_payment_fixture.rs"]
+mod repeat_payment_fixture;
 use super::*;
 use activity_fixture::{cec_funding, lock, start, wait_for_admission};
 use cec_nam::operation::AdmissionPolicy;
@@ -14,6 +16,11 @@ use serde::{Deserialize, Serialize};
 
 const MESSAGE: &str = "S08 message intended for the selected recipient";
 const PRIVATE_NOTE: &str = "S08 installation-private annotation";
+
+fn principal() -> u64 {
+    // Preserve the original three-note selection, with funds for a fresh review.
+    if fixture() == Fixture::W21Repeat { 500 } else { PRINCIPAL }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Original {
@@ -75,7 +82,7 @@ fn quote(route: &OriginalCommandRoute) -> Quote {
     };
     assert_eq!(command_id, route.local_request_id());
     assert_eq!(quote.legs.len(), 1);
-    assert_eq!(quote.legs[0].payment.amount, PRINCIPAL);
+    assert_eq!(quote.legs[0].payment.amount, principal());
     assert_eq!(quote.legs[0].payment.asset_hex, hex::encode(NATIVE));
     assert_eq!(quote.fee, TARGET_FEE);
     assert!(quote.admission.is_none());
@@ -135,9 +142,12 @@ fn live(env: &SetupEnvironment<'_>, workers: &Workers, selection: &Path, authori
     let owner_keys =
         std::array::from_fn(|i| cec_api::id(owners[i]["owner_key_hex"].as_str().unwrap()).unwrap());
     let baseline = monetary_counts(&env.genesis);
+    let repeat = fixture() == Fixture::W21Repeat;
     let mut capacity = None;
     let (mut wallets, services, _clock) = enroll(env, owner_keys, workers, |payer| {
-        capacity = Some(capacity_fixture::prepare(payer, env, workers));
+        if !repeat {
+            capacity = Some(capacity_fixture::prepare(payer, env, workers));
+        }
     });
     let (payer, other) = wallets.split_at_mut(1);
     let sender = &mut payer[0];
@@ -184,7 +194,11 @@ fn live(env: &SetupEnvironment<'_>, workers: &Workers, selection: &Path, authori
     let change = fs::read(root().join("p-change.public")).unwrap();
     import_policy(sender, &client, &change, "S08 payer change");
     sync(sender, &client, env);
-    capacity_fixture::check(sender, &client, env, capacity.unwrap());
+    if repeat {
+        import_policy(sender, &client, &receiving, "S13 independent protected recipient");
+    } else if let Some(capacity) = capacity {
+        capacity_fixture::check(sender, &client, env, capacity);
+    }
 
     let before = client.ordinary_balances().unwrap();
     assert_eq!(cec_funding(&before), (1070, 0, 1070));
@@ -200,7 +214,7 @@ fn live(env: &SetupEnvironment<'_>, workers: &Workers, selection: &Path, authori
             payment: PaymentLeg {
                 root_hex: hex::encode(&receiving[11..43]),
                 asset_hex: hex::encode(NATIVE),
-                amount: PRINCIPAL,
+                amount: principal(),
             },
         }],
         memo: MESSAGE.into(),
@@ -320,12 +334,12 @@ fn live(env: &SetupEnvironment<'_>, workers: &Workers, selection: &Path, authori
             &mut review,
             &inputs,
             |view| {
-                assert_eq!(view.payment.atoms, PRINCIPAL.to_string());
+                assert_eq!(view.payment.atoms, principal().to_string());
                 assert_eq!(view.payment.precision, 0);
                 assert_eq!(view.cec_fee.atoms, TARGET_FEE.to_string());
                 assert_eq!(
                     view.total_cec_funding.atoms,
-                    (PRINCIPAL + TARGET_FEE).to_string()
+                    (principal() + TARGET_FEE).to_string()
                 );
                 assert_eq!(view.recipient_message, MESSAGE);
                 assert!(
@@ -388,6 +402,9 @@ fn live(env: &SetupEnvironment<'_>, workers: &Workers, selection: &Path, authori
     ));
     assert_eq!(client.financial_dispatch_counts(), (1, 1));
     save("direct-historical-receipt.json", &receipt);
+    if repeat {
+        repeat_payment_fixture::refuse_pending(sender, &client, &original);
+    }
 
     let address = authorization["nodes"][0]["api_address"].as_str().unwrap();
     let metrics_token =
@@ -400,7 +417,12 @@ fn live(env: &SetupEnvironment<'_>, workers: &Workers, selection: &Path, authori
         assert!(!sender.wallet.runtime_is_finished(), "payer actor stopped");
         sync(sender, &client, env);
         let view = observe(sender, &client, &route);
-        view.confirmation.is_some().then_some(view)
+        view.confirmation
+            .as_ref()
+            .is_some_and(|confirmation| {
+                !repeat || confirmation.observation.height > confirmation.inclusion.height
+            })
+            .then_some(view)
     });
     let verified = client.ordinary_balances().unwrap();
     save(
@@ -414,7 +436,8 @@ fn live(env: &SetupEnvironment<'_>, workers: &Workers, selection: &Path, authori
         }),
     );
     assert_status(&synchronized, &original, &receipt);
-    assert_eq!(cec_funding(&verified), (319, 0, 319));
+    let remainder = 1070 - principal() - TARGET_FEE;
+    assert_eq!(cec_funding(&verified), (remainder, 0, remainder));
     assert_eq!(
         verified.coverage.spent_notes,
         before.coverage.spent_notes + 1
@@ -461,7 +484,7 @@ fn live(env: &SetupEnvironment<'_>, workers: &Workers, selection: &Path, authori
     let rows = visible.amounts.exact().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].asset_hex, hex::encode(NATIVE));
-    assert_eq!(rows[0].amount.to_string(), PRINCIPAL.to_string());
+    assert_eq!(rows[0].amount.to_string(), principal().to_string());
     assert_eq!(
         visible.fees.approved_fee_cec.exact().unwrap().to_string(),
         TARGET_FEE.to_string()
@@ -478,6 +501,29 @@ fn live(env: &SetupEnvironment<'_>, workers: &Workers, selection: &Path, authori
             .to_string(),
         TARGET_FEE.to_string(),
     );
+    let state = sender.request.directory.join("runtime-client");
+    let original_files = durable_original(&client, &route, &state);
+    if repeat {
+        let before_repeat = client.financial_dispatch_counts();
+        let pending_before_repeat = client.status_details().unwrap().pending_commands;
+        repeat_payment_fixture::create_draft(sender, recipient, &client, &original);
+        let after_repeat = client.financial_dispatch_counts();
+        let pending_after_repeat = client.status_details().unwrap().pending_commands;
+        assert_eq!(before_repeat, after_repeat);
+        assert_eq!(pending_before_repeat, pending_after_repeat);
+        assert_eq!(client.ordinary_balances().unwrap(), verified);
+        assert_eq!(monetary_counts(&env.genesis), counts);
+        assert_eq!(durable_original(&client, &route, &state), original_files);
+        save("s13-no-repeat-effects.json", &json!({
+            "financial_dispatch_before": before_repeat,
+            "financial_dispatch_after": after_repeat,
+            "pending_before": pending_before_repeat,
+            "pending_after": pending_after_repeat,
+            "owner_balance_and_cut_unchanged": true,
+            "original_files_unchanged": original_files,
+            "validator_counters_unchanged": counts,
+        }));
+    }
     sender.network.set_hide_amounts(random(), true).unwrap();
     assert_eq!(client.ordinary_balances().unwrap(), verified);
     assert_eq!(client.financial_dispatch_counts(), (1, 1));
@@ -491,11 +537,8 @@ fn live(env: &SetupEnvironment<'_>, workers: &Workers, selection: &Path, authori
             "validator_counts": counts,
         }),
     );
-    let state = sender.request.directory.join("runtime-client");
-    save(
-        "direct-original-files.json",
-        &durable_original(&client, &route, &state),
-    );
+    assert_eq!(durable_original(&client, &route, &state), original_files);
+    save("direct-original-files.json", &original_files);
     drop(route);
     drop(client);
     let report = lock(
@@ -626,8 +669,8 @@ fn signed_payment(
         "unused_cec_inputs": [30, 40],
         "nullifier": hex::encode(funding[&1000]),
         "payment_commitments": payment.commitments().iter().map(hex::encode).collect::<Vec<_>>(),
-        "recipient_cec_atoms": PRINCIPAL,
-        "change_cec_atoms": 1000 - PRINCIPAL - TARGET_FEE,
+        "recipient_cec_atoms": principal(),
+        "change_cec_atoms": 1000 - principal() - TARGET_FEE,
         "initial_protection": view.initial_protection,
         "funded_fee_atoms": funded.fee_atoms,
         "funded_subsidy_atoms": funded.reward_atoms,
@@ -715,6 +758,13 @@ fn cold(env: &SetupEnvironment<'_>, workers: &Workers) {
             "owner_sync":false,
         }),
     );
+    if fixture() == Fixture::W21Repeat {
+        repeat_payment_fixture::approve_draft(&mut sender, &client, &original);
+        assert_eq!(client.ordinary_balances().unwrap(), balances);
+        assert_eq!(client.financial_dispatch_counts(), (0, 0));
+        assert_eq!(monetary_counts(&env.genesis), counts);
+        assert_eq!(durable_original(&client, &route, &state), retained_files);
+    }
     drop(route);
     drop(client);
     let report = lock(

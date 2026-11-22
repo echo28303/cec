@@ -105,27 +105,36 @@ fn private_resume_failure(stage: &'static str, error: Error) -> Error {
     error
 }
 
+fn intent_path(keyring: &Path, parent: Hash, history: bool) -> PathBuf {
+    keyring.join(format!(
+        "pndr-prepared-{}-{}",
+        if history { "history" } else { "private" },
+        hex_hash(parent)
+    ))
+}
+
+pub(super) fn require_no_pending_publication(keyring: &Path, parent: Hash) -> Result<()> {
+    for history in [false, true] {
+        match fs::symlink_metadata(intent_path(keyring, parent, history)) {
+            Ok(_) => return Err(Error::Poisoned),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err(Error::Io),
+        }
+    }
+    Ok(())
+}
+
 impl OpenedJointHead {
     fn intent_path(&self, parent: Hash) -> PathBuf {
         self.intent_path_kind(parent, false)
     }
+
     fn intent_path_kind(&self, parent: Hash, history: bool) -> PathBuf {
-        self.keyring.join(format!(
-            "pndr-prepared-{}-{}",
-            if history { "history" } else { "private" },
-            hex_hash(parent)
-        ))
+        intent_path(&self.keyring, parent, history)
     }
 
     pub(super) fn require_no_pending_private_publication(&self) -> Result<()> {
-        for history in [false, true] {
-            match fs::symlink_metadata(self.intent_path_kind(self.selected_hash, history)) {
-                Ok(_) => return Err(Error::Poisoned),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(_) => return Err(Error::Io),
-            }
-        }
-        Ok(())
+        require_no_pending_publication(&self.keyring, self.selected_hash)
     }
 
     fn with_intent_owner<T>(&self, operation: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {

@@ -760,6 +760,7 @@ mod tests {
                 false,
             ),
             annotation_key: None,
+            repeat_source: None,
             follow_ups: Vec::new(),
         }
     }

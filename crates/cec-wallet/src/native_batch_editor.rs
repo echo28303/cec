@@ -951,6 +951,7 @@ impl BatchEditor<'_> {
             revision,
             fields,
             account: self.account.identity.clone(),
+            repeat_payment: false,
             batch: Some(BatchDraft {
                 fee_selected: preview.data.terms.selected_fee.is_some(),
             }),

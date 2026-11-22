@@ -265,6 +265,31 @@ impl ActivityRead {
         }
     }
 
+    /// Use the exact retained owner command and verified inclusion, before
+    /// either is projected into Activity display fields.
+    pub(super) fn repeat_payment(&self) -> Option<crate::pndr_api::PaymentLeg> {
+        let Command::Confirm { quote, .. } = self.operation().ok()? else {
+            return None;
+        };
+        let observation = self.observation.as_ref()?;
+        let inclusion = observation.inclusion.as_ref()?;
+        if self.preforward_refusal
+            || observation.activity.financial != FinancialState::VerifiedFinal
+            || observation.activity.transaction_id_hex.is_none()
+            || inclusion.height == 0
+            || inclusion.height >= observation.observation.height
+            || inclusion.block_hash_hex.is_none()
+            || observation.observation.block_hash_hex.is_none()
+            || observation.fees.is_none()
+        {
+            return None;
+        }
+        let [leg] = quote.legs.as_slice() else {
+            return None;
+        };
+        leg.payment.valid().then(|| leg.payment.clone())
+    }
+
     pub(super) fn project(
         &self,
         source: ActivitySource,

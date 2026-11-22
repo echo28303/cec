@@ -970,3 +970,38 @@ Remote administration and active signer recovery, transfer and replacement
 are unavailable. Routine Open and readings leave the optional capability inert.
 The release-facing non-signing full node remains unavailable. Public admission,
 background policies and OS notification delivery remain outside this scope.
+
+## S13 manual Repeat payment
+
+An authenticated outgoing Activity detail may offer **Repeat payment**.
+The native window resolves an exact owner-indexed ordinary Payment with one
+recipient leg, verified inclusion and a later verified block. Pending,
+unknown and incomplete originals and children of a split are ineligible.
+Acquiring and publishing Activity are passive.
+
+After the owner selects Repeat, call `prepare_repeat_payment` with the
+current Activity window and key. The wallet reads the accepted signed
+receiving policy and exact asset at the same authenticated owner cut. An
+expired, conflicting, missing or unsupported policy returns
+`ReceiverUpdateRequired`. The saved draft uses the receiving inputs supported
+by ordinary Send. Later receiving generations require the existing
+authenticated history route before they can be used as ordinary signed inputs.
+
+Call `commit_repeat_payment` with the opaque candidate and retain its
+`identity()` for recovery. The commit fences the protected wallet, selected
+account and network, Activity cut, receiver validity and draft revision. It
+creates one unapproved ordinary draft only in an empty slot. `DraftOccupied`
+keeps the existing draft available for explicit editing or discard. If the
+reply is lost, query the exact identity with `repeat_payment_result`. After
+an uncertain local publication, reopen the protected selector using the same
+candidate revision. A missing or edited revision never results in another
+draft by itself.
+
+The new draft starts with the historical receiver, full asset ID and exact
+atomic amount. Its payment message and private note are empty, and its fee
+and deadline await a new selection. The action creates no financial original
+or payment job. Use `plan_send`, `review_send`, `publish_send_review` and
+`approve_send` for fresh funding and terms and a separate explicit approval.
+The approved revision has its own durable original. Reconcile any uncertain
+delivery against that original. The wallet has no recurring payment
+schedules, reminders, periodic drafts or unattended transfers.

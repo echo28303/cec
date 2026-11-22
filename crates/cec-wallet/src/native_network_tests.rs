@@ -360,6 +360,7 @@ fn asset_follows_preserve_canonical_old_shape_and_reject_invalid_records() {
                 context: binding(10).context.into(),
             },
             fields: draft("old shape private draft"),
+            repeat_payment: false,
             batch: None,
         }],
     };

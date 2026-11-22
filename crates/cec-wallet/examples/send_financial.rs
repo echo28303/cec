@@ -470,7 +470,18 @@ fn configuration(context: AccountContext) -> NetworkConfiguration {
         enabled: true,
         release_qualified: true,
     }];
-    if fixture() == Fixture::W21ProtectionRepair {
+    if fixture() == Fixture::W21Repeat {
+        let mut alternate = context;
+        alternate.configuration[0] ^= 0x80;
+        installed.push(InstalledNetwork {
+            id: [0x37; 32],
+            label: "S13 other disposable network selection".into(),
+            context: alternate,
+            kind: NetworkKind::Testnet,
+            enabled: true,
+            release_qualified: true,
+        });
+    } else if fixture() == Fixture::W21ProtectionRepair {
         let mut alternate = context;
         alternate.network[0] ^= 0x80;
         installed.push(InstalledNetwork {
@@ -512,6 +523,7 @@ fn main() {
         Fixture::S07LifecycleR3,
         Fixture::S08DirectR1,
         Fixture::S08DirectR2,
+        Fixture::W21Repeat,
         Fixture::W21ProtectionRepair,
     ]
     .into_iter()

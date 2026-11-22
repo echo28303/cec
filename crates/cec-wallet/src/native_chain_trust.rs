@@ -645,6 +645,7 @@ pub(crate) fn requires_current(command: &crate::runtime_ipc::TypedRuntimeCommand
         T::ContactPayment {
             operation:
                 crate::pndr_api::Command::Query { .. }
+                | crate::pndr_api::Command::RepeatRecipient { .. }
                 | crate::pndr_api::Command::ObserveOriginal { .. }
                 | crate::pndr_api::Command::Activity { .. }
                 | crate::pndr_api::Command::PassiveActivity { .. }

@@ -135,6 +135,7 @@ pub(crate) fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, D
                     | crate::pndr_api::Command::AcceptContact { .. }
                     | crate::pndr_api::Command::VerifyContact { .. }
                     | crate::pndr_api::Command::Contact { .. }
+                    | crate::pndr_api::Command::RepeatRecipient { .. }
                     | crate::pndr_api::Command::Discover { .. }
                     | crate::pndr_api::Command::Quote { .. }
                     | crate::pndr_api::Command::PlanSend { .. }
@@ -929,6 +930,7 @@ fn exclusive_contact_response_valid(
         command,
         TypedRuntimeCommand::ContactPayment {
             operation: C::PlanBatchSend { .. }
+                | C::RepeatRecipient { .. }
                 | C::PreviewContribution { .. }
                 | C::PreviewBudgetedContribution { .. }
                 | C::FeeFacts { .. }
@@ -953,6 +955,7 @@ fn exclusive_contact_response_valid(
         response.contact_payment,
         Some(
             R::FixedRequest { .. }
+                | R::RepeatRecipient { .. }
                 | R::FixedRequestExport { .. }
                 | R::RequestOriginal { .. }
                 | R::BatchSendPlan { .. }
@@ -2038,6 +2041,7 @@ fn serve_connection(
         &disclosure_context,
         TypedRuntimeCommand::ContactPayment {
             operation: crate::pndr_api::Command::ObserveOriginal { .. }
+                | crate::pndr_api::Command::RepeatRecipient { .. }
                 | crate::pndr_api::Command::Protection { .. }
                 | crate::pndr_api::Command::PassiveActivity { .. }
         }
@@ -2045,6 +2049,7 @@ fn serve_connection(
         &result.contact_payment,
         Some(
             crate::pndr_api::Response::PassiveOriginal { .. }
+                | crate::pndr_api::Response::RepeatRecipient { .. }
                 | crate::pndr_api::Response::Protection { .. }
                 | crate::pndr_api::Response::PassiveActivity { .. }
         )
@@ -3197,6 +3202,53 @@ mod tests {
             assert!(response.contact_payment == Some(payload));
             actor.join().unwrap();
         });
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn repeat_recipient_ipc_requires_exact_leg_and_owner_selection() {
+        use crate::pndr_api::{Command, PaymentLeg, RepeatRecipient, RepeatReceiving, Response};
+
+        let leg = PaymentLeg {
+            root_hex: "11".repeat(32),
+            asset_hex: "22".repeat(32),
+            amount: 7,
+        };
+        let command = TypedRuntimeCommand::ContactPayment {
+            operation: Command::RepeatRecipient { leg: leg.clone() },
+        };
+        let request = serde_json::to_vec(&RuntimeRequest {
+            schema: SCHEMA.into(),
+            command: command.clone(),
+        })
+        .unwrap();
+        assert!(decode_request(&request).is_ok());
+        assert!(command.command_id().is_none());
+
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        let mut recipient = RepeatRecipient {
+            leg,
+            private_selection: [3; 32],
+            receiving: RepeatReceiving::NeedsCurrentRecipient,
+        };
+        response.contact_payment = Some(Response::RepeatRecipient {
+            recipient: recipient.clone(),
+        });
+        assert!(response.valid_for(&command));
+        response.status = ResponseStatus::Accepted;
+        assert!(!response.valid_for(&command));
+
+        response.status = ResponseStatus::Observed;
+        recipient.leg.amount += 1;
+        response.contact_payment = Some(Response::RepeatRecipient {
+            recipient: recipient.clone(),
+        });
+        assert!(!response.valid_for(&command));
+
+        recipient.leg.amount -= 1;
+        recipient.private_selection = [0; 32];
+        response.contact_payment = Some(Response::RepeatRecipient { recipient });
+        assert!(!response.valid_for(&command));
     }
 
     #[cfg(feature = "pndr-send-candidate")]

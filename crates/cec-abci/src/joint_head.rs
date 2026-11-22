@@ -989,6 +989,17 @@ pub fn lease_stopped_retained_selection(
     Ok(lease)
 }
 
+/// Fence an already authenticated local selection while a linked native
+/// adapter commits metadata. The live owner must support this fence. Lock the
+/// directory inode, which stays in place when the selected head is replaced.
+pub fn lease_retained_publication(keyring: &Path, expected: Hash) -> Result<File> {
+    let lease = directory_file(keyring)?;
+    lease.try_lock_shared().map_err(|_| Error::Busy)?;
+    check_retained_selection(keyring, expected)?;
+    prepared::require_no_pending_publication(keyring, expected)?;
+    Ok(lease)
+}
+
 /// Sole authority to select the protected head. No Clone, Deserialize, public
 /// constructor from decoded head, or constructor accepting a lock is provided.
 pub struct OpenedJointHead {
@@ -3242,6 +3253,10 @@ impl OpenedJointHead {
             if self.requires_publication_archive() && archive.is_none() {
                 return Err(Error::Poisoned);
             }
+            // Exclude short local metadata commits through WAL retention
+            // and selection, including publication to an enrolled provider.
+            let directory = directory_file(&self.keyring)?;
+            directory.lock().map_err(|_| Error::Io)?;
             self.check_candidate_publication_effect(&prepared.binding, exact)?;
             if let Some(archive) = &archive {
                 // A verifier token authenticates exact archive DATA, not the
@@ -4147,6 +4162,32 @@ mod tests {
         assert_eq!(opened.commit_fixture_private(stale), Err(Error::Stale));
         assert_eq!(opened.generation(), Ok(1));
     }
+    #[test]
+    fn retained_publication_lease_fences_exact_head_and_refuses_pending_intent() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.initialized();
+        let selection = opened.selection_hash().unwrap();
+        let lease = lease_retained_publication(&fixture.keyring, selection).unwrap();
+        assert!(directory_file(&fixture.keyring).unwrap().try_lock().is_err());
+        drop(lease);
+
+        let intent = fixture.keyring.join(format!("pndr-prepared-private-{}", hex_hash(selection)));
+        durable_new(&intent, b"pending", 0o600).unwrap();
+        assert!(matches!(
+            lease_retained_publication(&fixture.keyring, selection),
+            Err(Error::Poisoned)
+        ));
+        fs::remove_file(intent).unwrap();
+
+        let next = private(&opened, b"new-ciphertext".to_vec());
+        opened.commit_fixture_private(next).unwrap();
+        assert!(matches!(
+            lease_retained_publication(&fixture.keyring, selection),
+            Err(Error::Stale)
+        ));
+        assert!(lease_retained_publication(&fixture.keyring, opened.selection_hash().unwrap()).is_ok());
+    }
+
     #[test]
     fn changed_protected_head_refuses_live_reader_and_writer() {
         let fixture = Fixture::new();

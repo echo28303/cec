@@ -2246,3 +2246,21 @@ duties. Show that receipt field separately from the process state.
 If the reply is lost, reopen and look up
 the same original. A historical Stop receipt does not authorize Resume or
 protocol exit. [Native S12 contract](W21-W27-03-BACKEND.md#s12-local-operator)
+
+## W21–W27.03 S13 Repeat payment
+
+Offer **Repeat payment** on an Activity detail when the native
+`repeat_available()` method allows it. Call native preparation and draft
+commit only after the owner presses the action. Leave the historical payment
+in Activity and open the resulting draft in ordinary Send. On **Needs current
+recipient information**, route the owner to the current trusted receiving
+flow. On **Draft occupied**, offer to open the working draft and let the owner
+choose whether to discard it. Invalidate the action on a changed account,
+network, Activity window, Lock or Hide Amounts.
+
+Keep the opaque candidate and its exact draft identity until the native
+outcome is known. If an acknowledgement is lost, recover the same revision
+before considering any new action. In Send, show the copied receiver, asset
+and exact amount with the fee and deadline awaiting selection. Present the
+ordinary current exact review and require a separate approval. Reconcile any
+uncertain payment against its own durable original. [Native S13 contract](W21-W27-03-BACKEND.md#s13-manual-repeat-payment)

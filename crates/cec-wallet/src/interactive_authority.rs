@@ -1765,6 +1765,7 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
                 },
                 C::PreviewContact { .. }
                 | C::Contact { .. }
+                | C::RepeatRecipient { .. }
                 | C::PlanSend { .. }
                 | C::PlanBatchSend { .. }
                 | C::Estimate { .. }

@@ -2899,6 +2899,7 @@ impl RuntimeClient {
             &command,
             TypedRuntimeCommand::ContactPayment {
                 operation: crate::pndr_api::Command::PreviewContribution { .. }
+                    | crate::pndr_api::Command::RepeatRecipient { .. }
                     | crate::pndr_api::Command::PreviewBudgetedContribution { .. }
                     | crate::pndr_api::Command::FeeFacts { .. }
                     | crate::pndr_api::Command::ObserveOriginal { .. }
@@ -3029,6 +3030,7 @@ impl RuntimeClient {
             &record.request.command,
             TypedRuntimeCommand::ContactPayment {
                 operation: crate::pndr_api::Command::PreviewContribution { .. }
+                    | crate::pndr_api::Command::RepeatRecipient { .. }
                     | crate::pndr_api::Command::PreviewBudgetedContribution { .. }
                     | crate::pndr_api::Command::FeeFacts { .. }
                     | crate::pndr_api::Command::ObserveOriginal { .. }
@@ -4302,6 +4304,24 @@ impl RuntimeClient {
         }
     }
 
+    /// Read owner-bound receiving bytes for the native Activity adapter.
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub(crate) fn repeat_recipient(
+        &self,
+        leg: &crate::pndr_api::PaymentLeg,
+    ) -> Result<crate::pndr_api::RepeatRecipient> {
+        use crate::pndr_api::{Command, Response};
+        self.managed_identity()?;
+        let response = self.contact_payment_observation(Command::RepeatRecipient {
+            leg: leg.clone(),
+        })?;
+        self.check_live()?;
+        match response {
+            Response::RepeatRecipient { recipient } => Ok(recipient),
+            _ => Err(ClientError::Invalid),
+        }
+    }
+
     /// Filter one existing bounded owner Activity page; never scan to fill it.
     #[cfg(feature = "pndr-send-candidate")]
     pub fn asset_activity(
@@ -4329,6 +4349,7 @@ impl RuntimeClient {
         if matches!(
             operation,
             crate::pndr_api::Command::AcceptContact { .. }
+                | crate::pndr_api::Command::RepeatRecipient { .. }
                 | crate::pndr_api::Command::Confirm { .. }
                 | crate::pndr_api::Command::Supply { .. }
                 | crate::pndr_api::Command::Contribute { .. }
@@ -4343,6 +4364,14 @@ impl RuntimeClient {
         ) {
             return Err(ClientError::Invalid);
         }
+        self.contact_payment_observation(operation)
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    fn contact_payment_observation(
+        &self,
+        operation: crate::pndr_api::Command,
+    ) -> Result<crate::pndr_api::Response> {
         let expected = operation.clone();
         let response = self
             .call_runtime(TypedRuntimeCommand::ContactPayment { operation })

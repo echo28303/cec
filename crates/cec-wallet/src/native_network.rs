@@ -307,6 +307,8 @@ struct Draft {
     // Omission preserves existing canonical draft and mutation bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     batch: Option<BatchDraft>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    repeat_payment: bool,
 }
 impl Draft {
     fn selected_fee(&self) -> Option<u64> {
@@ -394,6 +396,7 @@ impl State {
                         .iter()
                         .all(|p| p.id != d.id && !p.account.same_source(&d.account))
                     && context_valid(d.account.context.into())
+                    && (!d.repeat_payment || d.batch.is_none())
                     && encode(&d.fields)?.len() <= MAX_DRAFT_BYTES
                     && match d.batch {
                         None => d.fields.rows.len() <= input::MAX_INPUT_ROWS,
@@ -995,19 +998,28 @@ impl NativeNetwork {
     // Caller already checked exact replay and command-specific CAS. The same
     // lifecycle lock owns publication and the durable local write.
     fn commit(&mut self, operation: Id, intent: Id, state: State) -> Result<()> {
+        self.commit_guarded(operation, intent, state, || Ok(()))
+    }
+
+    fn commit_guarded<G>(
+        &mut self,
+        operation: Id,
+        intent: Id,
+        state: State,
+        check: impl FnOnce() -> Result<G>,
+    ) -> Result<()> {
         state.validate()?;
         let next_generation = self.generation.checked_add(1).ok_or(WalletError::Limit)?;
-        // Invalidate outstanding publications even if the local commit becomes
-        // uncertain. Reopening reconciles that exact candidate; no reset occurs.
-        self.generation = next_generation;
-        self.logical_activity.clear();
         let bytes = encode(&state)?;
-        // A failed publication may already be durable. Conceal cached DATA
-        // until fresh authentication reconciles the same original operation.
-        self.uncertain = true;
         let (authority, session) = self.native()?.clone();
         let snapshot = authority
             .publish_session(&session, || {
+                let _guard = check()?;
+                // Conceal cached DATA before a write whose reply could be lost.
+                // Reopen reconciles the exact candidate if publication fails.
+                self.generation = next_generation;
+                self.logical_activity.clear();
+                self.uncertain = true;
                 self.store
                     .as_ref()
                     .ok_or(WalletError::RecoveryGuarded)?
@@ -1257,6 +1269,11 @@ impl NativeNetwork {
         {
             return Err(WalletError::RecoveryGuarded);
         }
+        let repeat_payment = self
+            .state
+            .drafts
+            .iter()
+            .any(|draft| draft.id == id && draft.repeat_payment);
         self.install_draft(
             revision,
             intent,
@@ -1267,6 +1284,7 @@ impl NativeNetwork {
                 account: account.identity.clone(),
                 fields,
                 batch: None,
+                repeat_payment,
             },
         )?;
         Ok(false)
@@ -1446,7 +1464,10 @@ impl NativeNetwork {
                 .drafts
                 .iter()
                 .find(|d| d.id == id)
-                .is_some_and(|d| d.batch.is_none_or(|batch| batch.fee_selected)),
+                .is_some_and(|d| {
+                    d.batch.is_none_or(|batch| batch.fee_selected)
+                        && (!d.repeat_payment || d.selected_fee().is_some())
+                }),
         )?;
         let command = self.checked_draft(token, account, id, revision, inputs, trusted_now)?;
         let binding = hash(&encode(&(

@@ -27,11 +27,14 @@ mod export_file;
 mod history_export;
 #[path = "native_logical_activity/receipt_proof.rs"]
 mod receipt_proof;
+#[path = "native_logical_activity/repeat.rs"]
+mod repeat;
 
 pub use export::{
     NativeActivityExportAction, NativeActivityExportPreview, NativeActivityExportSaved,
 };
 pub use history_export::{NativeHistoryExportFormat, NativeHistoryExportScope};
+pub use repeat::{NativeRepeatDraft, NativeRepeatDraftId, NativeRepeatError};
 
 /// The owner page and the displayed page are each bounded independently.
 pub const NATIVE_ACTIVITY_PAGE_MAX: u16 = crate::pndr_api::MAX_ACTIVITY;
@@ -233,6 +236,16 @@ pub struct NativeLogicalActivityDetail {
     pub follow_ups: Vec<NativeLogicalActivityDetail>,
     #[serde(skip)]
     annotation_key: Option<ActivityAnnotationKey>,
+    #[serde(skip)]
+    repeat_source: Option<crate::pndr_api::PaymentLeg>,
+}
+
+impl NativeLogicalActivityDetail {
+    /// Availability of the explicit action from this native Activity view.
+    /// The current receiving policy is resolved when the owner chooses Repeat.
+    pub fn repeat_available(&self) -> bool {
+        self.repeat_source.is_some()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -503,6 +516,7 @@ fn project_outgoing(
     read: &ActivityRead,
     retained_at: Option<u64>,
     hide: bool,
+    repeat_source: Option<crate::pndr_api::PaymentLeg>,
 ) -> Result<NativeLogicalActivityDetail> {
     let view = read.project(source, wallet, hide)?;
     let (kind, annotation_kind) = match view.kind {
@@ -640,6 +654,7 @@ fn project_outgoing(
         annotation: DisplayValue::project(None, hide),
         follow_ups: Vec::new(),
         annotation_key: Some(annotation_key),
+        repeat_source,
     })
 }
 
@@ -711,6 +726,7 @@ struct ActivityOwnerSnapshot {
     keyring: PathBuf,
     selection: Id,
     cut: FeeCut,
+    retained: bool,
 }
 
 impl ActivityOwnerSnapshot {
@@ -801,6 +817,7 @@ impl NativeNetwork {
             keyring: scope.wallet.selected(scope.session)?.financial_keyring(),
             selection: page.private_selection,
             cut: page.observation.clone(),
+            retained,
         };
         let mut originals = BTreeMap::new();
         let mut incoming = BTreeSet::new();
@@ -969,6 +986,11 @@ impl NativeNetwork {
         coverage.exact_originals_partial |= rows
             .iter()
             .any(NativeLogicalActivityDetail::outgoing_unavailable);
+        if coverage.exact_originals_partial || coverage.traversal_limit_reached {
+            for row in &mut rows {
+                row.repeat_source = None;
+            }
+        }
         sort_recent_first(&mut rows);
         Ok(CollectedActivities {
             rows,
@@ -1044,6 +1066,16 @@ impl NativeNetwork {
         let retained_at = route.retained_at_unix();
         let read = reader.read_original(scope, &route, command, reference.owner_indexed)?;
         require(read.matches_snapshot(owner.selection, &owner.cut))?;
+        let repeat_source = if !scope.hide
+            && batch.is_none()
+            && reference.owner_indexed
+            && reference.expected.is_some()
+            && reference.kind == Some(PassiveActivityKind::Payment)
+        {
+            read.repeat_payment()
+        } else {
+            None
+        };
         project_outgoing(
             scope.account,
             scope.source,
@@ -1051,6 +1083,7 @@ impl NativeNetwork {
             &read,
             retained_at,
             scope.hide,
+            repeat_source,
         )
         .map(Some)
     }
@@ -1216,6 +1249,7 @@ fn unavailable_outgoing(
         annotation: DisplayValue::project(None, scope.hide),
         follow_ups: Vec::new(),
         annotation_key: None,
+        repeat_source: None,
     })
 }
 
@@ -1265,6 +1299,7 @@ fn project_incoming(
             ActivityAnnotationKind::Incoming,
             &id,
         )?),
+        repeat_source: None,
     })
 }
 
@@ -1352,6 +1387,7 @@ fn project_split(
             ActivityAnnotationKind::Split,
             &id,
         )?),
+        repeat_source: None,
     })
 }
 
@@ -1665,6 +1701,7 @@ mod tests {
             annotation: DisplayValue::Hidden,
             follow_ups: Vec::new(),
             annotation_key: None,
+            repeat_source: None,
         }
     }
 

@@ -3,6 +3,10 @@
 //! the retained S08 contact-history path and are deliberately not reconstructed
 //! from a bare latest bundle. No recipient secret enters this module.
 use crate::{Id, Result, WalletError, wallet_v2::WalletV2};
+use crate::{
+    pndr_api::RepeatReceiving,
+    wallet_store::pndr_workflow_store::TrustedContact,
+};
 use cec_crypto::pndr_contacts::{
     BUNDLE_BODY_LEN, BUNDLE_DELIVERY_GENERATION_OFFSET, ContactPublicKey,
 };
@@ -540,6 +544,44 @@ fn matches_accepted_destination(
     }
     Ok(())
 }
+
+fn repeat_receiving(
+    data: &ContactData,
+    context: &Context,
+    now: u64,
+    trusted: Option<&TrustedContact>,
+    own_destination: Option<Id>,
+) -> Result<RepeatReceiving> {
+    // Ordinary SignedInput::Receiving admits only the initial bundle.
+    let [raw] = data.history.as_slice() else {
+        return Ok(RepeatReceiving::NeedsCurrentRecipient);
+    };
+    if data.conflict.is_some() || now < data.highwater {
+        return Ok(RepeatReceiving::NeedsCurrentRecipient);
+    }
+    let Ok(policy) = CheckedReceivingPolicy::verify(raw, data.root, context, now) else {
+        return Ok(RepeatReceiving::NeedsCurrentRecipient);
+    };
+    match trusted {
+        Some(trusted) => {
+            let Some(exact) = trusted.exact.as_ref() else {
+                return Ok(RepeatReceiving::NeedsCurrentRecipient);
+            };
+            matches_accepted_destination(trusted.root, exact, &policy)?;
+            if exact.signed_bundle.as_slice() != raw.as_slice() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        None if own_destination == Some(policy.destination()) => (),
+        None => return Ok(RepeatReceiving::NeedsCurrentRecipient),
+    }
+    Ok(RepeatReceiving::Current {
+        signed_bundle_b64: cec_api::encode(raw),
+        checked_at: now,
+        valid_until: policy.valid_until(),
+    })
+}
+
 fn contact_worker_error(error: crate::pndr_seal::SealError) -> WalletError {
     use crate::pndr_seal::ErrorKind;
     match error.kind() {
@@ -816,6 +858,73 @@ impl WalletV2 {
             None if policy.destination() == self.nam_owner()?.bytes() => Ok(()),
             None => Err(WalletError::RecoveryGuarded),
         }
+    }
+    /// Read previously accepted initial receiving bytes for a Repeat draft.
+    /// The authenticated store audits the selected history and worker-validated
+    /// acceptance original. This read neither advances the contact clock floor
+    /// nor invokes the worker that owns full Send policy validation.
+    pub(crate) fn pndr_repeat_recipient(
+        &mut self,
+        view: &mut cec_abci::incremental::VerifiedIncremental,
+        own_root: Id,
+        leg: &crate::pndr_api::PaymentLeg,
+        now: u64,
+    ) -> Result<crate::pndr_api::RepeatRecipient> {
+        use crate::pndr_api::RepeatRecipient;
+
+        if !leg.valid() || now == 0 {
+            return Err(WalletError::Request);
+        }
+        let selected = self.pndr_context(view)?;
+        let private_selection = view.selection_hash();
+        let output = |receiving| RepeatRecipient {
+            leg: leg.clone(),
+            private_selection,
+            receiving,
+        };
+        let asset = hex::decode(&leg.asset_hex)
+            .map_err(|_| WalletError::Request)?
+            .try_into()
+            .map_err(|_| WalletError::Request)?;
+        let registry = view.nam_registry().map_err(|_| WalletError::History)?;
+        match crate::native_amounts::Denomination::select(
+            &registry,
+            view.network_descriptor().nam_context(),
+            asset,
+        ) {
+            Ok(_) => (),
+            Err(crate::native_amounts::AmountError::AssetUnavailable) => {
+                return Ok(output(RepeatReceiving::AssetUnavailable));
+            }
+            Err(_) => return Err(WalletError::Network),
+        }
+
+        let root = hex::decode(&leg.root_hex)
+            .map_err(|_| WalletError::Request)?
+            .try_into()
+            .map_err(|_| WalletError::Request)?;
+        let Some(data) = self.store.pndr_contact(&root)? else {
+            return Ok(output(RepeatReceiving::NeedsCurrentRecipient));
+        };
+        let context = Context::new(
+            selected.network_id,
+            selected.config_hash,
+            selected.profile_id,
+            view.genesis_hash(),
+            Purpose::Delivery,
+            1,
+            1,
+        )
+        .map_err(|_| WalletError::Network)?;
+        let trusted = self.store.pndr_workflow_contact(&root)?;
+        let own_destination = if trusted.is_none() && root == own_root {
+            Some(self.nam_owner()?.bytes())
+        } else {
+            None
+        };
+        let receiving = repeat_receiving(&data, &context, now, trusted.as_ref(), own_destination)?;
+        self.store.check_joint_selection(private_selection)?;
+        Ok(output(receiving))
     }
     /// Authenticate and protect the chain, even when its selected record is
     /// historical. Only a currently valid selected record returns a permit.

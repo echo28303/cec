@@ -390,6 +390,41 @@ fn exact_acceptance_preserves_legacy_encoding_and_rejects_signed_retargeting() {
     };
     good(audit_contact_acceptance(root, &original, &initial));
     good(matches_accepted_destination(root, &original, &first));
+    let trusted = TrustedContact {
+        root,
+        label: "accepted recipient".into(),
+        exact: Some(original.clone()),
+    };
+    let selected = context();
+    let current = RepeatReceiving::Current {
+        signed_bundle_b64: cec_api::encode(&raw),
+        checked_at: NOW,
+        valid_until: 200,
+    };
+    assert!(good(repeat_receiving(&initial, &selected, NOW, Some(&trusted), None)) == current);
+    assert!(matches!(
+        good(repeat_receiving(&initial, &selected, 200, Some(&trusted), None)),
+        RepeatReceiving::NeedsCurrentRecipient
+    ));
+    assert!(matches!(
+        good(repeat_receiving(&initial, &selected, NOW, None, None)),
+        RepeatReceiving::NeedsCurrentRecipient
+    ));
+    assert!(
+        good(repeat_receiving(&initial, &selected, NOW, None, Some(destination()))) == current
+    );
+    let mut wrong_acceptance = trusted.clone();
+    wrong_acceptance.exact.as_mut().unwrap().bundle_id[0] ^= 1;
+    assert!(matches!(
+        repeat_receiving(&initial, &selected, NOW, Some(&wrong_acceptance), None),
+        Err(WalletError::RecoveryGuarded)
+    ));
+    let mut bad_signature = initial.clone();
+    bad_signature.history[0][BUNDLE_BODY_LEN] ^= 1;
+    assert!(matches!(
+        good(repeat_receiving(&bad_signature, &selected, NOW, Some(&trusted), None)),
+        RepeatReceiving::NeedsCurrentRecipient
+    ));
 
     // A real signature and genuine continuous lineage do not imply consent to
     // a different destination. Same destination maintenance still succeeds.
@@ -411,6 +446,10 @@ fn exact_acceptance_preserves_legacy_encoding_and_rejects_signed_retargeting() {
     good(audit_contact_data(&maintained));
     good(audit_contact_acceptance(root, &original, &maintained));
     good(matches_accepted_destination(root, &original, &next));
+    assert!(matches!(
+        good(repeat_receiving(&maintained, &selected, NOW, Some(&trusted), None)),
+        RepeatReceiving::NeedsCurrentRecipient
+    ));
 
     let redirected = good(crate::nam_owner_from_seed(&[31; 32]));
     assert_ne!(redirected, destination());

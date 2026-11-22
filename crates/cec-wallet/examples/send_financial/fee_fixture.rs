@@ -1841,6 +1841,7 @@ pub(super) fn run(workers: &Workers) {
         let schema = match fixture() {
             Fixture::S08DirectR1 => "cec-wallet-w16-w20-s08-direct-r1-selection-v1",
             Fixture::S08DirectR2 => "cec-wallet-w16-w20-s08-direct-r2-selection-v1",
+            Fixture::W21Repeat => "cec-wallet-w21-w27-s13-repeat-selection-v1",
             _ => unreachable!(),
         };
         assert_eq!(setup["schema"], schema);

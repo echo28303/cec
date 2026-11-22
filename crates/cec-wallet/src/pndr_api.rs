@@ -32,6 +32,10 @@ pub enum Command {
     Contact {
         root_hex: String,
     },
+    /// Read selected receiving bytes and asset eligibility at the owner cut.
+    RepeatRecipient {
+        leg: PaymentLeg,
+    },
     /// Explicit read-only provisional single-Send plan.
     PlanSend {
         request: crate::send_planning::SendPlanRequest,
@@ -266,6 +270,7 @@ impl Command {
                     })
             }
             Self::Contact { root_hex } => hex_id(root_hex, 64),
+            Self::RepeatRecipient { leg } => leg.valid(),
             Self::Quote {
                 legs,
                 memo,
@@ -1623,6 +1628,52 @@ pub struct ContactView {
     pub valid_until: u64,
 }
 
+/// Owner-private receiving DATA for starting an unapproved ordinary draft.
+/// The leg binds the response to the exact request and the selection lets the
+/// caller fence publication against private owner changes.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepeatRecipient {
+    pub leg: PaymentLeg,
+    pub private_selection: crate::Id,
+    pub receiving: RepeatReceiving,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RepeatReceiving {
+    Current {
+        signed_bundle_b64: String,
+        checked_at: u64,
+        valid_until: u64,
+    },
+    NeedsCurrentRecipient,
+    AssetUnavailable,
+}
+
+impl RepeatRecipient {
+    fn valid(&self) -> bool {
+        self.leg.valid()
+            && self.private_selection != [0; 32]
+            && match &self.receiving {
+                RepeatReceiving::Current {
+                    signed_bundle_b64,
+                    checked_at,
+                    valid_until,
+                } => {
+                    let bytes = cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64;
+                    *checked_at > 0
+                        && checked_at < valid_until
+                        && signed_bundle_b64.len() == bytes.div_ceil(3) * 4
+                        && cec_api::decode(signed_bundle_b64, bytes).is_ok_and(|raw| {
+                            raw.len() == bytes && cec_api::encode(&raw) == *signed_bundle_b64
+                        })
+                }
+                RepeatReceiving::NeedsCurrentRecipient | RepeatReceiving::AssetUnavailable => true,
+            }
+    }
+}
+
 /// Exact public facts from genuine signed history. This is presentation DATA;
 /// only native approval plus the protected owner can establish acceptance.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2063,6 +2114,9 @@ pub enum Response {
     Contact {
         contact: ContactView,
     },
+    RepeatRecipient {
+        recipient: RepeatRecipient,
+    },
     SendPlan {
         plan: crate::send_planning::SendPlanData,
     },
@@ -2204,6 +2258,9 @@ impl Response {
                     Self::Contact { contact },
                     Command::Contact { root_hex } | Command::VerifyContact { root_hex, .. },
                 ) => &contact.root_hex == root_hex,
+                (Self::RepeatRecipient { recipient }, Command::RepeatRecipient { leg }) => {
+                    &recipient.leg == leg
+                }
                 (
                     Self::Estimate { estimate },
                     Command::Estimate {
@@ -2449,6 +2506,7 @@ impl Response {
                     && c.bundle_generation > 0
                     && c.valid_until > 0
             }
+            Self::RepeatRecipient { recipient } => recipient.valid(),
             Self::SendPlan { plan } => plan.valid(),
             Self::BatchSendPlan { plan } => plan.valid(),
             Self::Quote { quote } => quote.valid(),
@@ -2968,6 +3026,9 @@ enum CommandWire {
     Contact {
         root_hex: String,
     },
+    RepeatRecipient {
+        leg: PaymentLeg,
+    },
     PlanSend {
         request: crate::send_planning::SendPlanRequest,
     },
@@ -3133,6 +3194,7 @@ impl<'de> Deserialize<'de> for Command {
                 history_b64,
             },
             CommandWire::Contact { root_hex } => Self::Contact { root_hex },
+            CommandWire::RepeatRecipient { leg } => Self::RepeatRecipient { leg },
             CommandWire::PlanSend { request } => Self::PlanSend { request },
             CommandWire::PlanBatchSend { request } => Self::PlanBatchSend { request },
             CommandWire::Estimate {

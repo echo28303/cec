@@ -44,6 +44,7 @@ pub enum Fixture {
     S07LifecycleR3,
     S08DirectR1,
     S08DirectR2,
+    W21Repeat,
     W21ProtectionRepair,
 }
 impl Fixture {
@@ -66,6 +67,7 @@ impl Fixture {
             Self::S07LifecycleR3 => cec_core::pndr_dpos_s06_binding::LIFECYCLE_R3_ROOT,
             Self::S08DirectR1 => cec_core::pndr_dpos_s06_binding::DIRECT_R1_ROOT,
             Self::S08DirectR2 => cec_core::pndr_dpos_s06_binding::DIRECT_R2_ROOT,
+            Self::W21Repeat => cec_core::pndr_dpos_s06_binding::REPEAT_ROOT,
             Self::W21ProtectionRepair => cec_core::pndr_s28_grant::WALLET_W21_W27_S04_ROOT,
         })
     }
@@ -75,7 +77,7 @@ impl Fixture {
     }
 
     pub fn is_direct_fixture(self) -> bool {
-        matches!(self, Self::S08DirectR1 | Self::S08DirectR2)
+        matches!(self, Self::S08DirectR1 | Self::S08DirectR2 | Self::W21Repeat)
     }
 
     pub fn is_lifecycle_fixture(self) -> bool {
@@ -778,7 +780,7 @@ impl NativeWallet {
         let historical_fee_payer = cec_core::pndr_dpos_s06_binding::FINANCIAL_ROOTS
             .into_iter()
             .any(|root| selected.directory() == Path::new(root).join("custody/p/account"));
-        let direct = [Fixture::S08DirectR1, Fixture::S08DirectR2]
+        let direct = [Fixture::S08DirectR1, Fixture::S08DirectR2, Fixture::W21Repeat]
             .into_iter()
             .find(|fixture| selected.directory() == fixture.root().join("custody/p/account"));
         let descriptor = env.genesis.ledger().descriptor();

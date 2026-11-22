@@ -163,6 +163,18 @@ impl NativeRetainedActivityOwner<'_> {
 }
 
 impl NativeRetainedActivityRead {
+    pub(crate) fn repeat_recipient(
+        &mut self,
+        leg: &pndr_api::PaymentLeg,
+    ) -> Result<pndr_api::RepeatRecipient> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| WalletError::History)?
+            .as_secs();
+        self.wallet
+            .pndr_repeat_recipient(&mut self.view, self.own_root, leg, now)
+    }
+
     pub(crate) fn activity_page(
         &mut self,
         after: Option<&str>,
