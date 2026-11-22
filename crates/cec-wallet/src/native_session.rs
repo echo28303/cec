@@ -287,6 +287,8 @@ pub struct NativeWallet {
     shared_writer: Option<shared_writer::SelectedUse>,
     pub(crate) configuration_generation: u64,
     pub(crate) views: NativeViews,
+    #[cfg(feature = "s10-local-node-test")]
+    pub(crate) local_node: std::sync::Mutex<Option<crate::native_local_node::test_service::Selected>>,
     protected: bool,
     recovered: bool,
     recovery_only: bool,
@@ -601,6 +603,8 @@ impl NativeWallet {
                 shared_writer: None,
                 configuration_generation: generation,
                 views: NativeViews::default(),
+                #[cfg(feature = "s10-local-node-test")]
+                local_node: Default::default(),
                 protected,
                 recovered,
                 recovery_only: false,
@@ -807,6 +811,10 @@ impl NativeWallet {
             return Err(WalletError::RecoveryGuarded);
         }
         Ok(())
+    }
+    #[cfg(feature = "s10-local-node-test")]
+    pub(crate) fn local_node_cancelled(&self) -> bool {
+        self.hardware_cancelled.load(Ordering::Acquire)
     }
     pub(crate) fn with_stopped_service_owner<T>(
         &self,
@@ -1030,6 +1038,10 @@ impl NativeWallet {
         self.authority.revoke();
         self.views.clear();
         self.method = None;
+        #[cfg(feature = "s10-local-node-test")]
+        let local_node_failed = self.stop_local_node_for_lock().is_err();
+        #[cfg(not(feature = "s10-local-node-test"))]
+        let local_node_failed = false;
         let stopped = self
             .runtime
             .take()
@@ -1040,6 +1052,7 @@ impl NativeWallet {
         {
             self.shared_writer = None;
         }
+        self.cleanup_failed |= local_node_failed;
         match stopped {
             Ok(report) => {
                 let terminal_error = report.as_ref().is_some_and(|r| r.terminal_error.is_some());
@@ -1049,7 +1062,7 @@ impl NativeWallet {
                 self.cleanup_failed |= report
                     .as_ref()
                     .is_some_and(|r| r.terminal_error.is_some() || r.unfinished_workers != 0);
-                if terminal_error {
+                if terminal_error || local_node_failed {
                     if let Some(report) = &report {
                         eprintln!(
                             "NATIVE_OWNER_STOP error={} stage={} class={}",

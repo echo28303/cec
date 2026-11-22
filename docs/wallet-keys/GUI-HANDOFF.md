@@ -2174,3 +2174,29 @@ selection. On reopen query the remembered original ID before offering a
 new action. Explicit reconciliation acts on that original under the existing
 approval. Preserve Unknown until the owner has checked the actual outcome.
 [Native S09 caller contract](W21-W27-03-BACKEND.md#s09-native-swap-actions-and-originals).
+
+## W21–W27.03 S10 local node controls
+
+Keep the first screen focused on payments. An explicit Operator panel can read
+`native_local_node::availability()`. On supported Linux the current release
+reports **Unavailable** for a non-signing full node. The existing guarded
+service requires independently enrolled consensus and financial writer roles.
+On other hosts display the unsupported-host reason.
+
+The isolated S10 development host has a separate compile-time selection.
+It displays the selected network and installation identity, role digests and
+sampled resources in each action review. It asks the native wallet for fresh
+local authentication and sends the exact review and one-use grant to the
+owning adapter. Keep Enable, Start, Stop, Resume and Remove distinct. Render
+writer height, native sync, signer observation and financial readiness
+independently with their sample age. Show Unknown when an observation expires
+or a stop could not be confirmed. Lock clears the view and invokes the native
+host's guarded cleanup path for this test fixture.
+
+An action can occupy the selected owner while Start synchronizes or Stop
+drains. While a status read is Busy, display the action already in progress.
+Use that action's result and the owner's next status sample.
+
+Remove is offered only when the owner can confirm the stopped disposable
+cache selection. A stopped listener alone does not establish this state.
+[Native S10 caller contract](W21-W27-03-BACKEND.md#s10-optional-local-node).

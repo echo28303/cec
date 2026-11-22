@@ -781,6 +781,15 @@ impl NativeNetwork {
         account: &AccountRoute,
     ) -> Result<(Id, Id)> {
         self.ordinary_balance_cached(token)?;
+        self.writable_source_account(wallet, session, account)
+    }
+
+    fn writable_source_account(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+    ) -> Result<(Id, Id)> {
         self.require_writable()?;
         account.check_wallet(wallet, session)?;
         let (authority, attached) = self.native()?;
@@ -858,6 +867,36 @@ impl NativeNetwork {
         let store = self.store.clone().ok_or(WalletError::RecoveryGuarded)?;
         let snapshot = self.snapshot.clone().ok_or(WalletError::RecoveryGuarded)?;
         Ok(Arc::new(move || store.lease_snapshot(&snapshot)))
+    }
+
+    #[cfg(feature = "s10-local-node-test")]
+    pub(crate) fn local_node_selection(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+    ) -> Result<(Id, Id, AccountContext)> {
+        let token = self.token()?;
+        let (account, _) = self.writable_source_account(wallet, session, account)?;
+        let snapshot = self.snapshot.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        let pin = cec_nam::digest(
+            b"CEC/S10/local-node-wallet-selection/v1",
+            &[
+                &token.instance,
+                &token.generation.to_le_bytes(),
+                &token.selection.id,
+                &snapshot.digest(),
+                &account,
+            ],
+        );
+        Ok((pin, account, self.state.selected.context.into()))
+    }
+
+    #[cfg(feature = "s10-local-node-test")]
+    pub(crate) fn lease_local_node_selection(&self) -> Result<std::fs::File> {
+        let store = self.store.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        let snapshot = self.snapshot.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        store.lease_snapshot(snapshot)
     }
 
     fn ordinary_balance_sample(&self) -> Result<()> {

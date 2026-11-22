@@ -1,6 +1,7 @@
 //! External consumer: links the normal library, never includes wallet sources.
 #![cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
 use cec_wallet::{
+    native_local_node::{self, Availability},
     native_session::{LifecycleEvent, NativeWallet},
     protected_setup::{Credential, MethodChange, ProtectedSetup, Protection},
 };
@@ -21,6 +22,14 @@ fn password() -> Credential<'static> {
 
 #[test]
 fn normal_library_password_current_approval_and_revoked_projection() {
+    assert_eq!(
+        native_local_node::availability(),
+        if cfg!(target_arch = "x86_64") {
+            Availability::NonSigningNodeUnavailable
+        } else {
+            Availability::UnsupportedHost
+        },
+    );
     let root = Scratch(std::env::temp_dir().join(format!(
             "cec-native-host-{}-{}",
             std::process::id(),

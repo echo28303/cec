@@ -119,6 +119,8 @@ pub(crate) enum LocalAction {
     ExternalSwapEnrollment,
     ExternalSwapOriginals,
     ExternalSwapRecovery,
+    #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
+    LocalNodeLifecycle,
 }
 #[derive(Clone)]
 pub(crate) struct AuthenticationStamp {

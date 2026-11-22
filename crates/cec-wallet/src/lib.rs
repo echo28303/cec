@@ -146,6 +146,7 @@ pub mod native_locked_receiving;
 pub mod native_network;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_network_input;
+pub mod native_local_node;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_passkey;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]

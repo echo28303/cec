@@ -646,6 +646,23 @@ where
         .map_err(|_| Code::Unavailable)?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| Code::Unavailable)?;
+    let publish_owner_startup = std::env::var_os("CEC_S10_LOCAL_NODE_OWNER")
+        .is_some_and(|value| value == "1")
+        && config
+            .pndr_local_authorization
+            .as_deref()
+            .and_then(Path::parent)
+            .is_some_and(|root| {
+                cec_core::dpos_s01_candidate::checked_run_root(root)
+                    && root
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("s10-"))
+                    && config.anchor_sync.guard_directory == root.join("v3/guard")
+            });
+    if publish_owner_startup {
+        println!("{{\"event\":\"S10_SIGNAL_HANDLERS_ARMED\"}}");
+    }
     // The native parent supplies only its remaining finite startup allowance.
     // Carry one deadline through genesis loading, writer replay and history work.
     let b06_verification_deadline = config
@@ -992,6 +1009,13 @@ where
         let application = wrap(application);
         let server =
             start_loopback_with_limits(abci, application, limits).map_err(|_| Code::Unavailable)?;
+        if publish_owner_startup {
+            println!(
+                "{}",
+                serde_json::json!({"event":"S10_ABCI_BOUND","abci_address":abci,
+                "config_hash_hex":hex::encode(context.config)})
+            );
+        }
         (Some(observed_application), Some(server))
     } else {
         (None, None)
@@ -1011,7 +1035,7 @@ where
     if let Some(selected) = &b06_financial {
         selected.check(&writer)?;
     } else {
-        tokio::time::timeout(Duration::from_secs(90), async {
+        let startup = tokio::time::timeout(Duration::from_secs(90), async {
             loop {
                 if let Some(synchronized) = synchronized(
                     &engine,
@@ -1085,9 +1109,34 @@ where
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             Ok(())
-        })
-        .await
-        .map_err(|_| Code::NotReady)??;
+        });
+        let startup_stop = tokio::select! {
+            result = startup => { result.map_err(|_| Code::NotReady)??; None },
+            _ = terminate.recv(), if publish_owner_startup => Some(false),
+            _ = quiesce.recv(), if publish_owner_startup => Some(true),
+        };
+        if let Some(hold_abci) = startup_stop {
+            // API, workers and collectors have not been started. When the
+            // selected guard may own signing, hold ABCI until that owner exits.
+            // A cancelled startup waiter can still own blocking reader work.
+            let startup_reader_barrier = readers
+                .clone()
+                .acquire_many_owned(2)
+                .await
+                .map_err(|_| Code::SafetyHalt)?;
+            drop(startup_reader_barrier);
+            if hold_abci {
+                println!("{{\"event\":\"S10_STARTUP_DRAINED\"}}");
+                let _ = terminate.recv().await;
+            }
+            if let Some(server) = abci_server {
+                tokio::task::spawn_blocking(move || server.shutdown())
+                    .await
+                    .map_err(|_| Code::SafetyHalt)?
+                    .map_err(|_| Code::Unavailable)?;
+            }
+            return Ok(());
+        }
     }
     let mut network = fixed::start_with_publish_reference(
         key,
@@ -1507,12 +1556,14 @@ where
     // All callback and blocking owners have joined. The external owner stops
     // native signing before requesting this final stage; this receipt names
     // only the writer boundary actually owned by this process.
-    let stopped_status = node.writer.status().map_err(error::store)?;
+    let stopped_health = node.writer.health_snapshot().map_err(error::store)?;
+    let stopped_status = stopped_health.status;
     println!(
         "{}",
         serde_json::json!({"event":"APPLICATION_STOPPED","native_signing_barrier":false,
             "application_signing_barrier":true,"durable_sequence":stopped_status.durable_sequence,
             "reserve_count":stopped_status.reserve_count,"signing_halted":stopped_status.signing_halted,
+            "pending_payments":stopped_health.payment_backlog.pending_total,
             "active_workers":crate::work::snapshot(&node.workers)?.active,
             "active_collectors":node.admission.counts()?.1,"abci_joined":true})
     );

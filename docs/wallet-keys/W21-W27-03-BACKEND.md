@@ -230,7 +230,7 @@ the selected isolated fixture. [Native Activity example](../../crates/cec-wallet
 | S08 Quotes | [Native fixed swap quotes](#s08-fixed-swap-quotes) verify direct offers and support deliberate discovery from one independently enrolled disposable source. Public discovery is unavailable. |
 | S09 Swap actions | [Native swap actions and originals](#s09-native-swap-actions-and-originals) bind the selected protected account to one local Bitcoin and CEC swap owner. |
 | S09 Swap actions | `swap_owner` and [S18 integration](../swaps/s18-integration.md) own the selected local BTC/CEC lifecycle. The amended cooperative window passed and the original window fit failed. A passive host observation must avoid effectful reconciliation. |
-| S10 Node | `cec-node` runtime and [B07](../dpos-b07-operator-service.md) own selected local service lifecycle. Deliberate installation and operation require their own owner checks. Resource and closed-wallet policy remain open. |
+| S10 Node | [Optional local node](#s10-optional-local-node) gives the native host explicit controls for a private fixture through the existing guarded lifecycle. Non-signing release availability, production resources and closed-wallet policy are separate. |
 | S11 Signer | `tools/engine-guard` owns independent keys and durable signing history. Recovery needs original private signer custody and its qualified guard. |
 | S12 Operator | The live registry and `cec-node` health own selected local evidence. Registration, edits and critical actions require their own authority and exact approval. S00 starts no operator role. |
 | S13 Repeat | `native_activity`, protected drafts and `native_send_planning` supply prerequisites. Manual Repeat still needs an eligible completed outgoing original and a fresh unapproved draft. Recurring schedules were removed in W26.01. |
@@ -807,3 +807,55 @@ windows may still read if the wallet stays open and permitted. Show known
 funded duties and deadlines before deliberate close. Deadline clocks keep
 running while the wallet is offline, and timely cooperation is required.
 Public routes, automatic resolution and background monitoring are unavailable.
+
+## S10 optional local node
+
+`native_local_node::availability` is a read-only capability check. The
+ordinary wallet has no node-selection constructor or lifecycle controls. On
+Linux x86-64 the release-facing availability is
+`NonSigningNodeUnavailable`. The existing ordinary node requires an
+enrolled writer, an enrolled transport identity and a guard running the
+selected native validator. The public replay observer can authenticate
+history on its own. It has no synchronized ABCI service mode.
+
+The Linux `s10-local-node-test` feature links the guarded lifecycle seam
+only for a fresh S01 test fixture, with a separately pinned installation
+manifest and independent synthetic validator and writer identities. No
+wallet seed or keys are passed to those roles. The ordinary linked
+`local_node_lifecycle` example calls the same protected host interface.
+The fixture profile authenticates a 12-second interval and five-block
+epochs.
+
+- `select_local_test_node` joins the separately selected local installation
+  to the wallet's authenticated original Catalog allocation and installed
+  network. It only sets the in-memory selection. A default wallet opening
+  has no selected operator.
+- `local_test_node_status` samples the selected owner. It returns the native
+  lifecycle step, signer and financial observations, committed writer and
+  guard cuts, freshness and resource facts when available.
+- `preview_local_test_node` checks the selected phase and pins the node
+  identity and wallet selection revision. For Enable it runs the exact
+  ordinary node's preflight. The host shows that review and obtains one
+  `authorize_sensitive` grant through the already enrolled local factor.
+  `apply_local_test_node` consumes the grant and holds CURRENT and the
+  network revision through the selected native owner's action. The wallet's
+  interaction lock is available for revocation during startup and drain.
+  The native owner checks cancellation during startup. A newer status
+  sample can be Busy while an action holds the owner.
+- Start and Resume use fixed, ordinary guarded node roles. Stop closes
+  admission, joins the financial drain, stops and checks the native guard,
+  and finally joins ABCI with the selected node. Lock and Close invoke the
+  same guarded cleanup for the test owner's running service. After an
+  uncertain stop, inspect the original authenticated state manually.
+- Remove deletes only the selected disposable cache after the owner checks
+  its stopped boundary and exact cache identity. The node's consensus,
+  financial and writer state have separate custody. Wallet custody is
+  disjoint from the operator root. The isolated test peers must also be
+  stopped, and the selected writer must report zero pending payments and
+  reservations at its final barrier.
+
+The controller uses real `GetHealth` and `GetMetrics` from the selected
+ordinary node. The fixture harness independently verifies signed history
+and the before/after stopped cut. Resource values are host samples. A
+configured free-disk floor is a runtime setting. Production resource
+ceilings and W29.02 background behavior remain unselected.

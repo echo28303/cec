@@ -22,6 +22,8 @@ mod live_a7;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod local_authorization;
 mod metrics;
+#[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
+pub mod operator;
 mod peer;
 mod publication;
 mod publish_reference;
