@@ -10,15 +10,16 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 
 from cec_artifacts import NAME, Store, need, read_json, write_json
 
 
 SOURCE = Path(__file__).resolve().parents[1]
-ROOT = SOURCE / ".local/s13-r2"
-SCHEMA = "cec-wallet-w21-w27-s13-repeat-r2-selection-v1"
-BINDING_SCHEMA = "cec-wallet-w21-w27-s13-repeat-r2-binding-v1"
-SERVICE_SCOPE = b"CEC-W21-W27-S13-REPEAT-R2-SERVICES-v1"
+ROOT = SOURCE / ".local/s13-r3"
+SCHEMA = "cec-wallet-w21-w27-s13-repeat-r3-selection-v1"
+BINDING_SCHEMA = "cec-wallet-w21-w27-s13-repeat-r3-binding-v1"
+SERVICE_SCOPE = b"CEC-W21-W27-S13-REPEAT-R3-SERVICES-v1"
 DPOS_S06_BUILD = "0d5eadefb88eb9357dfbef7d06745b5bd9c857ca3ea7e54ab211916a4a401ce8"
 GUARD = (SOURCE.parents[1] / "dpos-source/.local/engine-guard-builds/s06-fast-v3-01"
          / "evidence/candidate-lock.json")
@@ -40,6 +41,32 @@ def source_identity(builder):
         **builder.rust_inputs((*builder.RUST_INPUTS, "experiments", "scripts")),
         "tree": builder.git("rev-parse", "HEAD^{tree}").decode().strip(),
     }
+
+
+class LiveReadiness:
+    def __init__(self):
+        self.waiting_since = None
+
+    def __call__(self, history):
+        health = history.run.public_request(history.address, {"operation": "get_health"})
+        manifest = history.run.manifest
+        need(health["config_hash_hex"] == manifest["config_hash_hex"]
+             and health["profile_id_hex"] == manifest["profile_id_hex"], "S13_HEALTH_CONTEXT")
+        need(health["signing_halted"] is False, "S13_NATIVE_SIGNING_HALTED")
+        height = health["height"]
+        need(type(height) is int and height >= history.last, "S13_HEALTH_HEIGHT")
+        need(type(health["consensus_ready"]) is bool, "S13_HEALTH_READINESS")
+        if not health["consensus_ready"]:
+            if self.waiting_since is None:
+                self.waiting_since = time.monotonic()
+                state = health.get("operator_service", {}).get("native", {}).get("state", "UNKNOWN")
+                print(f"S13 readiness wait at H{height}, native state {state}", flush=True)
+            return None
+        if self.waiting_since is not None:
+            print(f"S13 readiness recovered at H{height} after "
+                  f"{time.monotonic() - self.waiting_since:.3f} s", flush=True)
+            self.waiting_since = None
+        return height
 
 
 def build():
@@ -207,6 +234,7 @@ def main():
         startup_budget=None,
         predecessor_checks={},
         monetary_gate=True,
+        live_height=LiveReadiness(),
     )
 
 

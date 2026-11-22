@@ -525,6 +525,7 @@ fn main() {
         Fixture::S08DirectR2,
         Fixture::W21Repeat,
         Fixture::W21RepeatR2,
+        Fixture::W21RepeatR3,
         Fixture::W21ProtectionRepair,
     ]
     .into_iter()

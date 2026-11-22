@@ -179,7 +179,7 @@ def save_anchor(lab, history, kind):
 
 
 def observe_activity(lab, controller, history, handovers, executable, selection, *,
-                     phase, label, startup_budget):
+                     phase, label, startup_budget, live_height):
     with (ROOT / f"managed-{phase}.log").open("xb") as output:
         process = subprocess.Popen(
             [str(executable), str(selection), "--phase", phase],
@@ -199,9 +199,11 @@ def observe_activity(lab, controller, history, handovers, executable, selection,
                     deadline = min(deadline, cutoff) if deadline is not None else cutoff
                     funded = True
                 handovers.tick()
-                history.advance(history.current_height() - 1)
-                save_anchor(lab, history, "start")
-                save_anchor(lab, history, "cold")
+                height = history.current_height() if live_height is None else live_height(history)
+                if height is not None:
+                    history.advance(height - 1)
+                    save_anchor(lab, history, "start")
+                    save_anchor(lab, history, "cold")
                 lab.require(deadline is None or time.monotonic() < deadline,
                             f"{label}_MANAGED_TIMEOUT")
                 time.sleep(1)
@@ -239,7 +241,8 @@ def prepare(lab, controller, selection, selected, label):
     return executable
 
 
-def run(lab, controller, selection, selected, *, phase, label, startup_budget, monetary_gate):
+def run(lab, controller, selection, selected, *, phase, label, startup_budget, monetary_gate,
+        live_height):
     executable = prepare(lab, controller, selection, selected, label)
     driver = NATIVE / "bin/cec-lab-driver.py"
     lab = controller.load("w16_w20_frozen_cec_lab", driver)
@@ -280,7 +283,8 @@ def run(lab, controller, selection, selected, *, phase, label, startup_budget, m
             lab.require(before == expected_counters(0), f"{label}_INITIAL_MONETARY_COUNTERS")
         try:
             observe_activity(lab, controller, history, handovers, executable, selection,
-                             phase=phase, label=label, startup_budget=startup_budget)
+                             phase=phase, label=label, startup_budget=startup_budget,
+                             live_height=live_height)
         finally:
             after = history.monetary_counts()
             controller.save(lab, ROOT / "monetary-counters-after.json", after)
@@ -294,7 +298,7 @@ def run(lab, controller, selection, selected, *, phase, label, startup_budget, m
 
 
 def launch(selections, service_scope, *, label, phase, startup_budget,
-           predecessor_checks, monetary_gate=False):
+           predecessor_checks, monetary_gate=False, live_height=None):
     global ROOT, NATIVE, HISTORY, BINDING_SCHEMA
     os.umask(0o077)
     os.environ["CEC_LAB_REPOSITORY"] = str(SOURCE)
@@ -321,7 +325,7 @@ def launch(selections, service_scope, *, label, phase, startup_budget,
         )
         try:
             run(lab, controller, selection, selected, phase=phase, label=label,
-                startup_budget=startup_budget, monetary_gate=monetary_gate)
+                startup_budget=startup_budget, monetary_gate=monetary_gate, live_height=live_height)
         finally:
             if (ROOT / "funding-origin").is_file():
                 helpers.retain_services(ROOT, ROOT, service_scope)

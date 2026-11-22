@@ -1843,6 +1843,7 @@ pub(super) fn run(workers: &Workers) {
             Fixture::S08DirectR2 => "cec-wallet-w16-w20-s08-direct-r2-selection-v1",
             Fixture::W21Repeat => "cec-wallet-w21-w27-s13-repeat-selection-v1",
             Fixture::W21RepeatR2 => "cec-wallet-w21-w27-s13-repeat-r2-selection-v1",
+            Fixture::W21RepeatR3 => "cec-wallet-w21-w27-s13-repeat-r3-selection-v1",
             _ => unreachable!(),
         };
         assert_eq!(setup["schema"], schema);
