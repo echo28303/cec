@@ -159,7 +159,24 @@ impl PortableJournal {
     }
     /// Retained identity/Terms may be checked without installing a journal.
     pub fn latest_payload(&self) -> Result<Zeroizing<Vec<u8>>> {
-        self.validate()?;
+        self.checked_latest().map(|(_, payload)| payload)
+    }
+    /// Check the complete append chain and return its checkpoint and payload
+    /// together, with no separate replay for the checkpoint.
+    pub fn checked_latest(&self) -> Result<(JournalCheckpoint, Zeroizing<Vec<u8>>)> {
+        let checkpoint = self.validate()?;
+        Ok((checkpoint, self.checked_latest_payload()?))
+    }
+    /// Authenticate an untouched initial cut without dropping interrupted
+    /// append residue or installing a journal.
+    pub fn initial_payload(&self) -> Result<(JournalCheckpoint, Zeroizing<Vec<u8>>)> {
+        let checkpoint = self.validate()?;
+        if checkpoint.sequence != 1 || !self.orphans.is_empty() {
+            return Err(Error::Rollback);
+        }
+        Ok((checkpoint, self.checked_latest_payload()?))
+    }
+    fn checked_latest_payload(&self) -> Result<Zeroizing<Vec<u8>>> {
         let raw = decrypt(
             &self.identity()?,
             self.entries.last().ok_or(Error::Rollback)?,
@@ -426,6 +443,9 @@ mod tests {
         let root = root();
         let mut journal =
             EncryptedJournal::create(&root.join("journal"), &root.join("keys"), b"one").unwrap();
+        let (checkpoint, initial) = journal.capture_complete().unwrap().initial_payload().unwrap();
+        assert_eq!(checkpoint.sequence, 1);
+        assert_eq!(initial.as_slice(), b"one");
         journal.fail_after_append = true;
         assert_eq!(
             journal.append(1, b"uncertain-append"),
@@ -436,6 +456,7 @@ mod tests {
         let snapshot = PortableJournal::capture(&root.join("journal"), &root.join("keys")).unwrap();
         assert_eq!(snapshot.entries.len(), 1);
         assert_eq!(snapshot.orphans.len(), 1);
+        assert!(snapshot.initial_payload().is_err());
         snapshot
             .restore(&root.join("restored"), &root.join("restored-keys"))
             .unwrap();

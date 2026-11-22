@@ -3,6 +3,9 @@ use super::*;
 use recovery::{inactive_v3::InactiveV3Material, records::IntendedRecord};
 use std::os::unix::fs::MetadataExt;
 
+#[path = "inactive_external_swap.rs"]
+mod external_swap;
+
 const INTENT: &str = "restore-v3-intent";
 const BODY: &str = "restore-v3-captured";
 const MAX_BODY: usize = recovery::MAX_PLAINTEXT * 5 + 8 * 1024 * 1024;
@@ -73,6 +76,8 @@ struct InactivePayload {
     personal_records_initialized: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     onboarding: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_swap: Option<Id>,
 }
 impl Drop for InactivePayload {
     fn drop(&mut self) {
@@ -174,6 +179,7 @@ pub(super) fn authenticate_promoted_parent(
             && &data.key == key
             && data.lineage == lineage,
     )?;
+    external_swap::check_presence(&origin.directory, &data)?;
     let saved = files::read(
         &origin.directory.join(BODY),
         MAX_BODY + crate::protected_records::OVERHEAD,
@@ -271,6 +277,7 @@ impl InactiveMasterRecovery {
             acquisition: 0,
             personal_records_initialized: false,
             onboarding: None,
+            external_swap: None,
         };
         let encoded = Zeroizing::new(serde_json::to_vec(&data).map_err(refused)?);
         // Intent precedes original ciphertext. A prefix without a recoverable Vault
@@ -339,6 +346,7 @@ impl InactiveMasterRecovery {
                             && data.acquisition == 0
                             && !data.personal_records_initialized
                             && data.onboarding.is_none()
+                            && data.external_swap.is_none()
                             && data.root == *material.root()
                             && data.key == *material.key()
                             && data.lineage == material.lineage()?,
@@ -399,6 +407,7 @@ impl InactiveMasterRecovery {
         .map_err(vault_error)?;
         let data: InactivePayload = serde_json::from_slice(vault.payload()).map_err(refused)?;
         require(data.schema == 2 && data.intent == intent_digest)?;
+        external_swap::check_presence(directory, &data)?;
         let saved = files::read(
             &directory.join(BODY),
             MAX_BODY + crate::protected_records::OVERHEAD,
@@ -510,6 +519,11 @@ impl InactiveMasterRecovery {
     fn load(&self) -> Result<InactivePayload> {
         let (_, digest) = read_intent(&self.directory, self.id)?;
         require(self.vault.is_protected().map_err(vault_error)?)?;
+        let data = self.load_payload(digest)?;
+        external_swap::check_presence(&self.directory, &data)?;
+        Ok(data)
+    }
+    fn load_payload(&self, digest: Id) -> Result<InactivePayload> {
         let data: InactivePayload =
             serde_json::from_slice(self.vault.payload()).map_err(refused)?;
         require(
@@ -836,6 +850,7 @@ impl InactiveMasterRecovery {
                                 && before.personal_records_initialized
                                     == after.personal_records_initialized
                                 && before.onboarding == after.onboarding
+                                && before.external_swap == after.external_swap
                                 && before.acquisition <= 3
                                 && after.acquisition == acquisition
                                 && after.paused == paused

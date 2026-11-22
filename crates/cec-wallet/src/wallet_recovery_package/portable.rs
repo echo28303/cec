@@ -534,6 +534,24 @@ impl SavedFileVerification {
     }
 }
 impl InactiveImport {
+    pub(crate) fn check_external_swap_derived_owner(&self, expected: [u8; 32]) -> Result<()> {
+        let payload = wire::decode_current(&self.package._raw)?;
+        let root = cec_wallet_keys::RootSecret::from_bytes(*payload.derived.root);
+        let mut present = false;
+        for row in self.captured_accounts() {
+            let leaf = root.derive_nam_account_seed(row.path);
+            if crate::nam_owner_from_seed(leaf.borrow_for_nam())? == expected {
+                require(!present)?;
+                present = true;
+            }
+        }
+        require(present)
+    }
+
+    pub(crate) fn into_saved_file_verification(self) -> Result<SavedFileVerification> {
+        self.saved_file.ok_or(WalletError::RecoveryGuarded)
+    }
+
     pub(crate) fn matches_intended(&self, intended: &IntendedCapture) -> Result<bool> {
         Ok(self.intended_digest
             == digest(

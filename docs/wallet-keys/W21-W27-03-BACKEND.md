@@ -226,7 +226,7 @@ the selected isolated fixture. [Native Activity example](../../crates/cec-wallet
 | S04 Protection | The managed PNDR owner checks the selected original through the sender archive and independently enrolled providers. Its local maintenance worker owns exact-copy repair. |
 | S05 Staking reads | [Native staking](#s05-staking-reads) joins current signed public pools and block funding to the stopped selected account at the same verified cut. |
 | S06 Manual staking actions | `dpos_owner` and `pndr_owner_backend` own selected local actions. A8 membership and B04 recovery/action evidence are independently scoped. Unstake all needs an exact eligible cut and separate native approval per original. |
-| S07 External swap custody | `swap_owner`, `swap_recovery` and `swap_recovery_activation` own existing recovery and reservation seams. Dedicated BTC and ETH/Base custody still needs its own protection, refund, backup and device-loss contract. |
+| S07 External swap custody | [Protected external accounts and paired recovery](#s07-external-swap-custody-and-recovery) keep the selected BTC regtest and local EVM accounts and original journals in the native owner's scope. |
 | S08 Quotes | `swap_presentation` and [S09 offers](../swaps/s09-offers.md) own selected local signed terms. Fixed-cost review and deliberate discovery need qualified routes and sources. |
 | S09 Swap actions | `swap_owner` and [S18 integration](../swaps/s18-integration.md) own the selected local BTC/CEC lifecycle. The amended cooperative window passed and the original window fit failed. A passive host observation must avoid effectful reconciliation. |
 | S10 Node | `cec-node` runtime and [B07](../dpos-b07-operator-service.md) own selected local service lifecycle. Deliberate installation and operation require their own owner checks. Resource and closed-wallet policy remain open. |
@@ -570,3 +570,89 @@ surface grants no viewing-only or recovery-only signing, extra reward action,
 early withdrawal, or public activation. The S01 retained monetary store
 records exit reservation debits in its existing authenticated index,
 with the same ordering and replay checks used for other retained debits.
+
+## S07 external swap custody and recovery
+
+The Linux native host selects an original protected Derived allocation and the
+current installed CEC network. It can enroll one Bitcoin regtest account and
+one local native-ETH EVM account. Review both chain identities in
+`prepare_external_swap_enrollment` before calling
+`enroll_external_swap_accounts` with the enrolled password. The exact CEC
+allocation and selected context authorize custody. Independent OS-generated
+secp256k1 keys supply the external signatures. Bitcoin binds the regtest
+genesis and the account's compressed P2WPKH address and script. EVM binds
+local chain 31337, genesis, account address, escrow address and the runtime
+code commitment. Use independently configured local identity pins.
+
+The selected keys are in a versioned encrypted record. Its key is derived
+from the protected installation's vault encryption key, which stays outside
+FullWallet. CURRENT selects the record digest. The vault writer and native
+selection lease serialize changes. The successful enrollment revokes the
+session. Freshly open the same protected source and call
+`external_swap_accounts` for its current identities. Retain the reviewed
+continuation pin to resolve a durable pending CURRENT for the same attempt.
+Lock revokes review and key access. Unprotect refuses while an enrolled or
+pending external custody record exists.
+
+`prepare_external_swap_originals` checks one pre-Fund journal per backend
+against independently retained bilateral terms, local chain policy, participant
+role and exact journal checkpoint. The writer leases pin those originals.
+`retain_external_swap_originals` selects the checked encrypted record through
+CURRENT and requires a fresh open. Keep the reviewed original selection pin
+to resolve the same retention attempt after interrupted selection.
+`external_swap_originals` reads the selected pair using independent journal
+expectations. The sealed state carries the original
+entries and wrapping identity. An owned native-contributor preimage must
+match the signed hashlock. Missing owned material appears in coverage.
+
+| Owner role | Native authority and equipment | External authority and evidence |
+| --- | --- | --- |
+| Native contributor | Controls the native refund owner. Retain the owned preimage, native original and required PNDR/protection material when they exist. Native maturity uses canonical CEC history. | Controls the external claim beneficiary. Bitcoin needs the exact witness script, outpoint and fee policy. EVM needs the pinned escrow, sending account, nonce and gas. |
+| External contributor | Controls the native claim owner. Claim needs verified admissible preimage disclosure and the native original, protection and reservation evidence. | Controls the external refund beneficiary. Bitcoin readiness depends on CLTV and chain median time past. EVM readiness depends on canonical escrow state and block time plus current nonce, gas and fees. |
+
+The native backup review binds the exact saved FullWallet v3, its Catalog
+generation and digest, the protected account and original revisions, both
+journal heads and the companion recipient. Save both files and the separate
+recovery factors. FullWallet carries its existing native coverage. The
+`CEC-W21-EXTERNAL-SWAP-COMPANION-v1` file supplies the external keys and
+original journals. Neither file alone satisfies the paired import.
+Reconciliation verifies the same approved companion bytes and destination
+parent after a lost reply. It never creates a replacement file.
+
+`open_external_swap_backup` independently verifies both saved files, derives
+the selected native public owner from the saved root and Catalog, checks the
+external keys and reopens the original journals in memory. It returns a
+historical inactive readback. Persist the external receipt and expected policy,
+terms and journal checkpoints independently from the saved files. Coverage
+lists the selected native recovery factor and native swap checkpoint when
+unavailable, plus independent Bitcoin history and maturity, EVM history,
+nonce and gas, and current native authority and review. FullWallet with only
+a recovered root and Catalog leaves the Derived account's independent
+financial original factor uncovered.
+
+`stage_external_swap_backup` uses the same paired verification and an
+independently selected destination password to store the captured native and
+external records in the existing inactive restore owner. The destination
+seals external data under its own protection. Reopen with
+`RestoreOpening::open_password` and `reopen_parked_external_swap` using the
+expected destination revision and original receipts. That readback needs
+the destination and independent checks even if both backup files are gone.
+Use `stage_external_swap_for_existing_restore` if native staging completed
+before the first external write. If the external ciphertext is already
+durable, `resume_staged_external_swap_backup` reconciles the original
+selection against the same saved pair and operation.
+Keep the staged owner inactive and retain the saved pair for future loss.
+
+The selected journals end before Fund. The retained tests and recovery API
+cover that stage. BTC and EVM funded workflows, public ETH/Base and Bitcoin
+routing, and money-moving Claim or Refund remain unavailable. Reopening a
+backup issues no signer grant, actor, FENCE, transaction or financial proof.
+Status monitoring follows the open, permitted native session.
+
+The focused qualification launcher is
+[`cec-wallet-w21-s07-verify.py`](../../scripts/cec-wallet-w21-s07-verify.py).
+It uses the existing signed setup-only profile to produce a genuine saved
+Native Derived recovery factor. Bitcoin Core and Anvil use independently
+pinned loopback identities. Separate Linux namespaces check the saved pair
+and then reopen the protected destination with both backup files and
+their factors absent.

@@ -313,6 +313,10 @@ struct Payload {
     network_view_initialized: Option<Id>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     onboarding: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_swap_custody: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_swap_originals: Option<Id>,
 }
 impl Drop for Payload {
     fn drop(&mut self) {
@@ -325,6 +329,32 @@ pub struct ProtectedSetup {
     directory: PathBuf,
     id: Id,
     vault: vault::Vault,
+}
+
+pub(crate) enum ExternalSwapRecord {
+    Accounts,
+    Originals { accounts: Id },
+}
+
+impl ExternalSwapRecord {
+    fn phase(&self) -> &'static [u8] {
+        match self {
+            Self::Accounts => b"external-swap-custody-v1",
+            Self::Originals { .. } => b"external-swap-originals-v1",
+        }
+    }
+
+    fn anchor<'a>(&self, data: &'a mut Payload) -> Result<&'a mut Option<Id>> {
+        match self {
+            Self::Accounts if data.external_swap_originals.is_none() => {
+                Ok(&mut data.external_swap_custody)
+            }
+            Self::Originals { accounts } if data.external_swap_custody == Some(*accounts) => {
+                Ok(&mut data.external_swap_originals)
+            }
+            _ => Err(WalletError::JournalRollback),
+        }
+    }
 }
 #[cfg(test)]
 thread_local! {
@@ -419,6 +449,8 @@ fn validate_payload_transition(old: &Payload, new: &Payload, phase: &[u8]) -> Re
         || old.backup_policy_initialized != new.backup_policy_initialized
         || old.network_view_initialized != new.network_view_initialized
         || old.onboarding != new.onboarding
+        || old.external_swap_custody != new.external_swap_custody
+        || old.external_swap_originals != new.external_swap_originals
     {
         return Err(WalletError::RecoveryGuarded);
     }
@@ -1139,6 +1171,8 @@ impl ProtectedSetup {
             backup_policy_initialized: false,
             network_view_initialized: None,
             onboarding: None,
+            external_swap_custody: None,
+            external_swap_originals: None,
         };
         let protection = match protection {
             Protection::Unprotected => vault::Protection::Unprotected,
@@ -1424,6 +1458,7 @@ impl ProtectedSetup {
         current: Credential<'_>,
         change: MethodChange<'_>,
     ) -> Result<()> {
+        self.check_external_swap_method(&change)?;
         self.vault
             .apply(
                 mutation,
@@ -1445,6 +1480,19 @@ impl ProtectedSetup {
     ) -> Result<Self> {
         setup::private_directory(directory)?;
         require_marker(directory, id)?;
+        if matches!(change, MethodChange::Unprotect) {
+            let mut this = Self::open_external_swap_pending(directory, id, &current)?;
+            this.check_external_swap_method(&change)?;
+            this.vault
+                .apply(
+                    mutation,
+                    expected_generation,
+                    current.unlock(),
+                    change.change(),
+                )
+                .map_err(vault_error)?;
+            return Ok(this);
+        }
         let vault = vault::Vault::resume(
             &directory.join(VAULT_DIRECTORY),
             id,
@@ -1472,6 +1520,19 @@ impl ProtectedSetup {
     ) -> Result<Self> {
         setup::private_directory(directory)?;
         require_marker(directory, id)?;
+        if matches!(change, MethodChange::Unprotect) {
+            let mut this = Self::open_external_swap_pending(directory, id, &current)?;
+            this.check_external_swap_method(&change)?;
+            this.vault
+                .resume_retained_change(
+                    mutation,
+                    expected_generation,
+                    current.unlock(),
+                    change.change(),
+                )
+                .map_err(vault_error)?;
+            return Ok(this);
+        }
         let vault = vault::Vault::resume_retained(
             &directory.join(VAULT_DIRECTORY),
             id,
@@ -1511,6 +1572,185 @@ impl ProtectedSetup {
             continuity.validate_bounds()?;
         }
         Ok(data)
+    }
+    fn check_external_swap_method(&self, change: &MethodChange<'_>) -> Result<()> {
+        if matches!(change, MethodChange::Unprotect)
+            && (self.load()?.external_swap_custody.is_some()
+                || crate::wallet_recovery_package::files::exists(
+                    &self
+                        .directory
+                        .join(crate::native_session::swap_custody::RECORD),
+                )?)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn open_external_swap_pending(
+        directory: &Path,
+        id: Id,
+        current: &Credential<'_>,
+    ) -> Result<Self> {
+        setup::private_directory(directory)?;
+        require_marker(directory, id)?;
+        let vault = vault::Vault::open_for_initialization_resume(
+            &directory.join(VAULT_DIRECTORY),
+            id,
+            current.unlock(),
+        )
+        .map_err(vault_error)?;
+        let this = Self {
+            directory: directory.into(),
+            id,
+            vault,
+        };
+        this.load()?;
+        Ok(this)
+    }
+
+    pub(crate) fn external_swap_anchor(&self) -> Result<Option<Id>> {
+        let data = self.load()?;
+        if !self.is_protected()? || data.allocation_receipt.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(data.external_swap_custody)
+    }
+
+    pub(crate) fn external_swap_originals_anchor(&self) -> Result<Option<Id>> {
+        let data = self.load()?;
+        if !self.is_protected()? || data.external_swap_custody.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(data.external_swap_originals)
+    }
+
+    pub(crate) fn check_external_swap_catalog(
+        &self,
+        intended: &crate::wallet_recovery_package::IntendedCapture,
+    ) -> Result<Catalog> {
+        let catalog = self.lease_external_swap_catalog(&intended.catalog)?;
+        let data = self.load()?;
+        let binding = crate::wallet_recovery_package::root_capture_binding(
+            &data.root,
+            &data.catalog_key,
+            &intended.catalog,
+        );
+        if intended
+            .current
+            .as_ref()
+            .is_none_or(|inventory| inventory.root_binding != binding)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(catalog)
+    }
+
+    pub(crate) fn lease_external_swap_catalog(&self, intended: &Expectation) -> Result<Catalog> {
+        let data = self.load()?;
+        let catalog = Catalog::open(
+            &self.directory.join("catalog"),
+            StorageKey::from_bytes(data.catalog_key),
+            data.allocation.scope,
+            data.catalog_expected.as_ref(),
+        )
+        .map_err(catalog_error)?;
+        if catalog.identity().map_err(catalog_error)? != *intended {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(catalog)
+    }
+
+    pub(crate) fn external_swap_record_key(
+        &self,
+        source: Id,
+    ) -> Result<crate::protected_records::SelectedRecordKey> {
+        let data = self.load()?;
+        if data.allocation_receipt.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let key = self
+            .vault
+            .derive_external_swap_record_key()
+            .map_err(vault_error)?;
+        crate::protected_records::SelectedRecordKey::from_persisted(
+            *key,
+            self.id,
+            data.allocation.scope.wallet_id,
+            source,
+            &self.directory,
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)
+    }
+
+    pub(crate) fn select_external_swap_record(
+        &mut self,
+        current: Credential<'_>,
+        kind: ExternalSwapRecord,
+        attempt: Id,
+        next: Id,
+    ) -> Result<()> {
+        let mut data = self.load()?;
+        let anchor = kind.anchor(&mut data)?;
+        if next == [0; 32] || anchor.is_some() || !self.is_protected()? {
+            return Err(WalletError::JournalRollback);
+        }
+        *anchor = Some(next);
+        self.vault
+            .apply(
+                payload_mutation(self.id, attempt, kind.phase()),
+                self.vault.generation(),
+                current.unlock(),
+                vault::Change::Payload(&encode(&data)?),
+            )
+            .map_err(vault_error)
+    }
+
+    pub(crate) fn resume_external_swap_record(
+        &mut self,
+        current: Credential<'_>,
+        kind: ExternalSwapRecord,
+        attempt: Id,
+        generation: u64,
+        next: Id,
+    ) -> Result<()> {
+        let mut data = self.load()?;
+        let actual = self.vault.generation();
+        let anchor = kind.anchor(&mut data)?;
+        let exact_prefix = actual == generation && anchor.is_none();
+        let exact_selected = generation.checked_add(1) == Some(actual) && *anchor == Some(next);
+        if next == [0; 32] || !(exact_prefix || exact_selected) {
+            return Err(WalletError::JournalRollback);
+        }
+        *anchor = Some(next);
+        let expected = encode(&data)?;
+        let mutation = payload_mutation(self.id, attempt, kind.phase());
+        if exact_prefix
+            && !crate::wallet_recovery_package::files::exists(
+                &self.directory.join(VAULT_DIRECTORY).join("CANDIDATE"),
+            )?
+        {
+            // The authenticated, already-approved sidecar is durable. Finish
+            // selecting these same bytes even if no vault candidate was written.
+            return self
+                .vault
+                .apply(
+                    mutation,
+                    generation,
+                    current.unlock(),
+                    vault::Change::Payload(&expected),
+                )
+                .map_err(vault_error);
+        }
+        self.vault
+            .resume_payload(mutation, generation, current.unlock(), |_, candidate| {
+                if candidate == expected.as_slice() {
+                    Ok(())
+                } else {
+                    Err(vault::Error::Authentication)
+                }
+            })
+            .map_err(vault_error)
     }
     fn save(&mut self, data: &Payload, current: &Credential<'_>, phase: &[u8]) -> Result<()> {
         let mutation = payload_mutation(self.id, data.allocation.request_id, phase);

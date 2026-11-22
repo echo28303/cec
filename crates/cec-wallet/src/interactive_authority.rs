@@ -116,6 +116,9 @@ pub(crate) enum LocalAction {
     CatalogRecovery,
     BackupPolicy,
     ActivityExport,
+    ExternalSwapEnrollment,
+    ExternalSwapOriginals,
+    ExternalSwapRecovery,
 }
 #[derive(Clone)]
 pub(crate) struct AuthenticationStamp {

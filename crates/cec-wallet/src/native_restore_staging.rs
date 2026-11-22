@@ -34,6 +34,7 @@ fn guarded<T>(_: T) -> WalletError {
 /// Native trust input retained independently of the saved candidate. Decoding
 /// authenticates no provenance: the host must select these from its trusted
 /// retained capture, never an adjacent file or the candidate's preview.
+#[derive(Clone)]
 pub struct RestoreExpectations {
     plan: PortablePlan,
     intended: IntendedCapture,
@@ -79,6 +80,31 @@ impl RestoreExpectations {
     }
     pub(crate) fn setup_intended(&self) -> &IntendedCapture {
         &self.intended
+    }
+    pub(crate) fn verify_saved(
+        &self,
+        path: &Path,
+        material: MethodMaterial,
+        checker: &OfflineChecker,
+        helpers: &cec_disclosure::account_view::PinnedHelpers,
+    ) -> Result<portable::InactiveImport> {
+        let inactive = portable::import_file_with_imports(
+            path,
+            &self.plan,
+            material,
+            &self.intended,
+            &self.approval,
+            checker,
+            helpers,
+        )?;
+        let saved = inactive.saved_file_verification()?;
+        require(
+            saved.body_version() == 3
+                && saved.package_id() == self.plan.package_id()
+                && saved.ciphertext_digest() == self.ciphertext_digest
+                && saved.ciphertext_len() == self.ciphertext_len,
+        )?;
+        Ok(inactive)
     }
     /// Native private transport only; full trust records are never a UI DTO.
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -184,6 +210,29 @@ pub struct StagedRestore {
     recovery: Option<RestoreRecoveryObservation>,
 }
 impl RestoreOpening {
+    pub(crate) fn resume_parked_external_swap(
+        &self,
+        current: Credential<'_>,
+        operation: Id,
+        preview: &crate::native_session::ExternalSwapBackupPreview,
+        raw: &[u8],
+    ) -> Result<Id> {
+        self.check()?;
+        let source = StagedRestore::external_swap_source(preview);
+        self.life.publish(|| {
+            InactiveMasterRecovery::resume_external_swap(
+                &self.directory,
+                self.id,
+                self.operation,
+                current,
+                operation,
+                &source,
+                raw,
+                &|| require(Instant::now() < self.deadline),
+            )
+        })?
+    }
+
     pub fn begin(directory: &Path, id: Id, operation: Id) -> Result<Self> {
         require(
             directory.is_absolute()
@@ -227,23 +276,26 @@ impl RestoreOpening {
         helpers: &cec_disclosure::account_view::PinnedHelpers,
     ) -> Result<RestorePreview> {
         self.check()?;
-        let inactive = portable::import_file_with_imports(
-            path,
-            &expectations.plan,
-            material,
-            &expectations.intended,
-            &expectations.approval,
-            checker,
-            helpers,
-        )?;
+        let inactive = expectations.verify_saved(path, material, checker, helpers)?;
+        self.prepare_verified(path, expectations, inactive)
+    }
+
+    pub(crate) fn prepare_verified(
+        self,
+        path: &Path,
+        expectations: RestoreExpectations,
+        inactive: portable::InactiveImport,
+    ) -> Result<RestorePreview> {
+        self.check()?;
         let saved = inactive.saved_file_verification()?;
         require(
             saved.body_version() == 3
                 && saved.package_id() == expectations.plan.package_id()
                 && saved.ciphertext_digest() == expectations.ciphertext_digest
-                && saved.ciphertext_len() == expectations.ciphertext_len,
+                && saved.ciphertext_len() == expectations.ciphertext_len
+                && inactive.summary() == &expectations.approval
+                && inactive.matches_intended(&expectations.intended)?,
         )?;
-        self.check()?;
         Ok(RestorePreview {
             opening: self,
             expectations,
@@ -451,6 +503,43 @@ impl crate::personal_sync::SyncLifecycle for StagedSyncLifecycle {
     }
 }
 impl StagedRestore {
+    pub(crate) fn park_external_swap(
+        &mut self,
+        current: Credential<'_>,
+        operation: Id,
+        preview: &crate::native_session::ExternalSwapBackupPreview,
+        raw: &[u8],
+    ) -> Result<Id> {
+        let source = Self::external_swap_source(preview);
+        self.life.publish(|| {
+            self.custody
+                .stage_external_swap(current, operation, &source, raw)
+        })?
+    }
+
+    pub(crate) fn read_parked_external_swap(
+        &self,
+        revision: Id,
+        preview: &crate::native_session::ExternalSwapBackupPreview,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        let source = Self::external_swap_source(preview);
+        self.life
+            .publish(|| self.custody.open_external_swap(revision, &source))?
+    }
+
+    pub(crate) fn publish_external_swap_readback<T>(&self, value: impl FnOnce() -> T) -> Result<T> {
+        self.life.publish(value)
+    }
+
+    fn external_swap_source(
+        preview: &crate::native_session::ExternalSwapBackupPreview,
+    ) -> SourceBinding {
+        SourceBinding {
+            package_id: preview.native_package,
+            ciphertext_digest: preview.native_ciphertext,
+            ciphertext_len: preview.native_bytes,
+        }
+    }
     /// Authenticate destination custody, confirm the closed metadata purpose,
     /// and issue the same PersonalStore engine used by a NativeWallet. The
     /// original capture and restore progress never become mutable sync state.

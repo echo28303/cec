@@ -264,6 +264,13 @@ impl AccountRoute {
         require(wallet.directory == self.key.root() && wallet.vault_id == self.identity.custody)?;
         wallet.authority.check_session(session).map_err(refused)
     }
+    pub(crate) fn authenticate_external_swap_source(&self, custody: &ProtectedSetup) -> Result<()> {
+        let fresh = Self::authenticate(custody, &self.binding())?;
+        require(
+            fresh.identity == self.identity
+                && fresh.allocation_revision == self.allocation_revision,
+        )
+    }
 }
 /// Private unapproved input, retaining exact original rows and user terms.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -752,6 +759,34 @@ impl NativeNetwork {
             account.binding(),
             account.identity.owner,
         ))
+    }
+    /// Exact original Derived allocation and installed CEC context for local
+    /// external custody. This issues no actor, payment or chain authority.
+    pub(crate) fn external_swap_binding(
+        &self,
+        token: &ViewToken,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+    ) -> Result<(Id, Id)> {
+        self.ordinary_balance_sample()?;
+        self.require_writable()?;
+        self.token_matches(token)?;
+        account.check_wallet(wallet, session)?;
+        let (authority, attached) = self.native()?;
+        require(
+            Arc::ptr_eq(authority, &wallet.authority)
+                && account.identity.context == self.state.selected.context,
+        )?;
+        authority.check_session(attached).map_err(refused)?;
+        Ok((account.digest()?, account.identity.owner))
+    }
+    pub(crate) fn external_swap_selection_pin(&self, token: &ViewToken) -> Result<Id> {
+        self.token_matches(token)?;
+        self.snapshot
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?
+            .external_swap_pin()
     }
     /// Native current selection/account binding for the ordinary read cache.
     pub(crate) fn ordinary_balance_binding(

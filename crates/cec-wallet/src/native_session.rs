@@ -1,6 +1,17 @@
 //! Trusted native application boundary over selected custody. Interactive
 //! handles are ephemeral; financial identities, commands and receipts are not.
 pub use crate::interactive_authority::{ActionPreview, Session, WireAuthorization};
+#[path = "native_swap_custody.rs"]
+pub(crate) mod swap_custody;
+pub use swap_custody::{
+    ExternalAccountIdentity, ExternalAddress, ExternalChain, ExternalSwapAccounts,
+    ExternalSwapBackup, ExternalSwapBackupPreview, ExternalSwapBackupReceipt, ExternalSwapCoverage,
+    ExternalSwapEnrollment, ExternalSwapEnrollmentPin, ExternalSwapOriginalPin, ExternalSwapOriginalSelection,
+    ExternalSwapOriginalSource, ExternalSwapOriginals, ExternalSwapRestore,
+    NativeSwapOriginalSummary, OriginalPreimageCoverage, PreFundSwapExpectation, PreFundSwapPolicy,
+    SavedExternalSwap, SavedNativeSwapOwner, SwapRecoveryGap, open_external_swap_backup,
+    resume_staged_external_swap_backup, stage_external_swap_backup, stage_external_swap_for_existing_restore,
+};
 #[cfg(feature = "pndr-local-network-candidate")]
 #[path = "native_staking_actions.rs"]
 mod staking_actions;

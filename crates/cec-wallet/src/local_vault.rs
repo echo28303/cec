@@ -718,7 +718,8 @@ pub(crate) fn current_read_lease(dir: &Path) -> crate::Result<File> {
     crate::secret_store::private_dir(dir)?;
     let path = dir.join("LOCK");
     let file = crate::secret_store::open_private(&path)?;
-    file.try_lock_shared().map_err(|_| crate::WalletError::Busy)?;
+    file.try_lock_shared()
+        .map_err(|_| crate::WalletError::Busy)?;
     crate::wallet_recovery_package::files::lease_current(&path, &file)?;
     Ok(file)
 }
@@ -1594,13 +1595,23 @@ impl Vault {
         change: Change<'_>,
     ) -> Result<Self> {
         let mut vault = Self::open_inner(dir, id, &current, true)?;
-        if !exists(dir, "CANDIDATE")?
-            && (vault.envelope.mutation != mutation || vault.envelope.base != expected_generation)
+        vault.resume_retained_change(mutation, expected_generation, current, change)?;
+        Ok(vault)
+    }
+
+    pub(crate) fn resume_retained_change(
+        &mut self,
+        mutation: [u8; 32],
+        expected_generation: u64,
+        current: Unlock<'_>,
+        change: Change<'_>,
+    ) -> Result<()> {
+        if !exists(&self.dir, "CANDIDATE")?
+            && (self.envelope.mutation != mutation || self.envelope.base != expected_generation)
         {
             return Err(Error::Stale);
         }
-        vault.apply(mutation, expected_generation, current, change)?;
-        Ok(vault)
+        self.apply(mutation, expected_generation, current, change)
     }
     /// Resume only an exact payload mutation. The trusted typed caller owns
     /// initialization-phase and identity checks; it sees authenticated bytes
@@ -1658,7 +1669,10 @@ impl Vault {
             expected_generation,
             current,
             Change::Payload(&candidate_payload),
-        )
+        )?;
+        // The original rename may have succeeded before its directory sync
+        // reported an error. Confirm durability on exact selected replay.
+        sync_dir(&self.dir)
     }
     #[cfg(test)]
     pub(crate) fn begin_hardware_create(
@@ -2063,6 +2077,9 @@ impl Vault {
         if exists(&self.dir, "CANDIDATE")? {
             return Err(Error::Pending);
         }
+        self.selected_is_protected()
+    }
+    fn selected_is_protected(&self) -> Result<bool> {
         let raw = read(&self.dir, "CURRENT")?;
         if <[u8; 32]>::from(Sha256::digest(&raw)) != self.selected_hash {
             return Err(Error::Stale);
@@ -2071,6 +2088,25 @@ impl Vault {
     }
     pub(crate) fn payload(&self) -> &[u8] {
         &self.payload
+    }
+    #[cfg(feature = "wallet-accounts-candidate")]
+    pub(crate) fn confirm_selected_durable(&self) -> Result<()> {
+        if !self.is_protected()? {
+            return Err(Error::Authentication);
+        }
+        sync_dir(&self.dir)
+    }
+    #[cfg(feature = "wallet-accounts-candidate")]
+    pub(crate) fn derive_external_swap_record_key(&self) -> Result<Key> {
+        self.check_lock()?;
+        if !self.selected_is_protected()? {
+            return Err(Error::Authentication);
+        }
+        let mut key = Zeroizing::new([0; 32]);
+        hkdf::Hkdf::<Sha256>::new(Some(&self.envelope.id), &*self.dek)
+            .expand(b"CEC-W21-S07-EXTERNAL-SWAP-CUSTODY-v1", &mut *key)
+            .map_err(|_| Error::Authentication)?;
+        Ok(key)
     }
     fn check_lock(&self) -> Result<()> {
         crate::secret_store::private_dir(&self.dir).map_err(|_| Error::Invalid)?;

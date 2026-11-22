@@ -556,10 +556,35 @@ impl LocalNamAdapter {
         actual_native: &NativeContext,
         original: &SelectedLocalPolicy,
     ) -> EngineResult<JournalCheckpoint> {
+        Self::check_portable(portable, signed, expected, actual_native, original, false)
+    }
+    /// Authenticate the original initialization record before any attempt or
+    /// observation was persisted. Independent chain checks remain necessary.
+    pub fn validate_pre_fund_portable(
+        portable: &PortableJournal,
+        signed: &SignedTerms,
+        expected: &ExpectedTerms,
+        actual_native: &NativeContext,
+        original: &SelectedLocalPolicy,
+    ) -> EngineResult<JournalCheckpoint> {
+        Self::check_portable(portable, signed, expected, actual_native, original, true)
+    }
+    fn check_portable(
+        portable: &PortableJournal,
+        signed: &SignedTerms,
+        expected: &ExpectedTerms,
+        actual_native: &NativeContext,
+        original: &SelectedLocalPolicy,
+        pre_fund: bool,
+    ) -> EngineResult<JournalCheckpoint> {
         let intent = native_intent(&signed.offer.terms)?;
         ApprovedNativeIntent::restore(signed, expected, actual_native, &intent)?;
         original.check(&signed.offer.terms)?;
-        let bytes = portable.latest_payload()?;
+        let (checkpoint, bytes) = if pre_fund {
+            portable.initial_payload()?
+        } else {
+            portable.checked_latest()?
+        };
         let recovery: Recovery =
             serde_json::from_slice(&bytes).map_err(|_| cec_swap_core::Error::State)?;
         if recovery.version != 1
@@ -570,7 +595,20 @@ impl LocalNamAdapter {
         {
             return Err(cec_swap_core::Error::Terms);
         }
-        portable.checkpoint()
+        if pre_fund
+            && (!recovery.attempts.is_empty()
+                || recovery.funding.is_some()
+                || recovery.possibly_exposed
+                || recovery.observed_secret.is_some()
+                || recovery.native_transaction.is_some()
+                || recovery.native_escrow.is_some()
+                || recovery.native_consumption.is_some()
+                || recovery.cursor != original.anchor
+                || recovery.runtime.is_some())
+        {
+            return Err(cec_swap_core::Error::State);
+        }
+        Ok(checkpoint)
     }
     pub fn capture_history(&self) -> EngineResult<PortableJournal> {
         self.journal.capture_complete()

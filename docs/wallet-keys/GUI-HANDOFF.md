@@ -2089,3 +2089,26 @@ and spendable payout only with their respective evidence. Disable actions in
 viewing-only and unqualified contexts. Pool accrual has no extra Claim or
 Reinvest control in the selected lane.
 [Native action contract and ordinary host](W21-W27-03-BACKEND.md#s06-staking-actions).
+
+## W21–W27.03 S07 external swap accounts
+
+Show the Bitcoin regtest and local EVM account identities within the current
+protected Derived wallet. Present the exact chain scope during enrollment.
+Close the review on Lock or selection change. On successful enrollment,
+reopen the protected wallet before showing the current account view.
+Viewing and selected CEC spending exports do not carry external keys.
+
+The backup screen must ask the owner to keep the FullWallet v3 file and the
+bound external companion together, with their factors and independently
+retained expected identities. Show each account and original by its
+chain, role and checkpoint. Present missing owned material and independent
+chain, fee or native requirements as gaps. Keep the last checked inactive
+restore distinct from current custody and financial eligibility. Use the
+existing Hide Amounts policy when displaying transaction values.
+
+Keep recovery transaction controls disabled for an inactive restore. When a
+future funded route independently qualifies a new Claim or Refund, render its
+exact destination, amount, fee and deadline for a fresh approval. Preserve
+original reconciliation obligations across Lock and close. The monitor only
+runs while the wallet is open, connected and allowed to inspect the original.
+[Native custody and paired recovery contract](W21-W27-03-BACKEND.md#s07-external-swap-custody-and-recovery).

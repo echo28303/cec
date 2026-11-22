@@ -32,6 +32,8 @@ pub enum RecordPurpose {
     BackupPolicy,
     Setup,
     NetworkView,
+    ExternalSwapCustody,
+    InactiveExternalSwap,
 }
 impl RecordPurpose {
     fn label(self) -> &'static str {
@@ -51,6 +53,8 @@ impl RecordPurpose {
             Self::BackupPolicy => "backup-policy-v1",
             Self::Setup => "native-setup-v1",
             Self::NetworkView => "native-network-view-v1",
+            Self::ExternalSwapCustody => "external-swap-custody-v1",
+            Self::InactiveExternalSwap => "inactive-external-swap-v1",
         }
     }
 }

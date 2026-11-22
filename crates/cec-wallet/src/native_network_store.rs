@@ -284,6 +284,13 @@ fn digest(domain: &[u8], bytes: &[u8]) -> Id {
     h.finalize().into()
 }
 impl NetworkSnapshot {
+    pub(crate) fn external_swap_pin(&self) -> Result<Id> {
+        Ok(digest(
+            b"CEC-W21-S07-NETWORK-SELECTION-v1\0",
+            &self.encode()?,
+        ))
+    }
+
     fn new(scope: Scope, body: &[u8]) -> Result<Self> {
         if body.len() > MAX_BODY_BYTES {
             return Err(WalletError::Limit);
@@ -319,7 +326,9 @@ impl NetworkSnapshot {
         self.batch_by_id(BatchRecord::group_id(source, draft, revision))
     }
     pub(crate) fn account_batches(&self, source: Id) -> impl Iterator<Item = &BatchRecord> {
-        self.batches.iter().filter(move |batch| batch.source == source)
+        self.batches
+            .iter()
+            .filter(move |batch| batch.source == source)
     }
 
     pub(crate) fn batch_by_id(&self, id: Id) -> Option<&BatchRecord> {
@@ -499,6 +508,24 @@ pub(crate) fn allocation_receipt_digest(receipt: &cec_wallet_catalog::Receipt) -
 }
 
 impl ProtectedSetup {
+    pub(crate) fn lease_external_swap_network(&self) -> Result<(File, Id)> {
+        let data = self.load()?;
+        let initial = data.network_view_initialized.ok_or_else(refused)?;
+        let guard = acquire_lease(&self.directory, libc::LOCK_SH)?;
+        if files::exists(&self.directory.join(CANDIDATE))? {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        let path = self.directory.join(SELECTED);
+        let raw = files::read(&path, MAX_ENCODED_BYTES + OVERHEAD)?;
+        let opened = self
+            .network_view_key(&data)?
+            .open(&path, RecordPurpose::NetworkView, &raw, MAX_ENCODED_BYTES)
+            .map_err(|_| refused())?;
+        let snapshot = NetworkSnapshot::decode(&opened, data.allocation.scope, initial)?;
+        files::lease_current(&self.directory.join(LOCK), &guard)?;
+        Ok((guard, snapshot.external_swap_pin()?))
+    }
+
     /// A fixed read-only selection is available only before a saved selector
     /// exists. Never bypass an existing selection or a partial initialization.
     pub(crate) fn absent_network_view_check(&self) -> Result<Arc<dyn Fn() -> bool + Send + Sync>> {
@@ -547,8 +574,12 @@ impl ProtectedSetup {
     }
     pub(super) fn service_policy_reader(&self, data: &Payload) -> Result<ServicePolicyReader> {
         match data.network_view_initialized {
-            Some(_) => self.network_view_handle(data).map(ServicePolicyReader::Saved),
-            None => self.network_view_absence_check().map(ServicePolicyReader::Absent),
+            Some(_) => self
+                .network_view_handle(data)
+                .map(ServicePolicyReader::Saved),
+            None => self
+                .network_view_absence_check()
+                .map(ServicePolicyReader::Absent),
         }
     }
     /// Read the batch candidate of an already anchored view. The caller opens
