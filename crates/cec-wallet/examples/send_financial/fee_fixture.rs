@@ -7,6 +7,8 @@ mod activity_fixture;
 mod capacity_fixture;
 #[path = "direct_send.rs"]
 mod direct_send;
+#[path = "integrated_managed.rs"]
+mod integrated_managed;
 use cec_abci::{cli::NamProfileFiles, client_trust::GuardMode};
 use cec_api::{Code, Request};
 use cec_core::{conditional::FeeGroup, pndr_s28_capacity::DposS06Local};
@@ -1836,10 +1838,22 @@ pub(super) fn run(workers: &Workers) {
         },
     };
     let selection = PathBuf::from(std::env::args_os().nth(1).unwrap());
-    if phase == ["--phase", "w21-home-assets"] || phase == ["--phase", "w21-home-assets-cold"] {
-        return home_assets_fixture::run(&env, &selection, phase[1] == "w21-home-assets-cold");
+    if let [flag, name] = phase.as_slice() {
+        if flag == "--phase" && home_assets_fixture::accepts_phase(name) {
+            return home_assets_fixture::run(&env, &selection, name);
+        }
     }
     let setup: Value = serde_json::from_slice(&fs::read(&selection).unwrap()).unwrap();
+    let managed_schema = match fixture() {
+        Fixture::W21ManagedBalance => Some("cec-wallet-w21-w27-s16-managed-balance-selection-v1"),
+        Fixture::W21ManagedBalanceR2 => Some("cec-wallet-w21-w27-s16-managed-balance-r2-selection-v1"),
+        _ => None,
+    };
+    if let Some(schema) = managed_schema {
+        assert_eq!(phase, ["--phase", "w21-managed-balance"]);
+        assert_eq!(setup["schema"], schema);
+        return integrated_managed::run(&env, workers, &authorization);
+    }
     if fixture().is_direct_fixture() {
         let schema = match fixture() {
             Fixture::S08DirectR1 => "cec-wallet-w16-w20-s08-direct-r1-selection-v1",

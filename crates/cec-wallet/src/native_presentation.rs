@@ -148,10 +148,30 @@ impl Navigation {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HomeSuggestion {
     OpenReceive,
+    InspectProtection(super::NativeActivityKey),
+}
+
+impl HomeSuggestion {
+    pub(super) fn for_attention(attention: &VerifiedAttention) -> Option<Self> {
+        attention.items.first().map(|duty| match duty.reason {
+            AttentionReason::OriginalProtectionAssuranceElapsed => {
+                Self::InspectProtection(duty.original)
+            }
+        })
+    }
+}
+
+impl std::fmt::Debug for HomeSuggestion {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::OpenReceive => "OpenReceive",
+            Self::InspectProtection(_) => "InspectProtection([REDACTED])",
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -475,26 +495,28 @@ impl PresentationOwner {
     ) -> Result<T> {
         let selection = self.selection(token)?;
         let display = selection.asset_display(network)?;
-        let present = |context: SelectedContext, activity, verified_attention| {
-            let available = selection.balances(display.as_ref());
-            let payments = PaymentRoutes {
-                send: selection.capabilities.send_review,
-                receive: match selection.capabilities.role {
-                    CapabilityRole::SelectedOwner => {
-                        ReceivePrecondition::AuthenticatedReceivingDetailsRequired
-                    }
-                    CapabilityRole::MethodsOnly => ReceivePrecondition::NoOwningReceivingProof,
-                },
+        let present =
+            |context: SelectedContext, activity, verified_attention: VerifiedAttention| {
+                let optional_next_action = HomeSuggestion::for_attention(&verified_attention);
+                let available = selection.balances(display.as_ref());
+                let payments = PaymentRoutes {
+                    send: selection.capabilities.send_review,
+                    receive: match selection.capabilities.role {
+                        CapabilityRole::SelectedOwner => {
+                            ReceivePrecondition::AuthenticatedReceivingDetailsRequired
+                        }
+                        CapabilityRole::MethodsOnly => ReceivePrecondition::NoOwningReceivingProof,
+                    },
+                };
+                publish(Home {
+                    context,
+                    balances: available,
+                    payments,
+                    activity,
+                    verified_attention,
+                    optional_next_action,
+                })
             };
-            publish(Home {
-                context,
-                balances: available,
-                payments,
-                activity,
-                verified_attention,
-                optional_next_action: None,
-            })
-        };
         match activity {
             Some(activity) => network.publish_home_activity(
                 wallet,

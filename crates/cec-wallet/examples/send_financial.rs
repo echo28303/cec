@@ -10,6 +10,8 @@ mod fee_fixture;
 mod home_assets_fixture;
 #[path = "send_financial/logical_activity_fixture.rs"]
 mod logical_activity_fixture;
+#[path = "send_financial/integrated_protection.rs"]
+mod integrated_protection;
 #[path = "send_financial/protection_repair_fixture.rs"]
 mod protection_repair_fixture;
 #[allow(dead_code)]
@@ -462,11 +464,14 @@ struct Owner {
 fn configuration(context: AccountContext) -> NetworkConfiguration {
     let mut installed = vec![InstalledNetwork {
         id: [0x33; 32],
-        label: if fixture() == Fixture::W21ProtectionRepair {
-            "Disposable S04 signed NAM fixture".into()
-        } else {
-            "S03 isolated signed monetary fixture".into()
-        },
+        label: match fixture() {
+            Fixture::W21ProtectionRepair => "Disposable S04 signed NAM fixture",
+            Fixture::W21ManagedBalance | Fixture::W21ManagedBalanceR2 => {
+                "Disposable S16 signed managed balance fixture"
+            }
+            _ => "S03 isolated signed monetary fixture",
+        }
+        .into(),
         context,
         kind: NetworkKind::Testnet,
         enabled: true,
@@ -528,6 +533,8 @@ fn main() {
         Fixture::W21Repeat,
         Fixture::W21RepeatR2,
         Fixture::W21RepeatR3,
+        Fixture::W21ManagedBalance,
+        Fixture::W21ManagedBalanceR2,
         Fixture::W21ProtectionRepair,
     ]
     .into_iter()
@@ -538,8 +545,15 @@ fn main() {
     let phase = std::env::args().skip(2).collect::<Vec<_>>();
     let protection_repair = kind == Fixture::W21ProtectionRepair;
     let resume_protection = phase == ["--phase", "w21-protection-resume-v6"];
-    assert_eq!(protection_repair, resume_protection || phase == ["--phase", "w21-protection-repair"]);
-    if phase == ["--phase", "w21-home-assets"] || phase == ["--phase", "w21-home-assets-cold"] {
+    let integrated_protection = phase == ["--phase", "w21-integrated-protection"];
+    assert_eq!(
+        protection_repair,
+        integrated_protection || resume_protection || phase == ["--phase", "w21-protection-repair"]
+    );
+    if matches!(
+        phase.as_slice(),
+        [flag, name] if flag == "--phase" && home_assets_fixture::accepts_phase(name)
+    ) {
         assert_eq!(kind, Fixture::W21RepeatR3);
         home_assets_fixture::check_disposable_root();
         return fee_fixture::run(&workers);
@@ -584,6 +598,9 @@ fn main() {
         hex::encode(sha(&signed)),
         selected["signed_fixture"]["sha256_hex"]
     );
+    if integrated_protection {
+        return integrated_protection::run(&config, &selected, &workers, &helper);
+    }
     if resume_protection {
         return protection_repair_fixture::resume_v6(&config, &selected, &workers, &helper);
     }

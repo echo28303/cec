@@ -91,6 +91,8 @@ pub struct ProtectionObservation {
     pub native_cut: ProtectionCheck,
     pub recovery: ProtectionCheck,
     pub retention: ProtectionCheck,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assurance_until_unix: Option<u64>,
     pub capacity: ProtectionCheck,
     pub repair: ProtectionRepair,
     pub notice: Option<ProtectionNotice>,
@@ -117,6 +119,28 @@ impl ProtectionObservation {
                 self.retention,
                 self.capacity,
             ] == [Verified; 4];
+        if self.reason == ProtectionReason::SelectedAssuranceTermElapsed {
+            if !(self.status == NeedsAttention
+                && self.initial_protection_verified
+                && self.retention == Unverified
+                && self.recovery == Unverified
+                && self.capacity == Unverified
+                && self.native_cut == Verified
+                && self
+                    .checked_at_unix
+                    .zip(self.assurance_until_unix)
+                    .is_some_and(|(at, until)| until > 0 && at >= until)
+                && self.checked_native_generation.is_some()
+                && self.checked_public_height.is_some()
+                && self.required_copies == 2
+                && self.copy_states == [ProtectionCopyState::Unverified; 2]
+                && self.repair == ProtectionRepair::Ineligible)
+            {
+                return false;
+            }
+        } else if self.assurance_until_unix.is_some() {
+            return false;
+        }
         let positive = match self.status {
             Protected => {
                 self.reason == ProtectionReason::Verified
@@ -178,6 +202,7 @@ impl ProtectionObservation {
             native_cut: ProtectionCheck::Unverified,
             recovery: ProtectionCheck::Unverified,
             retention: ProtectionCheck::Unverified,
+            assurance_until_unix: None,
             capacity: ProtectionCheck::Unverified,
             repair: ProtectionRepair::Ineligible,
             notice: None,
@@ -206,6 +231,7 @@ pub enum ProtectionReason {
     NoObligation,
     RouteUnavailable,
     RetentionInsufficient,
+    SelectedAssuranceTermElapsed,
     CapacityInsufficient,
     NativeContinuityUnavailable,
     RecoveryUnavailable,
@@ -300,6 +326,7 @@ mod native {
         published_notice: Option<(ProtectionPhase, ProtectionNotice, ProtectionReason)>,
         history: ProtectionHistory,
         attention: Option<Arc<()>>,
+        observation_started: Option<Instant>,
     }
 
     #[derive(Default)]
@@ -339,6 +366,8 @@ mod native {
         pub(crate) context: AccountContext,
         pub(crate) client: Id,
         pub(crate) chain_epoch: Option<u64>,
+        pub(crate) native_head: Id,
+        pub(crate) public_height: u64,
         active: Weak<()>,
         sampled: Instant,
     }
@@ -441,6 +470,7 @@ mod native {
                 published_notice: None,
                 history: ProtectionHistory::default(),
                 attention: None,
+                observation_started: None,
             })
         }
 
@@ -549,7 +579,13 @@ mod native {
             query.eligible = false;
             query.attention = None;
             let chain_epoch = wallet.authority.chain_epoch().ok();
-            let sampled = Instant::now();
+            let keyring = wallet.selected(session)?.financial_keyring();
+            let native_head = (phase == ProtectionPhase::Observe)
+                .then(|| cec_abci::joint_head::retained_selection_identity(&keyring).ok())
+                .flatten();
+            if action == ProtectionAction::StartObserve {
+                query.observation_started = Some(Instant::now());
+            }
             let response =
                 query
                     .client
@@ -623,30 +659,40 @@ mod native {
                         query.eligible =
                             next_action == NativeProtectionNextAction::RepairEnrolledCopy;
                         // The owner returns this definite failure only after
-                        // finding the original outbox and its elapsed local
-                        // retention deadline. Quiet or unverified failures
+                        // authenticating the original cut and its elapsed
+                        // selected assurance term. Quiet or unverified failures
                         // cannot mint Home evidence.
-                        let home_attention = (phase == ProtectionPhase::Observe
+                        let evidence_cut = native_head
+                            .zip(observation.checked_public_height)
+                            .zip(query.observation_started);
+                        let home_attention = if phase == ProtectionPhase::Observe
                             && observation.status == ProtectionStatus::NeedsAttention
-                            && observation.reason == ProtectionReason::RetentionInsufficient
-                            && observation.retention == ProtectionCheck::Failed
-                            && observation.required_copies > 0
-                            && chain_epoch == wallet.authority.chain_epoch().ok())
-                            .then(|| {
-                                let active = Arc::new(());
-                                let evidence = ProtectionAttention {
-                                    request: request.clone(),
-                                    token: query.token.clone(),
-                                    account: query.account,
-                                    context: query.context,
-                                    client: client_id,
-                                    chain_epoch,
-                                    active: Arc::downgrade(&active),
-                                    sampled,
-                                };
-                                query.attention = Some(active);
-                                evidence
-                            });
+                            && observation.reason == ProtectionReason::SelectedAssuranceTermElapsed
+                            && chain_epoch.is_some()
+                            && chain_epoch == wallet.authority.chain_epoch().ok()
+                            && let Some(((native_head, public_height), sampled)) = evidence_cut
+                            && sampled.elapsed() < CURRENT_PROTECTION_OBSERVATION_AGE
+                            && cec_abci::joint_head::check_retained_selection(&keyring, native_head)
+                                .is_ok()
+                        {
+                            let active = Arc::new(());
+                            let evidence = ProtectionAttention {
+                                request: request.clone(),
+                                token: query.token.clone(),
+                                account: query.account,
+                                context: query.context,
+                                client: client_id,
+                                chain_epoch,
+                                native_head,
+                                public_height,
+                                active: Arc::downgrade(&active),
+                                sampled,
+                            };
+                            query.attention = Some(active);
+                            Some(evidence)
+                        } else {
+                            None
+                        };
                         NativeProtectionProgress::Complete(Box::new(NativeProtectionDisplay {
                             account: query.account,
                             context: NativeProtectionContext {
@@ -730,6 +776,7 @@ mod tests {
             native_cut: ProtectionCheck::Verified,
             recovery: ProtectionCheck::Verified,
             retention: ProtectionCheck::Verified,
+            assurance_until_unix: None,
             capacity: ProtectionCheck::Verified,
             repair: ProtectionRepair::NotNeeded,
             notice: None,

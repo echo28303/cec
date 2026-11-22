@@ -47,6 +47,8 @@ pub enum Fixture {
     W21Repeat,
     W21RepeatR2,
     W21RepeatR3,
+    W21ManagedBalance,
+    W21ManagedBalanceR2,
     W21ProtectionRepair,
 }
 impl Fixture {
@@ -72,12 +74,17 @@ impl Fixture {
             Self::W21Repeat => cec_core::pndr_dpos_s06_binding::REPEAT_ROOT,
             Self::W21RepeatR2 => cec_core::pndr_dpos_s06_binding::REPEAT_R2_ROOT,
             Self::W21RepeatR3 => cec_core::pndr_dpos_s06_binding::REPEAT_R3_ROOT,
+            Self::W21ManagedBalance => cec_core::pndr_dpos_s06_binding::MANAGED_BALANCE_ROOT,
+            Self::W21ManagedBalanceR2 => cec_core::pndr_dpos_s06_binding::MANAGED_BALANCE_R2_ROOT,
             Self::W21ProtectionRepair => cec_core::pndr_s28_grant::WALLET_W21_W27_S04_ROOT,
         })
     }
 
     pub fn is_dpos_financial_fixture(self) -> bool {
-        self.is_fee_fixture() || self.is_lifecycle_fixture() || self.is_direct_fixture()
+        self.is_fee_fixture()
+            || self.is_lifecycle_fixture()
+            || self.is_direct_fixture()
+            || matches!(self, Self::W21ManagedBalance | Self::W21ManagedBalanceR2)
     }
 
     pub fn is_direct_fixture(self) -> bool {

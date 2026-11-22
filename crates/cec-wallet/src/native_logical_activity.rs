@@ -1669,12 +1669,15 @@ impl NativeNetwork {
                     let attention = match protection {
                         Some(protection) => {
                             require(
-                                !owner.retained
+                                current
+                                    && !owner.retained
                                     && !wallet.runtime_is_finished()
                                     && protection.is_latest_reply()
                                     && protection.account == data.source.account
                                     && protection.context == data.source.context
                                     && protection.client == data.client
+                                    && protection.native_head == owner.selection
+                                    && protection.public_height == owner.cut.height
                                     && protection.chain_epoch == authority.chain_epoch().ok(),
                             )?;
                             let mut original = hex::decode(&protection.request.original_command_id)
@@ -1683,7 +1686,7 @@ impl NativeNetwork {
                                 &hex::decode(&protection.request.original_request_sha256_hex)
                                     .map_err(refused)?,
                             );
-                            VerifiedAttention::original_protection_expired(row_key(
+                            VerifiedAttention::original_protection_assurance_elapsed(row_key(
                                 data.source.account,
                                 b"outgoing",
                                 &original,
@@ -1820,6 +1823,27 @@ impl NativeNetwork {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn home_suggestion_limit_preserves_all_verified_duties() {
+        use crate::native_network::presentation::{
+            AttentionReason, HomeSuggestion, VerifiedAttention, VerifiedAttentionItem,
+        };
+
+        let first = NativeActivityKey([1; 32]);
+        let second = NativeActivityKey([2; 32]);
+        let mut attention = VerifiedAttention::original_protection_assurance_elapsed(first);
+        attention.items.push(VerifiedAttentionItem {
+            original: second,
+            reason: AttentionReason::OriginalProtectionAssuranceElapsed,
+        });
+        assert_eq!(
+            HomeSuggestion::for_attention(&attention),
+            Some(HomeSuggestion::InspectProtection(first))
+        );
+        assert_eq!(attention.items.len(), 2);
+        assert!(attention.items[0].original == first && attention.items[1].original == second);
+    }
+
     use super::*;
 
     fn row(order: u8, local: Option<u64>, height: Option<u64>) -> NativeLogicalActivityDetail {

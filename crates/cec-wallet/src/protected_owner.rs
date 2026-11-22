@@ -2918,6 +2918,16 @@ impl SelectedOwner {
         })
     }
     fn check_saved_recovery(&self) -> Result<()> {
+        self.with_checked_saved_recovery(|_, _| Ok(()))
+    }
+
+    fn with_checked_saved_recovery<T>(
+        &self,
+        checked: impl FnOnce(
+            &SavedSelection,
+            &crate::pndr_recovery_kit::ProtectedKitInputs,
+        ) -> Result<T>,
+    ) -> Result<T> {
         let selection: SavedSelection = serde_json::from_slice(
             &self.read(&self.directory.join("saved-recovery-selection"), 8192)?,
         )
@@ -2929,17 +2939,16 @@ impl SelectedOwner {
             required_until: selection.until,
             transport: crate::pndr_recovery_kit::TransportMode::Off,
         };
-        self.with_kit_custody(&trust, |custody| {
-            crate::pndr_recovery_kit::SoftwareRecoveryKitV1::check_protected(
+        let inputs = self.with_kit_custody(&trust, |custody| {
+            crate::pndr_recovery_kit::SoftwareRecoveryKitV1::materialize_protected(
                 custody,
                 &crate::pndr_recovery_kit::ArchiveWorkerPin {
-                    path: selection.worker,
+                    path: selection.worker.clone(),
                     sha256: selection.worker_sha,
                 },
                 &selection.kit,
                 &selection.card,
             )
-            .map(|_| ())
         })?;
         for name in [
             "protection-context",
@@ -2957,7 +2966,7 @@ impl SelectedOwner {
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        Ok(())
+        checked(&selection, &inputs)
     }
     /// Explicit acquisition of the selected original receive identity. No
     /// initialization, staged-record repair, service call or signing occurs.
@@ -3421,14 +3430,38 @@ impl SelectedOwner {
         deadline: Instant,
         authority: std::sync::Arc<crate::interactive_authority::InteractiveAuthority>,
     ) -> crate::pndr_owner_runtime::Result<crate::pndr_owner_runtime::OwnerRuntimeHandle> {
-        (if self.restored.is_some() {
-            self.restored_check_ready()
+        let assurance = if self.restored.is_some() {
+            self.restored_check_ready().map(|()| None)
         } else {
-            self.check_saved_recovery()
-        })
+            self.with_checked_saved_recovery(|selection, inputs| {
+                use crate::pndr_recovery_kit::KitFileRole;
+                if !matches!(
+                    config.services.archive_codec,
+                    crate::pndr_owner_runtime::ArchiveCodecSettings::S28LocalV1
+                ) || config.services.replacement_bootstrap.is_some()
+                    || !inputs.report.roles.contains(&KitFileRole::ServiceRecovery)
+                {
+                    return Ok(None);
+                }
+                let digest = |role: KitFileRole| {
+                    setup::read(&inputs.path().join(role.file_name()), 16_384)
+                        .ok()
+                        .map(|bytes| Sha256::digest(bytes.as_slice()).into())
+                };
+                Ok(digest(KitFileRole::Enrollment)
+                    .zip(digest(KitFileRole::ServiceRecovery))
+                    .map(|(own_receive_enrollment, service_kit)| {
+                        crate::pndr_owner_services::EnrolledProtectionAssurance {
+                            until: selection.until,
+                            own_receive_enrollment,
+                            service_kit,
+                        }
+                    }))
+            })
+        }
         .map_err(|_| crate::pndr_owner_runtime::Error::PrivateState)?;
-        crate::pndr_owner_runtime::OwnerRuntimeHandle::start_protected(
-            config, self, deadline, authority,
+        crate::pndr_owner_runtime::OwnerRuntimeHandle::start_protected_with_assurance(
+            config, self, deadline, authority, assurance,
         )
     }
     #[cfg(feature = "pndr-local-network-candidate")]

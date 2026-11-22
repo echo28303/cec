@@ -147,7 +147,7 @@ impl fmt::Debug for VerifiedAttentionItem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttentionReason {
-    OriginalProtectionRetentionExpired,
+    OriginalProtectionAssuranceElapsed,
 }
 
 impl VerifiedAttention {
@@ -158,14 +158,14 @@ impl VerifiedAttention {
         }
     }
 
-    pub(in crate::native_network) fn original_protection_expired(
+    pub(in crate::native_network) fn original_protection_assurance_elapsed(
         original: NativeActivityKey,
     ) -> Self {
         Self {
             coverage: AttentionCoverage::SelectedOriginalProtectionOnly,
             items: vec![VerifiedAttentionItem {
                 original,
-                reason: AttentionReason::OriginalProtectionRetentionExpired,
+                reason: AttentionReason::OriginalProtectionAssuranceElapsed,
             }],
         }
     }

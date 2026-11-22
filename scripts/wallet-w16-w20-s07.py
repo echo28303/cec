@@ -242,7 +242,7 @@ def prepare(lab, controller, selection, selected, label):
 
 
 def run(lab, controller, selection, selected, *, phase, label, startup_budget, monetary_gate,
-        live_height):
+        live_height, expected_ordinary_admissions):
     executable = prepare(lab, controller, selection, selected, label)
     driver = NATIVE / "bin/cec-lab-driver.py"
     lab = controller.load("w16_w20_frozen_cec_lab", driver)
@@ -289,7 +289,8 @@ def run(lab, controller, selection, selected, *, phase, label, startup_budget, m
             after = history.monetary_counts()
             controller.save(lab, ROOT / "monetary-counters-after.json", after)
         if monetary_gate:
-            lab.require(after == expected_counters(1), f"{label}_FINAL_MONETARY_COUNTERS")
+            lab.require(after == expected_counters(expected_ordinary_admissions),
+                        f"{label}_FINAL_MONETARY_COUNTERS")
     finally:
         try:
             handovers.stop()
@@ -298,7 +299,7 @@ def run(lab, controller, selection, selected, *, phase, label, startup_budget, m
 
 
 def launch(selections, service_scope, *, label, phase, startup_budget,
-           predecessor_checks, monetary_gate=False, live_height=None):
+           predecessor_checks, monetary_gate=False, live_height=None, expected_ordinary_admissions=1):
     global ROOT, NATIVE, HISTORY, BINDING_SCHEMA
     os.umask(0o077)
     os.environ["CEC_LAB_REPOSITORY"] = str(SOURCE)
@@ -325,7 +326,8 @@ def launch(selections, service_scope, *, label, phase, startup_budget,
         )
         try:
             run(lab, controller, selection, selected, phase=phase, label=label,
-                startup_budget=startup_budget, monetary_gate=monetary_gate, live_height=live_height)
+                startup_budget=startup_budget, monetary_gate=monetary_gate, live_height=live_height,
+                expected_ordinary_admissions=expected_ordinary_admissions)
         finally:
             if (ROOT / "funding-origin").is_file():
                 helpers.retain_services(ROOT, ROOT, service_scope)

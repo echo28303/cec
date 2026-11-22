@@ -1,4 +1,8 @@
-# W03–W10 native backend handoff
+# Native wallet backend handoff
+
+The [S16 Tauri host boundary](#w21w2703-s16-tauri-host-boundary) ties the
+selected payment-first Linux caller to the previous native owner contracts
+and [feature/decision evidence](W21-W27-03-EVIDENCE.md).
 
 Current B04 progress, 2026-11-14 UTC: **FULL SELECTED local financial/recovery
 backend PASS**, F47/authenticated H48 and actual 0062 close. This normal Rust
@@ -2318,5 +2322,58 @@ receiving owner for receiving details. Follow changes are visibility edits.
 Activity under Main, Staking and dedicated Swaps under Features, and Settings
 and Help even without a private session. An operator host can expose its
 deliberately enabled and qualified Node or Validator routes separately. Drafts
-are part of Send. The S15 handoff supplies the native data and lifecycle
-contract for W27.01 through W27.04. W27.05 stays open.
+are part of Send. The S15 host supplies native presentation data for W27.01–.03. Later
+W27.04 A establishes the Send and Receive workspace routing below.
+
+## W21–W27.03 S16 Tauri host boundary
+
+The Linux native host owns the protected wallet, interactive session, Catalog
+allocation, installed network, owner connections, and opaque read/review
+handles. Attach one `PresentationOwner` to the selected scope. Expose only
+specific presentation results and deliberate user actions across the process
+boundary. Copy callback data while the native publication gate is held and
+keep callbacks short. Native authorization, wallet credentials, recovery and
+opening material, app private keys, journal and transport authority,
+arbitrary paths and raw runtime commands stay outside the webview.
+Keep recipient roots and private annotations out of compact Home and asset
+previews and default history exports. The exact Review and explicitly
+scoped Activity detail use their own allowlists and current owner checks.
+
+On Lock, Close, an account/network switch, CURRENT revocation or changed
+privacy scope, discard affected private data and retire stale approvals.
+A detail change retires the previous presentation token. On app disable,
+Lock, Close or an account/network switch, close the affected app listener.
+Use a native generation to discard late results already in flight.
+Protected data stays hidden while reacquiring after a change, including
+A→B→A. Keep an existing draft and any approved original in their own
+native stores. An expired, stale, methods-only or unsupported route renders
+its exact reason and coverage. Preserve unknown values and skip clipboard
+publication when masked. Keep exact financial quantities in the separate
+explicit Review.
+
+| Surface | Typed native owner and display | Authorized input and action |
+| --- | --- | --- |
+| Home | `PresentationOwner::publish_home`. Render selected labels and context, checked balance source and cut, known available atomic quantities, compact Activity with independent coverage, verified duties with their own coverage, and at most one optional suggestion. | Native selection, then explicit owner acquisition. Home can open Send, Receive or relevant original detail. Passive presentation starts no services, transactions, proofs, repair or renewal. |
+| Wallets/Assets and detail | `publish_wallets_assets` shows scoped CEC, held and followed IDs, exact precision, ordinary held/reserved/available, separate restrictions and independently sourced detail. Show Last Verified and discovery coverage. A methods-only session may show authorized identity and reasons. | Use Catalog/setup/import/restore owners for deliberate management. Follow changes affect visibility. Viewing data requires the scoped viewing owner, and spending requires the separately authenticated spending owner. |
+| Activity and original detail | `acquire_logical_activity` or `acquire_retained_activity` then `publish_logical_activity_page` and `publish_logical_activity_detail`. Render the bounded operation-first view and exact allowed fields. Verified receipt, fee and protection remain separate. | Queries and original selection are passive. Private annotation actions follow native CAS. An uncertain request retains its original ID and outcome. A repeat requires completed eligible history, current receiving policy and native draft scope. |
+| Export/receipts | `preview_history_export`, `preview_plain_receipt` or `preview_retained_cec_view_receipt` show the selected scope, path, digest, length and warning. Supply evidence strength and coverage to the owner. | Use a trusted save picker and deliberate review. Keep the opaque action and `authorize_sensitive` grant native for `save_activity_export`. Cancel by dropping the candidate. Treat default history as sensitive local data with selected-output proof available only through the separately qualified CEC-VIEW route. |
+| Retention/protection | `collect_original_protection` belongs to the selected enrolled original and supplies checked status to `ActivityPresentation::with_protection`. Render elapsed selected assurance with the original, verified cut and bounded census. Keep current copies, provider retention, recovery and capacity unknown when unverified. | Details can consume the already acquired native result. Provider observation and qualified same-original repair use their independent owner action route and required authority. |
+| Send/Drafts and Review | `NativeNetwork::working_draft`, `plan_saved_send`, `review_send`, `publish_send_review`. Render draft and its app source or native provenance. Exact Review shows current recipient, full asset ID, amount, CEC fee, message audience and binding conditions. | W27.04 A keeps Drafts inside Send with Add recipient/Add asset for qualified batches. A deliberate current `approve_send` retains one distinct original before any delivery. Original progress and reconciliation belong in Activity. |
+| Receive and Requests | `NativeWallet::acquire_receiving` or `acquire_receiving_read_only` and `ReceivingDetails::publish` supply authorized receiving facts and exact acquisition status. | Show authenticated details first. Use the scoped `CreateFixedRequest` command and exact native approval for optional creation within Receive. The renderer receives only the selected approved receiving data. [Signed request caller](#w11w15-s08-signed-request-caller) |
+| Connected Apps | `local_app_grants` reports the visible scopes and state. The native app source display follows its unapproved draft across a lost response or revocation. | Settings uses deliberate enrollment/revocation with fresh exact owner authentication. Keep the local endpoint default-off. Its protocol accepts authenticated bounded read/status and unapproved draft requests. |
+| Staking | `publish_staking` shows qualified exact pool/position facts and unsupported scope. | Selected native Deposit/Exit/Unstake all use per-original exact review. Keep signed inclusion and realization independent. Mature redemption remains outside demonstrated S06 scope. |
+| Swaps | Native signed quote and passive timeline owners expose qualified fixed Terms, separate chain evidence, deadlines and owed original state. | Find/import and every Fund/Claim/Refund or explicit owning reconciliation use their native route. Public sources and broad release routes are unavailable. Maintain access to owed original state when new choices are unavailable. |
+| Node/Validator | `native_local_node::availability`, owners for registry, health and separate signer observations. Ordinary non-signing node is unavailable. | Only a deliberately selected qualified operator role can offer its exact guarded lifecycle. S12 Metadata edit and critical local Stop have their local scope. Registration, commission, active signer recovery and remote critical administration are unavailable. |
+| Settings and Help | Always accessible. Show local policy and capability status the current session can disclose. | Credential recovery, account management and optional owners keep their existing routes. W27.05 feature layout and W27.06 system/recovery layout still require selected product decisions. |
+
+Linux is the first adapter scope. Windows and macOS owners must qualify
+protected file publication and custody, IPC peer authentication, endpoint
+teardown, process/child cleanup, and Lock behavior before advertising
+equivalent native capability. Mobile owners must select and qualify
+lifecycle, storage/custody and permitted routes for their platforms. Desktop
+and mobile validation covers keyboard/focus, screen readers, small views,
+offline/locked flow and error/reopen handling. A Tauri implementation and
+these platform and accessibility runs are `NOT_RUN` in S16.
+
+[Selected feature, profile and decision evidence](W21-W27-03-EVIDENCE.md) ·
+[Ordinary native caller](W21-W27-03-BACKEND.md#s16-integrated-normal-host)

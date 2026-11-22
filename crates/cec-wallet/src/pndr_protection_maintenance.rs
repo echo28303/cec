@@ -6,15 +6,15 @@ use super::*;
 use crate::{
     interactive_authority::InteractiveAuthority,
     native_protection::{
-        CURRENT_PROTECTION_OBSERVATION_AGE as CURRENT_OBSERVATION_AGE,
-        ProtectionAction, ProtectionCheck, ProtectionCopyState, ProtectionNotice,
-        ProtectionObservation, ProtectionPhase, ProtectionReason, ProtectionRepair,
-        ProtectionRepairOutcome, ProtectionRequest, ProtectionResponse, ProtectionState,
-        ProtectionStatus,
+        CURRENT_PROTECTION_OBSERVATION_AGE as CURRENT_OBSERVATION_AGE, ProtectionAction,
+        ProtectionCheck, ProtectionCopyState, ProtectionNotice, ProtectionObservation,
+        ProtectionPhase, ProtectionReason, ProtectionRepair, ProtectionRepairOutcome,
+        ProtectionRequest, ProtectionResponse, ProtectionState, ProtectionStatus,
     },
-    pndr_owner_services::ProtectionDiagnostics,
+    pndr_owner_services::{ProtectionDiagnostics, ProtectionSnapshot},
     pndr_send_protection::{CheckedCopy, Error as EvidenceError},
 };
+use cec_abci::client_trust::{ClientClock, SystemClock};
 use zeroize::Zeroizing;
 
 pub(super) struct Slot {
@@ -33,6 +33,13 @@ pub(super) struct Slot {
 enum WorkState {
     Ready(Box<Work>),
     InFlight(JobTicket),
+    RetentionElapsed {
+        observation: Box<ProtectionObservation>,
+        snapshot: ProtectionSnapshot,
+        command: Id,
+        assurance_until: u64,
+        checked: Instant,
+    },
     Complete {
         observation: Box<ProtectionObservation>,
         cut: Option<ProtectionDiagnostics>,
@@ -77,6 +84,15 @@ impl RepairIdentity {
             allocation: copy.allocation,
         }
     }
+}
+
+fn retention_time() -> Result<u64> {
+    SystemClock
+        .now()
+        .ok()
+        .and_then(|time| u64::try_from(time.seconds).ok())
+        .filter(|&now| now > 0)
+        .ok_or(WalletError::RecoveryGuarded)
 }
 
 fn guard(
@@ -278,6 +294,7 @@ impl Slot {
             native_cut: ProtectionCheck::Unverified,
             recovery: ProtectionCheck::Unverified,
             retention: ProtectionCheck::Unverified,
+            assurance_until_unix: None,
             capacity: ProtectionCheck::Unverified,
             repair: ProtectionRepair::Ineligible,
             notice: None,
@@ -321,6 +338,25 @@ impl Slot {
         let _lease = self.lease()?;
         let state = match &self.state {
             WorkState::Ready(_) | WorkState::InFlight(_) => ProtectionState::Pending,
+            WorkState::RetentionElapsed {
+                observation,
+                snapshot,
+                command,
+                assurance_until,
+                checked,
+            } => {
+                let fresh = checked.elapsed() < CURRENT_OBSERVATION_AGE
+                    && snapshot.check_current(wallet, *command).is_ok()
+                    && retention_time().is_ok_and(|now| {
+                        now >= *assurance_until
+                            && observation.checked_at_unix.is_some_and(|at| now >= at)
+                    });
+                ProtectionState::Complete(if fresh {
+                    observation.clone()
+                } else {
+                    Box::new(self.unavailable(ProtectionReason::NativeContinuityUnavailable))
+                })
+            }
             WorkState::Complete {
                 observation,
                 cut,
@@ -357,7 +393,10 @@ impl Slot {
     }
 
     pub(super) fn active(&self) -> bool {
-        !matches!(self.state, WorkState::Complete { .. })
+        !matches!(
+            self.state,
+            WorkState::Complete { .. } | WorkState::RetentionElapsed { .. }
+        )
     }
 
     fn take_work(&mut self) -> Option<(JobTicket, Box<Work>)> {
@@ -507,28 +546,47 @@ impl PndrOwnerBackend {
                 generation: 0,
             }),
         };
-        if self.wallet.store.pndr_outbox(&command)?.is_none() {
+        let sampled = Instant::now();
+        let has_outbox = self.wallet.store.pndr_outbox(&command)?.is_some();
+        let elapsed = if has_outbox && slot.initial && slot.chain.is_some() {
+            self.services
+                .original_protection_assurance_until()
+                .ok()
+                .zip(retention_time().ok())
+                .filter(|(assurance_until, at)| at >= assurance_until)
+        } else {
+            None
+        };
+        if !has_outbox {
             let mut observation = slot.unavailable(ProtectionReason::NoObligation);
             observation.status = ProtectionStatus::NotApplicable;
             observation.required_copies = 0;
             slot.complete(observation, None, None);
+        } else if let Some((assurance_until, at)) = elapsed {
+            // The selected original assurance has elapsed at the checked
+            // native cut. No current provider copy or term was challenged.
+            let snapshot = ProtectionSnapshot::capture(&mut self.wallet, command)?;
+            let mut observation = slot.unavailable(ProtectionReason::SelectedAssuranceTermElapsed);
+            observation.status = ProtectionStatus::NeedsAttention;
+            observation.assurance_until_unix = Some(assurance_until);
+            observation.native_cut = ProtectionCheck::Verified;
+            observation.checked_at_unix = Some(at);
+            observation.checked_native_generation = Some(snapshot.generation());
+            observation.checked_public_height = Some(slot.height);
+            slot.state = WorkState::RetentionElapsed {
+                observation: Box::new(observation),
+                snapshot,
+                command,
+                assurance_until,
+                checked: sampled,
+            };
         } else if let Ok(cut) = self
             .services
             .prepare_protection_diagnostics(&mut self.wallet, command)
         {
             slot.state = slot.work(self.services.clone(), cut, None, None);
         } else {
-            let reason = match self.services.trusted_now() {
-                Ok(now) if now >= self.services.config.required_until => {
-                    ProtectionReason::RetentionInsufficient
-                }
-                _ => ProtectionReason::RecoveryUnavailable,
-            };
-            let mut observation = slot.unavailable(reason);
-            if reason == ProtectionReason::RetentionInsufficient {
-                observation.status = ProtectionStatus::NeedsAttention;
-                observation.retention = ProtectionCheck::Failed;
-            }
+            let observation = slot.unavailable(ProtectionReason::RecoveryUnavailable);
             slot.complete(observation, None, None);
         }
         self.protection_slot = Some(slot);

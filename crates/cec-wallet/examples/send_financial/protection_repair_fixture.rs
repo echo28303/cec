@@ -88,7 +88,7 @@ fn collect(
     }
 }
 
-fn observe<'a>(
+pub(super) fn observe<'a>(
     owner: &Owner,
     client: &'a RuntimeClient,
     route: &'a OriginalCommandRoute,

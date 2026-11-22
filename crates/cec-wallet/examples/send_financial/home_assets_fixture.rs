@@ -1,10 +1,15 @@
 //! S15 ordinary Linux consumer. The launcher supplies isolated copies at the
 //! exact previously selected S13 paths and leaves its stopped original alone.
+#[path = "home_assets_fixture/app.rs"]
+mod app;
+#[path = "home_assets_fixture/export.rs"]
+mod export;
+
 use super::*;
 use cec_wallet::{
     native_balances::BalanceFreshness,
     native_network::{
-        CapabilityRole, NativeLogicalActivityStatus, SendPrecondition,
+        CapabilityRole, NativeActivityWindow, NativeLogicalActivityStatus, SendPrecondition,
         local_apps::{AppPermissions, LocalAppGrant},
         presentation::{
             ActivityPresentation, AssetActivityObservation, BalanceRead, BalanceReader, Home,
@@ -42,6 +47,10 @@ pub(super) fn check_disposable_root() {
     let clone = fs::metadata(copy).unwrap();
     let mounted = fs::metadata(root()).unwrap();
     assert_eq!((clone.dev(), clone.ino()), (mounted.dev(), mounted.ino()));
+}
+
+fn saved_run(name: &str) -> Value {
+    serde_json::from_slice(&fs::read(evidence().join(format!("{name}.json"))).unwrap()).unwrap()
 }
 
 fn read(path: &str) -> Value {
@@ -421,7 +430,7 @@ fn acquire(
     client: &Arc<RuntimeClient>,
     replay: &VerifiedReplay,
     cut: &OrdinaryBalanceCut,
-) -> (Home, WalletsAssets) {
+) -> (Home, WalletsAssets, NativeActivityWindow) {
     let reader = owner
         .wallet
         .open_retained_activity_owner(&owner.session, &env.genesis)
@@ -476,7 +485,7 @@ fn acquire(
         json!(assets(pages, token, owner).unwrap()),
         json!(assets_initial)
     );
-    (initial, assets_initial)
+    (initial, assets_initial, window)
 }
 
 fn selected_sibling(
@@ -602,7 +611,49 @@ fn methods_only(
     home_b
 }
 
-pub(super) fn run(env: &SetupEnvironment<'_>, selection: &Path, cold: bool) {
+fn check_external_current(pages: &PresentationOwner, token: &PresentationToken, owner: &Owner) {
+    let directory = owner.request.directory.parent().unwrap();
+    let (mut methods, session) = NativeWallet::begin_open(directory, owner.vault)
+        .unwrap()
+        .open_methods(credential())
+        .unwrap();
+    let records = methods
+        .open_personal_records(&session, credential())
+        .unwrap();
+    drop(records);
+    assert!(home(pages, token, owner, None).is_err());
+    assert!(methods.close().unwrap().is_none());
+}
+
+pub(super) fn accepts_phase(phase: &str) -> bool {
+    matches!(
+        phase,
+        "w21-home-assets"
+            | "w21-home-assets-cold"
+            | "w21-integrated-handoff"
+            | "w21-integrated-handoff-cold"
+            | "w21-integrated-revoked"
+    )
+}
+
+pub(super) fn run(env: &SetupEnvironment<'_>, selection: &Path, phase: &str) {
+    let cold = phase.ends_with("-cold");
+    let integrated = phase.starts_with("w21-integrated-handoff");
+    if phase == "w21-integrated-revoked" {
+        let warm = saved_run("warm");
+        let cold = saved_run("cold");
+        assert_ne!(warm["pid"], cold["pid"]);
+        assert_ne!(cold["pid"], json!(std::process::id()));
+        let mut owner = open_retained_owner(env);
+        let observed = app::verify_revoked(&mut owner, &cold);
+        assert!(owner.wallet.lock().unwrap().is_none());
+        put(
+            &evidence().join("revoked.json"),
+            &serde_json::to_vec_pretty(&json!({"pid": std::process::id(), "app": observed}))
+                .unwrap(),
+        );
+        return;
+    }
     let replay = signed_replay(env);
     let cut = expected_cut();
     assert_eq!(cut.verified_height, RETAINED_HEIGHT);
@@ -626,7 +677,7 @@ pub(super) fn run(env: &SetupEnvironment<'_>, selection: &Path, cold: bool) {
             .is_err()
     );
     let before = checked_originals(&owner, &client);
-    let draft = checked_draft(&owner);
+    let historical_draft = (!cold || !integrated).then(|| checked_draft(&owner));
     assert_eq!(client.financial_dispatch_counts(), (0, 0));
     let mut pages = PresentationOwner::default();
     let initial = select(&mut pages, &owner);
@@ -659,19 +710,36 @@ pub(super) fn run(env: &SetupEnvironment<'_>, selection: &Path, cold: bool) {
         &owner.session,
         &owner.account,
     );
-    assert_eq!(saved_grants.len(), 1);
-    let saved_grant = hex::encode(saved_grants[0].digest);
+    assert_eq!(saved_grants.len(), if cold && integrated { 2 } else { 1 });
+    let saved_grant = hex::encode(
+        saved_grants
+            .iter()
+            .find(|g| !g.permissions.create_draft)
+            .unwrap()
+            .digest,
+    );
     let a = select(&mut pages, &owner);
     let start = Instant::now();
-    let (page, assets_page) = acquire(&mut pages, &a, &owner, env, &client, &replay, &cut);
+    let (page, assets_page, activity_window) =
+        acquire(&mut pages, &a, &owner, env, &client, &replay, &cut);
     let read_millis = start.elapsed().as_millis();
+    let integrated_activity =
+        integrated.then(|| export::observe(&owner, &client, &activity_window, &before, cold));
     if cold {
-        let warm: Value =
-            serde_json::from_slice(&fs::read(evidence().join("warm.json")).unwrap()).unwrap();
+        let warm = saved_run("warm");
         assert_ne!(warm["pid"], json!(std::process::id()));
         assert_eq!(warm["grant"], json!(saved_grant));
-        assert_eq!(warm["draft"], draft);
+        if let Some(draft) = &historical_draft {
+            assert_eq!(&warm["draft"], draft);
+        }
         assert_eq!(warm["originals"], before);
+        if let Some(activity) = &integrated_activity {
+            assert_eq!(warm["activity"]["detail"], activity["detail"]);
+            assert_eq!(
+                hex::encode(sha(&evidence().join("selected-history.json"))),
+                warm["activity"]["export"]["sha256"]
+            );
+        }
         assert_eq!(
             warm["home"]["context"]["account"],
             json!(page.context.account)
@@ -708,7 +776,11 @@ pub(super) fn run(env: &SetupEnvironment<'_>, selection: &Path, cold: bool) {
         assert!(home(&pages, &a, &owner, None).is_err());
         let returned = select(&mut pages, &owner);
         unacquired(&pages, &returned, &owner);
-        let (again, _) = acquire(&mut pages, &returned, &owner, env, &client, &replay, &cut);
+        if integrated {
+            export::assert_preview_refused(&owner, &client, &activity_window, "stale");
+            decisions["stale_export_refused"] = json!(true);
+        }
+        let (again, _, _) = acquire(&mut pages, &returned, &owner, env, &client, &replay, &cut);
         assert_eq!(again.context.account, page.context.account);
         assert_eq!(json!(again.balances), json!(page.balances));
         decisions["a_to_b_to_a"] = json!(true);
@@ -718,7 +790,12 @@ pub(super) fn run(env: &SetupEnvironment<'_>, selection: &Path, cold: bool) {
         owner.network.set_hide_amounts(random(), true).unwrap();
         assert!(home(&pages, &returned, &owner, None).is_err());
         let hidden = select(&mut pages, &owner);
-        let _ = acquire(&mut pages, &hidden, &owner, env, &client, &replay, &cut);
+        let (_, _, hidden_window) =
+            acquire(&mut pages, &hidden, &owner, env, &client, &replay, &cut);
+        if integrated {
+            export::assert_preview_refused(&owner, &client, &hidden_window, "hidden");
+            decisions["hidden_export_refused"] = json!(true);
+        }
         decisions["nested_masked_before_publication"] = json!(true);
         owner.network.set_hide_amounts(random(), false).unwrap();
 
@@ -741,42 +818,66 @@ pub(super) fn run(env: &SetupEnvironment<'_>, selection: &Path, cold: bool) {
         )
     );
     assert_eq!(before, checked_originals(&owner, &client));
-    assert_eq!(draft, checked_draft(&owner));
+    if let Some(draft) = &historical_draft {
+        assert_eq!(*draft, checked_draft(&owner));
+    }
     assert_eq!(client.financial_dispatch_counts(), (0, 0));
-    let locked = if cold {
-        a
+    let (locked, app) = if cold {
+        let app = integrated.then(|| app::retry_and_revoke(&mut owner, &saved_run("warm")["app"]));
+        assert_eq!(before, checked_originals(&owner, &client));
+        if integrated {
+            let token = select(&mut pages, &owner);
+            assert!(home(&pages, &token, &owner, None).is_ok());
+            check_external_current(&pages, &token, &owner);
+            decisions["external_current_refused"] = json!(true);
+        }
+        (a, app)
+    } else if integrated {
+        let (token, app) = app::create(&mut owner, |owner| {
+            let token = select(&mut pages, owner);
+            let (before_lock, _, _) =
+                acquire(&mut pages, &token, owner, env, &client, &replay, &cut);
+            assert_eq!(json!(before_lock.balances), json!(page.balances));
+            token
+        });
+        (token, Some(app))
     } else {
         let token = select(&mut pages, &owner);
-        let directory = owner.request.directory.parent().unwrap();
-        let (mut methods, session) = NativeWallet::begin_open(directory, owner.vault)
-            .unwrap()
-            .open_methods(credential())
-            .unwrap();
-        let records = methods
-            .open_personal_records(&session, credential())
-            .unwrap();
-        drop(records);
-        assert!(home(&pages, &token, &owner, None).is_err());
-        assert!(methods.close().unwrap().is_none());
+        check_external_current(&pages, &token, &owner);
         decisions["external_current_refused"] = json!(true);
-        token
+        (token, None)
     };
+    assert_eq!(client.financial_dispatch_counts(), (0, 0));
     assert!(owner.wallet.lock().unwrap().is_none());
     assert!(home(&pages, &locked, &owner, None).is_err());
     assert!(assets(&pages, &locked, &owner).is_err());
     decisions["publication_after_lock_refused"] = json!(true);
-    put(&evidence().join(if cold { "cold.json" } else { "warm.json" }), &serde_json::to_vec_pretty(&json!({
-        "pid": std::process::id(), "home": page, "wallets_assets": assets_page, "draft": draft,
+    let mut report = json!({
+        "pid": std::process::id(), "home": page, "wallets_assets": assets_page, "draft": historical_draft,
         "originals": before, "grant": saved_grant, "read_millis": read_millis,
         "signed_successor": hex::encode(replay.blocks().last().unwrap().block_hash),
         "no_current_chain_observation": true, "financial_dispatch_counts": client.financial_dispatch_counts(),
         "checks": decisions,
-    })).unwrap());
-    if !cold {
+    });
+    if integrated {
+        report["app"] = json!(app);
+        report["activity"] = json!(integrated_activity);
+    }
+    put(
+        &evidence().join(if cold { "cold.json" } else { "warm.json" }),
+        &serde_json::to_vec_pretty(&report).unwrap(),
+    );
+    let next = match phase {
+        "w21-home-assets" => Some("w21-home-assets-cold"),
+        "w21-integrated-handoff" => Some("w21-integrated-handoff-cold"),
+        "w21-integrated-handoff-cold" => Some("w21-integrated-revoked"),
+        _ => None,
+    };
+    if let Some(next) = next {
         assert!(
             Command::new(std::env::current_exe().unwrap())
                 .arg(selection)
-                .args(["--phase", "w21-home-assets-cold"])
+                .args(["--phase", next])
                 .status()
                 .unwrap()
                 .success()

@@ -2061,6 +2061,7 @@ fn compose_after_genesis(
     native_response: Option<NativeResponseHook>,
     supplemental_auditor: Option<WorkerPin>,
     protected: Option<&dyn ProtectedRuntimeCustody>,
+    assurance: Option<crate::pndr_owner_services::EnrolledProtectionAssurance>,
 ) -> Result<ComposedConfiguration> {
     let receive_only_external_abort_trade = config
         .receive_only_external_abort_trade_hex
@@ -2425,6 +2426,7 @@ fn compose_after_genesis(
             .map_err(|_| Error::PrivateState)?,
         None => services,
     };
+    let services = services.with_enrolled_protection_assurance(assurance);
     let services = Arc::new(match supplemental_auditor {
         Some(auditor) => services
             .with_supplemental_archive_verifier(auditor)
@@ -2574,6 +2576,7 @@ pub(crate) fn preflight_receiving_configuration(
         None,
         supplemental_auditor,
         None,
+        None,
     )?;
     if let Some(parent) = parent {
         let selected = crate::pndr_owner_backend::selected_abort_reply_parent(
@@ -2603,7 +2606,18 @@ impl OwnerRuntimeHandle {
         deadline: Instant,
         authority: Arc<crate::interactive_authority::InteractiveAuthority>,
     ) -> Result<Self> {
-        Self::start_protected_selected(config, selected, deadline, authority, None, None)
+        Self::start_protected_with_assurance(config, selected, deadline, authority, None)
+    }
+
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub(crate) fn start_protected_with_assurance(
+        config: OwnerRuntimeConfig,
+        selected: &dyn ProtectedRuntimeCustody,
+        deadline: Instant,
+        authority: Arc<crate::interactive_authority::InteractiveAuthority>,
+        assurance: Option<crate::pndr_owner_services::EnrolledProtectionAssurance>,
+    ) -> Result<Self> {
+        Self::start_protected_selected(config, selected, deadline, authority, None, None, assurance)
     }
 
     #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -2614,7 +2628,7 @@ impl OwnerRuntimeHandle {
         authority: Arc<crate::interactive_authority::InteractiveAuthority>,
         ready: NativeReadyHook,
     ) -> Result<Self> {
-        Self::start_protected_selected(config, selected, deadline, authority, Some(ready), None)
+        Self::start_protected_selected(config, selected, deadline, authority, Some(ready), None, None)
     }
 
     #[cfg(all(
@@ -2641,7 +2655,7 @@ impl OwnerRuntimeHandle {
         {
             return Err(Error::Configuration);
         }
-        Self::start_protected_selected(config, selected, deadline, authority, ready, Some(bitcoin))
+        Self::start_protected_selected(config, selected, deadline, authority, ready, Some(bitcoin), None)
     }
 
     #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -2652,6 +2666,7 @@ impl OwnerRuntimeHandle {
         authority: Arc<crate::interactive_authority::InteractiveAuthority>,
         ready: Option<NativeReadyHook>,
         bitcoin: Option<SelectedBitcoinRuntime>,
+        assurance: Option<crate::pndr_owner_services::EnrolledProtectionAssurance>,
     ) -> Result<Self> {
         if !authority.has_configuration_check() || !selected.recovered_start_admitted() {
             return Err(Error::Configuration);
@@ -2668,6 +2683,7 @@ impl OwnerRuntimeHandle {
             Some(selected),
             Some(authority),
             bitcoin,
+            assurance,
         )
     }
     pub fn start_file(configuration: &Path) -> Result<Self> {
@@ -2847,6 +2863,7 @@ impl OwnerRuntimeHandle {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -2862,6 +2879,7 @@ impl OwnerRuntimeHandle {
         protected: Option<&dyn ProtectedRuntimeCustody>,
         authority: Option<Arc<crate::interactive_authority::InteractiveAuthority>>,
         bitcoin: Option<SelectedBitcoinRuntime>,
+        assurance: Option<crate::pndr_owner_services::EnrolledProtectionAssurance>,
     ) -> Result<Self> {
         if protected.is_some() != authority.is_some() || (bitcoin.is_some() && protected.is_none()) {
             return Err(Error::Configuration);
@@ -3286,6 +3304,7 @@ impl OwnerRuntimeHandle {
             native_response,
             supplemental_auditor,
             protected,
+            assurance,
         )
         .inspect_err(|error| {
             if genesis.ledger().descriptor().dpos_s02_candidate() {

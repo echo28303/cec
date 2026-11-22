@@ -44,7 +44,8 @@ def source_identity(builder):
 
 
 class LiveReadiness:
-    def __init__(self):
+    def __init__(self, label="S13"):
+        self.label = label
         self.waiting_since = None
 
     def __call__(self, history):
@@ -60,10 +61,10 @@ class LiveReadiness:
             if self.waiting_since is None:
                 self.waiting_since = time.monotonic()
                 state = health.get("operator_service", {}).get("native", {}).get("state", "UNKNOWN")
-                print(f"S13 readiness wait at H{height}, native state {state}", flush=True)
+                print(f"{self.label} readiness wait at H{height}, native state {state}", flush=True)
             return None
         if self.waiting_since is not None:
-            print(f"S13 readiness recovered at H{height} after "
+            print(f"{self.label} readiness recovered at H{height} after "
                   f"{time.monotonic() - self.waiting_since:.3f} s", flush=True)
             self.waiting_since = None
         return height

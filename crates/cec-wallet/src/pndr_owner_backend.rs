@@ -4231,6 +4231,9 @@ impl PndrOwnerBackend {
                 Ok(response)
             }
             TypedRuntimeCommand::Assets { selection } => {
+                if self.policy.paused {
+                    return Err(WalletError::RecoveryGuarded);
+                }
                 #[cfg(feature = "pndr-local-network-candidate")]
                 let genesis = Some(self.config.staking_genesis.ledger());
                 #[cfg(not(feature = "pndr-local-network-candidate"))]

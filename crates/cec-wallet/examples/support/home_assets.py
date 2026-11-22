@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Run the S15 ordinary Linux caller against private copies of stopped S13 custody."""
+"""Run the ordinary Linux handoff against private copies of stopped S13 custody."""
 
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import time
@@ -13,6 +14,8 @@ import time
 
 SOURCE = Path(__file__).resolve().parents[4]
 RETAINED = SOURCE / ".local/s13-r3"
+KEM = SOURCE / ".local/s14/qualification-ce47334/bin/pndr-nd1-fixture"
+KEM_SHA256 = "73fd920e48b0b2308fb8b087978e0aeea11c7c7bb6b5e3e7193f9b49c9db46e8"
 PINNED = {
     "selection.json": "d05316994b3b94c97aab9a0d25fd6982e580d6601a1763eb95165692f8e4a18e",
     "review-resume-01/selection.json": "5e64a2e42b07507f25f08e699f6883be97712e2ab5ab5cc65d697853b827373f",
@@ -96,6 +99,7 @@ def main():
     parser.add_argument("stage", type=Path, help="new private output directory")
     parser.add_argument("--binary", required=True, type=Path, help="ordinary send_financial example")
     parser.add_argument("--sha256", required=True, help="independently selected example digest")
+    parser.add_argument("--integrated", action="store_true", help="include the S16 selected export and draft")
     args = parser.parse_args()
     os.umask(0o077)
     binary = args.binary.resolve(strict=True)
@@ -103,6 +107,12 @@ def main():
     assert (stat.S_ISREG(mode.st_mode) and mode.st_uid == os.getuid()
             and mode.st_mode & 0o100 and mode.st_mode & 0o7222 == 0)
     assert digest(binary) == args.sha256
+    if args.integrated:
+        kem = KEM.resolve(strict=True)
+        mode = kem.stat()
+        assert (kem == KEM and stat.S_ISREG(mode.st_mode) and mode.st_uid == os.getuid()
+                and mode.st_mode & 0o100 and mode.st_mode & 0o7222 == 0)
+        assert digest(kem) == KEM_SHA256
     retained = RETAINED.resolve(strict=True)
     assert retained == RETAINED
     for name, expected in PINNED.items():
@@ -129,8 +139,11 @@ def main():
     before = financial_state(copy)
     assert before["exact_sha256"] == historical["exact_sha256"]
     record(stage / "financial-before.json", before)
-    record(stage / "inputs.json", {"retained": str(retained), "pinned_sha256": PINNED,
-                                   "copied": INPUTS, "binary": str(binary), "binary_sha256": args.sha256})
+    inputs = {"retained": str(retained), "pinned_sha256": PINNED, "copied": INPUTS,
+              "binary": str(binary), "binary_sha256": args.sha256}
+    if args.integrated:
+        inputs["kem_fixture"] = {"path": str(kem), "sha256": KEM_SHA256}
+    record(stage / "inputs.json", inputs)
 
     command = [
         "/usr/bin/bwrap", "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent",
@@ -138,10 +151,13 @@ def main():
         "--setenv", "CEC_S15_HOME_ASSETS_EVIDENCE", str(stage), "--ro-bind", "/", "/",
         "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
         "--bind", str(stage), str(stage), "--bind", str(copy), str(retained), "--chdir", str(SOURCE), "--",
-        "/usr/bin/strace", "-f", "-e", "trace=execve,execveat,connect,bind,listen",
+        "/usr/bin/strace", "-f", "-s", "256", "-e", "trace=execve,execveat,connect,bind,listen",
         "-o", str(stage / "syscalls.log"), str(binary), str(retained / "selection.json"),
-        "--phase", "w21-home-assets",
+        "--phase", "w21-integrated-handoff" if args.integrated else "w21-home-assets",
     ]
+    if args.integrated:
+        env_index = command.index("--clearenv") + 1
+        command[env_index:env_index] = ["--setenv", "CEC_S16_KEM_FIXTURE", str(kem)]
     record(stage / "launch.json", command)
     start = time.monotonic()
     with (stage / "stdout.log").open("x") as stdout, (stage / "stderr.log").open("x") as stderr:
@@ -151,16 +167,24 @@ def main():
     record(stage / "financial-after.json", after)
     trace = stage / "syscalls.log"
     lines = trace.read_text().splitlines() if trace.is_file() else []
-    sockets = sum(any(f"{call}(" in line for call in ("connect", "bind", "listen")) for line in lines)
+    sockets = [line for line in lines
+               if any(f"{call}(" in line for call in ("connect", "bind", "listen"))]
+    app_path = re.compile(r'sun_path="/proc/self/fd/\d+/s16-client\.sock"')
+    expected_socket_calls = sum(bool(app_path.search(line)) and "AF_UNIX" in line for line in sockets)
+    listens = sum("listen(" in line for line in sockets)
+    unexpected_sockets = len(sockets) - expected_socket_calls - listens if args.integrated else len(sockets)
     executions = [line for line in lines if "execve(" in line or "execveat(" in line]
     consumers = sum(f'execve("{binary}",' in line for line in executions)
     readers = sum('execve("/proc/self/fd/' in line and '"--genesis"' in line for line in executions)
-    unexpected = len(executions) - consumers - readers
+    kem_jobs = sum(f'execve("{KEM}",' in line for line in executions)
+    unexpected = len(executions) - consumers - readers - kem_jobs
     untouched = financial_state(retained) == historical
     signer_untouched = signer_inventory(retained) == signer_before
     record(stage / "result.json", {
         "exit_code": child.returncode, "elapsed_seconds": round(elapsed, 3),
-        "connect_bind_listen_syscalls": sockets, "consumer_processes": consumers,
+        "connect_bind_listen_syscalls": len(sockets), "consumer_processes": consumers,
+        "expected_app_path_connect_bind": expected_socket_calls, "listens": listens,
+        "unexpected_socket_calls": unexpected_sockets, "kem_fixture_processes": kem_jobs,
         "signed_history_reader_processes": readers, "unexpected_child_processes": unexpected,
         "copied_financial_inventory_unchanged": before == after,
         "historical_financial_inventory_unchanged": untouched,
@@ -169,7 +193,11 @@ def main():
     })
     assert child.returncode == 0, stage / "stderr.log"
     assert before == after and untouched and signer_untouched and trace.is_file()
-    assert sockets == unexpected == 0 and consumers == 2
+    assert unexpected_sockets == unexpected == 0
+    if args.integrated:
+        assert consumers == listens == 3 and kem_jobs == 2 and expected_socket_calls > 3
+    else:
+        assert consumers == 2 and kem_jobs == 0
     print(stage)
 
 

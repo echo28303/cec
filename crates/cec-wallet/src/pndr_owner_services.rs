@@ -882,6 +882,13 @@ fn publication_archive_budget(
     Ok((120, Some(deadline)))
 }
 
+/// Selected assurance from the authenticated original kit and card.
+pub(crate) struct EnrolledProtectionAssurance {
+    pub(crate) until: u64,
+    pub(crate) own_receive_enrollment: Id,
+    pub(crate) service_kit: Id,
+}
+
 pub(crate) struct PndrOwnerServices {
     pub(crate) config: OwnerServiceConfig,
     pub(crate) genesis: Arc<ApplicationGenesis>,
@@ -890,6 +897,7 @@ pub(crate) struct PndrOwnerServices {
     supplemental_archive_verifier: Option<WorkerPin>,
     protected: Option<ProtectedServiceState>,
     pinned_writer: Option<[u8; 40]>,
+    enrolled_protection_assurance: Option<EnrolledProtectionAssurance>,
     reader_adoption: Option<cec_core::pndr_swaps_s08_extension::VerifiedReaderAdoption>,
     receiver_evidence: Option<crate::receiver_endpoint::Evidence>,
 }
@@ -1093,7 +1101,7 @@ pub(crate) struct ProtectionSnapshot {
     context: [Id; 4],
 }
 impl ProtectionSnapshot {
-    fn capture(wallet: &mut WalletV2, command: Id) -> Result<Self> {
+    pub(crate) fn capture(wallet: &mut WalletV2, command: Id) -> Result<Self> {
         #[cfg(test)]
         let started = Instant::now();
         let (candidate, local_state, selection, generation) =
@@ -1114,6 +1122,10 @@ impl ProtectionSnapshot {
             context,
         })
     }
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     fn identity(wallet: &WalletV2) -> Result<(Id, [Id; 4])> {
         let head = wallet.store.joint_head()?;
         let context = head.expected_context();
@@ -1129,7 +1141,7 @@ impl ProtectionSnapshot {
     }
     /// Reuse only the immutable DATA inside one observation. The live writer,
     /// selected generation, wallet and context are checked at every old edge.
-    fn check_current(self, wallet: &mut WalletV2, command: Id) -> Result<()> {
+    pub(crate) fn check_current(self, wallet: &mut WalletV2, command: Id) -> Result<()> {
         wallet.store.check_native_writable()?;
         wallet.store.check_joint_selection(self.selection)?;
         let (identity, context) = Self::identity(wallet)?;
@@ -4217,6 +4229,7 @@ impl PndrOwnerServices {
             envelope,
             supplemental_archive_verifier: None,
             pinned_writer: None,
+            enrolled_protection_assurance: None,
             protected,
             reader_adoption: None,
         };
@@ -6342,6 +6355,54 @@ impl PndrOwnerServices {
             uploads,
             protected,
         })
+    }
+
+    pub(crate) fn with_enrolled_protection_assurance(
+        mut self,
+        assurance: Option<EnrolledProtectionAssurance>,
+    ) -> Self {
+        self.enrolled_protection_assurance = assurance;
+        self
+    }
+
+    /// Join the originally selected assurance to the exact still enrolled
+    /// service kit. The signed provider maximum is only an upper bound.
+    pub(crate) fn original_protection_assurance_until(&self) -> Result<u64> {
+        let assurance = self
+            .enrolled_protection_assurance
+            .as_ref()
+            .filter(|value| value.until != 0 && value.until == self.config.required_until)
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if self.record_key().is_none()
+            || self.config.replacement_bootstrap.is_some()
+            || self.receiver_evidence.is_some()
+            || local_codec_capacity(self.config.archive_codec) != Capacity::S28LocalV1
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let original = self.original()?;
+        let enrollment = self.original_enrollment()?;
+        let endpoint = &self.config.endpoint_root;
+        let kit = self.read_record(&endpoint.join("original-recovery-kit"), 16384)?;
+        let receiving = self.read_record(&self.config.receive_enrollment, 16384)?;
+        if <Id>::from(Sha256::digest(kit.as_slice())) != assurance.service_kit
+            || <Id>::from(Sha256::digest(receiving.as_slice())) != assurance.own_receive_enrollment
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let a = self.read_record(&endpoint.join("sa/config"), 16384)?;
+        let b = self.read_record(&endpoint.join("sb/config"), 16384)?;
+        let authority = cec_core::pndr_s28_grant::verify_s28_archive_authority(
+            &original.0,
+            &enrollment,
+            &kit,
+            [&a, &b],
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        if assurance.until > authority.max_funded_until {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(assurance.until)
     }
 
     pub(crate) fn prepare_protection_diagnostics(

@@ -1,5 +1,9 @@
 # W21–W27.03 native backend
 
+See the [integrated native caller](#s16-integrated-normal-host), the
+[feature and decision matrix](W21-W27-03-EVIDENCE.md), and the
+[Tauri handoff](GUI-HANDOFF.md#w21w2703-s16-tauri-host-boundary).
+
 ## S00 account capabilities
 
 The trusted Linux caller opens a protected original Derived allocation through
@@ -217,7 +221,7 @@ The normal `send_financial` example provides `w21-activity` and
 `w21-activity-cold` phases for authenticated stopped-owner readback against
 the selected isolated fixture. [Native Activity example](../../crates/cec-wallet/examples/send_financial/logical_activity_fixture.rs)
 
-## Native owners for later slices
+## Native feature owners
 
 | Slice | Current owner and boundary |
 | --- | --- |
@@ -228,15 +232,14 @@ the selected isolated fixture. [Native Activity example](../../crates/cec-wallet
 | S06 Manual staking actions | `dpos_owner` and `pndr_owner_backend` own selected local actions. A8 membership and B04 recovery/action evidence are independently scoped. Unstake all needs an exact eligible cut and separate native approval per original. |
 | S07 External swap custody | [Protected external accounts and paired recovery](#s07-external-swap-custody-and-recovery) keep the selected BTC regtest and local EVM accounts and original journals in the native owner's scope. |
 | S08 Quotes | [Native fixed swap quotes](#s08-fixed-swap-quotes) verify direct offers and support deliberate discovery from one independently enrolled disposable source. Public discovery is unavailable. |
-| S09 Swap actions | [Native swap actions and originals](#s09-native-swap-actions-and-originals) bind the selected protected account to one local Bitcoin and CEC swap owner. |
-| S09 Swap actions | `swap_owner` and [S18 integration](../swaps/s18-integration.md) own the selected local BTC/CEC lifecycle. The amended cooperative window passed and the original window fit failed. A passive host observation must avoid effectful reconciliation. |
+| S09 Swap actions | [Native swap actions and originals](#s09-native-swap-actions-and-originals) bind the selected protected account to one local Bitcoin and CEC swap owner. The [S18 integration](../swaps/s18-integration.md) preserves the amended cooperative window and the failed original window fit. Use the passive timeline for rendering. |
 | S10 Node | [Optional local node](#s10-optional-local-node) gives the native host explicit controls for a private fixture through the existing guarded lifecycle. Non-signing release availability, production resources and closed-wallet policy are separate. |
 | S11 Signer | [Independent local signer](#s11-independent-local-signer) uses the existing guard and bounded local owner. Imported signer activation is unavailable. |
 | S12 Operator | The live registry and `cec-node` health own selected local evidence. Registration, edits and critical actions require their own authority and exact approval. S00 starts no operator role. |
 | S13 Repeat | `native_activity`, protected drafts and `native_send_planning` supply prerequisites. Manual Repeat still needs an eligible completed outgoing original and a fresh unapproved draft. Recurring schedules were removed in W26.01. |
 | S14 App grants | [Scoped local apps](#s14-scoped-local-apps) use the selected protected account, explicit app grants and the ordinary draft store. The dedicated Unix endpoint is off until the host enables it. |
-| S15 Home and Wallets/Assets | `native_network`, `native_catalog`, `native_balances` and `native_assets` own selected scope and exact display data. W27.01–.03 cover navigation, payment-first Home and unified Wallets/Assets. W27.04 is unanswered. |
-| S16 Integrated host | The ordinary native host and W16–W20 financial example are the integration entry points. S16 owns later cross-feature and cold lifecycle evidence. |
+| S15 Home and Wallets/Assets | `native_network`, `native_catalog`, `native_balances` and `native_assets` own selected scope and exact display data. W27.01–.03 cover navigation, payment-first Home and unified Wallets/Assets. Later W27.04 A confirms contextual Send, Receive, Drafts and exact Review. |
+| S16 Integrated host | The [ordinary Send host](#s16-integrated-normal-host) composes the selected reads, durable export and draft boundary. The S16 report records scope, live and retained evidence and cold verification. |
 
 Historical [W11–W15 S12 evidence](https://github.com/echo28303/cec-support/blob/8ad52a378d7870a123713ed982a0a3bf97ad4f11/reports/CEC-W11-W15/S12/SUMMARY.md)
 covers selected protected Derived receiving, unapproved drafts and cold reauthentication.
@@ -1122,7 +1125,7 @@ continues through current planning and the existing separate exact Review.
 Receive continues through native authenticated receiving details. Home
 suggestions are optional, with a maximum of one. The owner-action list has its
 own verification coverage. A current S04 exact-original protection observation
-can supply a verified elapsed retention duty. It covers that original. A
+can supply a verified elapsed protection-assurance term. It covers that original. A
 stopped owner without that observation reports that the duty census is
 unavailable. Neither path escalates routine pending or unknown payments.
 
@@ -1154,3 +1157,88 @@ nested asset, restriction and history values. On any failed publication or
 lifecycle event, the host conceals its previous private copy and waits for a
 new protected selection. The native reader paths never create payment
 originals or open optional services.
+
+## S16 integrated normal host
+
+The ordinary [`send_financial` example][s16-host] is the native caller. The
+normal build uses `wallet-accounts-candidate,pndr-local-network-candidate`.
+Use the [S16 report][s16-result] for the actual binary, locks, profile,
+permit and result of each selected run.
+
+| Native host mode | Evidence owner and fixture driver |
+| --- | --- |
+| `w21-integrated-handoff`, `w21-integrated-handoff-cold`, `w21-integrated-revoked` | Checked copies of the selected stopped R3 owner, distinct cold processes and the native app endpoint. Use the [retained-owner driver][s16-retained] with `--integrated`. |
+| `w21-managed-balance` | Current authenticated chain and protected private-scan cut. Use the [managed fixture driver][s16-managed] for the independently pinned local roles. |
+| `w21-integrated-protection` | Enrolled local provider and exact original protection. Use the [protection driver][s16-protection] for the independently pinned stopped copy and selected provider roles. |
+
+1. Authenticate and open the protected wallet, native session and Catalog
+   account under the installed `NativeNetwork`. Keep selected network
+   identity and the native selection revision distinct from the chain's
+   signed network, configuration, profile and genesis. Use
+   `PresentationOwner::select` for each scope. A stale or revoked selection
+   retires its private data even when it returns to the same account.
+2. For managed balances, call `PresentationOwner::acquire_assets` on the
+   selected managed `RuntimeClient`. The asset and balance owners check the
+   current authenticated public chain against the installed genesis and the
+   exact owning private scan and accounting cut. Publication also checks
+   that source and cut. For a stopped owner, use `acquire_retained_assets`
+   with its guarded reader and independent signed replay. Render the reader,
+   cut, coverage and latest acquisition alongside the values. The display
+   calls both results `LastVerifiedAtCut`. A successful managed sample
+   establishes live acquisition and coherence at its published cut, while
+   a stopped sample describes its retained cut. Full wallet discovery and
+   later spending eligibility require their own observations.
+3. Acquire logical Activity independently with `acquire_logical_activity`
+   or `acquire_retained_activity`. Join a bounded compact window to Home
+   through `ActivityPresentation`. Detail uses the original key and
+   `publish_logical_activity_detail` under the same Activity owner. Retained
+   asset-filtered detail uses `acquire_retained_asset_activity` with its
+   own checkpoint. Financial inclusion, fee collection, private delivery,
+   current protection and recipient availability each retain their own
+   evidence and uncertainty.
+4. For original protection, use the enrolled owner through
+   `begin_original_protection`, `start_original_protection_observation`
+   and `collect_original_protection`. Pass the native result via
+   `ActivityPresentation::with_protection`. A current exact original with
+   established initial protection can yield
+   `SelectedAssuranceTermElapsed`. This means the selected protection
+   assurance elapsed at the authenticated cut. Current copies, allocation
+   retention, recovery and capacity need their own observations. Home
+   renders `OriginalProtectionAssuranceElapsed` with
+   `SelectedOriginalProtectionOnly` coverage and one optional
+   `InspectProtection` route. Keep verified duties visible independently
+   of the suggestion. Home consumes the checked observation and issues
+   no provider query, repair, fee or renewal.
+5. A deliberate export uses the existing `preview_history_export`,
+   `authorize_sensitive` and `save_activity_export` flow. Its preview pins
+   the selected original or window, format, path, exact bytes and
+   coverage. A lost response calls for checking the same attempted file
+   and authorization state. Local history carries no selected-output
+   proof and default history output excludes private annotations. Follow
+   the separate CEC-VIEW route for verifiable disclosure.
+6. The ordinary native draft slot owns an unapproved draft. Manual Repeat
+   starts from an eligible completed outgoing Activity original. Connected
+   Apps requires the owner-enabled local endpoint, its current narrow grant
+   and proof of app identity. An occupied slot keeps the preceding draft.
+   Resolve an uncertain draft write using its original request and revision.
+   The financial boundary uses a fresh `plan_send` or `plan_saved_send`,
+   `review_send` and current explicit `approve_send` for a distinct durable
+   original. Only the returned native authority may make the corresponding
+   delivery. Reconcile uncertain delivery against that original, regardless
+   of route changes or a lost reply.
+
+W27.04 A confirms the contextual Send and Receive workspaces. Use the
+ordinary single-recipient composer and qualified Add recipient/Add asset
+batching within Send, with unapproved Drafts and a separate exact Review.
+After approval, show original progress through Activity. Receive first
+acquires authenticated receiving details and offers deliberate payment
+request creation through the existing signed-request owner. Use the current
+[design record][s16-navigation] and the [GUI contract][s16-gui] for routing.
+
+[s16-host]: ../../crates/cec-wallet/examples/send_financial.rs
+[s16-retained]: ../../crates/cec-wallet/examples/support/home_assets.py
+[s16-managed]: ../../scripts/wallet-w21-w27-s16-managed.py
+[s16-protection]: ../../crates/cec-wallet/examples/support/integrated_protection.py
+[s16-result]: https://github.com/echo28303/cec-support/blob/codex/w21-w27-foundation/reports/CEC-W21-W27-03/S16/SUMMARY.md
+[s16-navigation]: https://github.com/echo28303/cec-wallet-design/blob/7c30ec5a7016a24235b0728794cb41f5425205cd/docs/decisions/W27-NAVIGATION.md#w2704--confirmed-a-contextual-sendreceive-drafts-and-separate-review
+[s16-gui]: GUI-HANDOFF.md#w21w2703-s16-tauri-host-boundary
