@@ -44,7 +44,7 @@ fn activity(
     (window, key, status)
 }
 
-fn refuse_pending(owner: &Owner, client: &Arc<RuntimeClient>, original: &str) {
+fn refuse_pending(owner: &Owner, client: &Arc<RuntimeClient>, original: &str, record: &Path) {
     let (window, key, status) = activity(owner, client, original);
     assert_ne!(status, NativeLogicalActivityStatus::Confirmed);
     assert!(matches!(
@@ -60,8 +60,8 @@ fn refuse_pending(owner: &Owner, client: &Arc<RuntimeClient>, original: &str) {
         ),
         Err(NativeRepeatError::NotEligible | NativeRepeatError::ActivityIncomplete)
     ));
-    save(
-        "s13-pending-original-refused.json",
+    save_at(
+        &record.join("s13-pending-original-refused.json"),
         &json!({
             "original": original, "observed_status": status,
             "financial_dispatch_counts": client.financial_dispatch_counts(),
@@ -317,12 +317,16 @@ pub(super) fn create_draft(
     );
 }
 
-pub(super) fn approve_draft(owner: &mut Owner, client: &Arc<RuntimeClient>, original: &Original) {
-    let evidence: Value = load("s13-repeat-draft.json");
-    let identity = NativeRepeatDraftId {
+fn repeat_identity(evidence: &Value) -> NativeRepeatDraftId {
+    NativeRepeatDraftId {
         id: serde_json::from_value(evidence["id"].clone()).unwrap(),
         revision: serde_json::from_value(evidence["revision"].clone()).unwrap(),
-    };
+    }
+}
+
+pub(super) fn approve_draft(owner: &mut Owner, client: &Arc<RuntimeClient>, original: &Original) {
+    let evidence: Value = load("s13-repeat-draft.json");
+    let identity = repeat_identity(&evidence);
     assert!(matches!(
         owner.network.repeat_payment_result(
             &owner.wallet,
@@ -401,6 +405,84 @@ pub(super) fn approve_draft(owner: &mut Owner, client: &Arc<RuntimeClient>, orig
             )
             .is_err()
     );
+    review_draft(
+        owner,
+        client,
+        original,
+        root(),
+        &evidence,
+        identity,
+        revision,
+    );
+}
+
+pub(super) fn resume_draft_review(
+    owner: &Owner,
+    client: &Arc<RuntimeClient>,
+    original: &Original,
+    record: &Path,
+) {
+    let evidence: Value = load("s13-repeat-draft.json");
+    assert_eq!(evidence["original"], original.id);
+    let identity = repeat_identity(&evidence);
+    assert!(
+        owner
+            .network
+            .repeat_payment_result(&owner.wallet, &owner.session, &owner.account, &identity,)
+            .unwrap()
+            .is_none()
+    );
+    let saved = owner
+        .network
+        .draft(&owner.network.token().unwrap(), &owner.account, identity.id)
+        .unwrap();
+    assert_ne!(saved.revision, identity.revision);
+    assert_eq!(saved.parent, Some(identity.revision));
+    assert_eq!(saved.selected_fee, Some(2));
+    assert!(saved.fields.memo.is_empty() && saved.fields.private_note.is_empty());
+    assert_eq!(saved.fields.request_id, None);
+    assert_eq!(saved.fields.rows.len(), 1);
+    assert!(saved.fields.rows[0].payment == original.quote.legs[0].payment);
+    assert_eq!(
+        hex::encode(Sha256::digest(&saved.fields.rows[0].input)),
+        evidence["current_receiving_sha256"]
+    );
+    save_at(
+        &record.join("s13-resumed-exact-edited-draft.json"),
+        &json!({
+            "id": identity.id, "parent": identity.revision, "revision": saved.revision,
+            "retained_fee_atoms": saved.selected_fee,
+            "kept_exact_receiver_asset_and_amount": true,
+        }),
+    );
+    review_draft(
+        owner,
+        client,
+        original,
+        record,
+        &evidence,
+        identity,
+        saved.revision,
+    );
+}
+
+fn review_draft(
+    owner: &Owner,
+    client: &Arc<RuntimeClient>,
+    original: &Original,
+    record: &Path,
+    evidence: &Value,
+    identity: NativeRepeatDraftId,
+    revision: Id,
+) {
+    let saved = owner
+        .network
+        .draft(&owner.network.token().unwrap(), &owner.account, identity.id)
+        .unwrap();
+    assert_eq!(saved.revision, revision);
+    let fee = saved.selected_fee.unwrap();
+    let delivery = payment_input_context(owner);
+    let inputs = [payment_input(&saved.fields.rows[0].input, &delivery)];
     let plan = owner
         .network
         .plan_send(
@@ -411,7 +493,13 @@ pub(super) fn approve_draft(owner: &mut Owner, client: &Arc<RuntimeClient>, orig
             identity.id,
             revision,
             &inputs,
-            choices(),
+            SendChoices {
+                maximum: false,
+                fee: FeeChoice::Custom {
+                    atoms: fee.to_string(),
+                },
+                deadline: DeadlineChoice::NoExpiration,
+            },
         )
         .unwrap();
     let mut review = owner
@@ -447,7 +535,7 @@ pub(super) fn approve_draft(owner: &mut Owner, client: &Arc<RuntimeClient>, orig
                     (principal() + fee).to_string()
                 );
                 assert!(view.recipient_message.is_empty());
-                save("s13-separate-exact-review.json", view);
+                save_at(&record.join("s13-separate-exact-review.json"), view);
             },
         )
         .unwrap();
@@ -483,9 +571,8 @@ pub(super) fn approve_draft(owner: &mut Owner, client: &Arc<RuntimeClient>, orig
             .unwrap()
             .is_none()
     );
-    refuse_pending(owner, client, command_id);
-    save(
-        "s13-separate-approval.json",
+    save_at(
+        &record.join("s13-separate-approval.json"),
         &json!({
             "cold_process": std::process::id(),
             "old_original": original.id,
@@ -501,4 +588,5 @@ pub(super) fn approve_draft(owner: &mut Owner, client: &Arc<RuntimeClient>, orig
             "financial_dispatch_counts": client.financial_dispatch_counts(),
         }),
     );
+    refuse_pending(owner, client, command_id, record);
 }

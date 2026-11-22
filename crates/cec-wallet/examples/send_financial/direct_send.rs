@@ -19,7 +19,11 @@ const PRIVATE_NOTE: &str = "S08 installation-private annotation";
 
 fn principal() -> u64 {
     // Preserve the original three-note selection, with funds for a fresh review.
-    if fixture().is_repeat_fixture() { 500 } else { PRINCIPAL }
+    if fixture().is_repeat_fixture() {
+        500
+    } else {
+        PRINCIPAL
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -195,7 +199,12 @@ fn live(env: &SetupEnvironment<'_>, workers: &Workers, selection: &Path, authori
     import_policy(sender, &client, &change, "S08 payer change");
     sync(sender, &client, env);
     if repeat {
-        import_policy(sender, &client, &receiving, "S13 independent protected recipient");
+        import_policy(
+            sender,
+            &client,
+            &receiving,
+            "S13 independent protected recipient",
+        );
     } else if let Some(capacity) = capacity {
         capacity_fixture::check(sender, &client, env, capacity);
     }
@@ -511,15 +520,18 @@ fn live(env: &SetupEnvironment<'_>, workers: &Workers, selection: &Path, authori
         assert_eq!(client.ordinary_balances().unwrap(), verified);
         assert_eq!(monetary_counts(&env.genesis), counts);
         assert_eq!(durable_original(&client, &route, &state), original_files);
-        save("s13-no-repeat-effects.json", &json!({
-            "financial_dispatch_before": before_repeat,
-            "financial_dispatch_after": after_repeat,
-            "pending_before": pending_before_repeat,
-            "pending_after": pending_after_repeat,
-            "owner_balance_and_cut_unchanged": true,
-            "original_files_unchanged": original_files,
-            "validator_counters_unchanged": counts,
-        }));
+        save(
+            "s13-no-repeat-effects.json",
+            &json!({
+                "financial_dispatch_before": before_repeat,
+                "financial_dispatch_after": after_repeat,
+                "pending_before": pending_before_repeat,
+                "pending_after": pending_after_repeat,
+                "owner_balance_and_cut_unchanged": true,
+                "original_files_unchanged": original_files,
+                "validator_counters_unchanged": counts,
+            }),
+        );
     }
     sender.network.set_hide_amounts(random(), true).unwrap();
     assert_eq!(client.ordinary_balances().unwrap(), verified);
@@ -774,6 +786,121 @@ fn cold(env: &SetupEnvironment<'_>, workers: &Workers) {
     assert_eq!(report.worker_failures, 0);
 }
 
+fn resume_review(env: &SetupEnvironment<'_>, workers: &Workers, selection: &Path) {
+    assert_eq!(fixture(), Fixture::W21RepeatR3);
+    let record = selection.parent().unwrap();
+    assert_eq!(record, root().join("review-resume-01"));
+    let funded_until = u64::from_be_bytes(
+        fs::read(root().join("funding-origin"))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    ) + FUNDED_SECONDS;
+    let remaining = funded_until
+        .checked_sub(now())
+        .expect("original service window expired");
+    let clock = WallClock::start();
+    let services = Services::resume_fixture(
+        fixture(),
+        workers,
+        &workers.coordinator,
+        Instant::now() + Duration::from_secs(remaining.min(300)),
+    )
+    .unwrap();
+    let original: Original = load("direct-original.json");
+    let signed: Value = load("direct-signed-accounting.json");
+    let retained_files: Value = load("direct-original-files.json");
+    let mut sender = open_retained_owner(env);
+    let anchor: u64 =
+        serde_json::from_slice(&fs::read(record.join("wallet-resumed-anchor.json")).unwrap())
+            .unwrap();
+    trust(&sender, env, anchor, GuardMode::Open);
+    let client = connect(&mut sender, env, workers);
+    let route = sender
+        .network
+        .open_original_with_client(
+            &sender.wallet,
+            &sender.session,
+            &sender.account,
+            &client,
+            &original.id,
+        )
+        .unwrap();
+    assert_eq!(route.request_sha256_hex(), original.request_sha256);
+    assert!(quote(&route) == original.quote);
+    let receipt = route
+        .recorded_response_with_client(&client)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&receipt).unwrap(),
+        load::<Value>("direct-historical-receipt.json")
+    );
+    let state = sender.request.directory.join("runtime-client");
+    assert_eq!(durable_original(&client, &route, &state), retained_files);
+    let before = client.ordinary_balances().unwrap();
+    let counts = monetary_counts(&env.genesis);
+    assert_eq!(client.financial_dispatch_counts(), (0, 0));
+
+    // A separate user Sync joins current signed history and the retained
+    // spender's private scan. The passive cold-view evidence remains intact.
+    sync(&sender, &client, env);
+    let after = client.ordinary_balances().unwrap();
+    let trusted = serde_json::to_value(
+        sender
+            .wallet
+            .current_chain_observation(&sender.session)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        after.cut.verified_height,
+        trusted["state_height"].as_u64().unwrap()
+    );
+    assert_eq!(after.cut.private_scan_height, after.cut.verified_height);
+    assert!(after.cut.verified_height > before.cut.verified_height);
+    assert_eq!(after.assets, before.assets);
+    let old = check(&sender, &client, &route);
+    assert_status(&old, &original, &receipt);
+    assert_eq!(
+        old.transaction_id_hex.as_deref(),
+        signed["candidate"].as_str()
+    );
+    assert_eq!(
+        serde_json::to_value(&old.confirmation.as_ref().unwrap().inclusion).unwrap(),
+        signed["checkpoint"]
+    );
+    assert_eq!(durable_original(&client, &route, &state), retained_files);
+    assert_eq!(client.financial_dispatch_counts(), (0, 0));
+    save_at(
+        &record.join("s13-resumed-owner-sync.json"),
+        &json!({
+            "original": original.id, "candidate": old.transaction_id_hex, "anchor": anchor,
+            "prior_private_cut": before.cut, "current_private_cut": after.cut, "signed_client_cut":trusted,
+            "original_files_unchanged": retained_files,
+            "financial_dispatch_counts":client.financial_dispatch_counts(),
+        }),
+    );
+
+    repeat_payment_fixture::resume_draft_review(&sender, &client, &original, record);
+    assert_eq!(client.ordinary_balances().unwrap(), after);
+    assert_eq!(client.status_details().unwrap().pending_commands, 0);
+    assert_eq!(client.financial_dispatch_counts(), (0, 0));
+    assert_eq!(monetary_counts(&env.genesis), counts);
+    assert_eq!(durable_original(&client, &route, &state), retained_files);
+    drop(route);
+    drop(client);
+    let report = lock(
+        &mut sender,
+        "review-resume-01/s13-resumed-owner-stop.json",
+        LifecycleEvent::WindowClosed,
+    );
+    assert_eq!(report.proof_jobs_started, 0);
+    assert_eq!(report.worker_failures, 0);
+    services.stop().unwrap();
+    drop(clock);
+}
+
 pub(super) fn run(
     env: &SetupEnvironment<'_>,
     workers: &Workers,
@@ -786,6 +913,9 @@ pub(super) fn run(
             live(env, workers, selection, authorization)
         }
         [flag, mode] if flag == "--phase" && mode == "direct-cold" => cold(env, workers),
-        _ => panic!("expected selected S08 direct-live or direct-cold phase"),
+        [flag, mode] if flag == "--phase" && mode == "repeat-review-resume" => {
+            resume_review(env, workers, selection)
+        }
+        _ => panic!("expected selected direct or Repeat review phase"),
     }
 }

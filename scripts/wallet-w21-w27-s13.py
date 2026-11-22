@@ -217,9 +217,143 @@ strip = "debuginfo"
     print(selected)
 
 
+RESUME_RECORD = ROOT / "review-resume-01"
+RESUME_PHASE = "repeat-review-resume"
+RESUME_SCHEMA = "cec-wallet-w21-w27-s13-r3-review-resume-v1"
+PRIOR_EVIDENCE = (
+    "selection.json", "native/manifest.json", "native-stop.log",
+    "direct-original.json", "direct-signed-accounting.json", "direct-original-files.json",
+    "direct-cold-passive.json", "managed-direct-live.log", "s13-repeat-draft.json",
+    "s13-no-repeat-effects.json", "monetary-counters-after.json",
+    "services.aesgcm",
+)
+
+
+def review_continuation():
+    parser = argparse.ArgumentParser(description="Finish the current review on the same stopped S13 original.")
+    parser.add_argument("--host", type=Path, required=True)
+    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--inside", action="store_true")
+    args = parser.parse_args(sys.argv[2:])
+    os.umask(0o077)
+    os.environ["CEC_LAB_REPOSITORY"] = str(SOURCE)
+    build_source = load("w21_s13_build_source", SOURCE / "scripts/dpos-s01-build.py")
+    controller = load("w21_s13_retained_fixture", SOURCE / "scripts/wallet-w16-w20-s06.py")
+    helpers = load("w21_s13_resume_helpers", SOURCE / "scripts/wallet-w16-w20-s05.py")
+    native = ROOT / "native"
+    lab = load("w21_s13_frozen_lab", native / "bin/cec-lab-driver.py")
+    controller.ROOT, controller.NATIVE, controller.HISTORY = ROOT, native, ROOT / "history"
+    controller.RECORD, controller.PRIOR_REPLAY = RESUME_RECORD, ROOT / "authenticate-bringup.log"
+
+    original = read_json(ROOT / "selection.json")
+    stop = read_json(ROOT / "native-stop.log")
+    run_manifest = read_json(native / "manifest.json")
+    signed = read_json(ROOT / "direct-signed-accounting.json")
+    draft = read_json(ROOT / "s13-repeat-draft.json")
+    first = read_json(ROOT / "direct-original.json")
+    cold = read_json(ROOT / "direct-cold-passive.json")
+    dry = read_json(ROOT / "s13-no-repeat-effects.json")
+    counts = read_json(ROOT / "monetary-counters-after.json")
+    need(ROOT.resolve(strict=True) == ROOT and original["fixture"] == str(ROOT)
+         and original["schema"] == SCHEMA and stop["status"] == "STOPPED"
+         and stop["history_preserved"] and stop["run_id"] == run_manifest["run_id"],
+         "S13_REVIEW_ORIGINAL_STOP")
+    need(draft["original"] == first["id"] and signed["initial_protection"] == "established"
+         and signed["successor"] == signed["checkpoint"]["height"] + 1
+         and dry["financial_dispatch_after"] == dry["financial_dispatch_before"] == [1, 1]
+         and cold["financial_dispatch_counts"] == [0, 0] and cold["process"] != cold["prior_process"]
+         and sum(row["ordinary_submissions"] for row in counts.values()) == 1
+         and not (ROOT / "s13-separate-approval.json").exists(), "S13_REVIEW_ORIGINAL_EVIDENCE")
+    need(time.time() < controller.funded_until(), "S13_ORIGINAL_FUNDED_WINDOW_EXPIRED")
+
+    host_pin = {"path": str(args.host), "sha256_hex": args.sha256}
+    executable = controller.pin(lab, host_pin)
+    old = controller.pin(lab, original["executable"])
+    need(executable != old, "S13_REVIEW_CORRECTED_HOST_REQUIRED")
+    current_source = source_identity(build_source)
+    selection = {
+        **original,
+        "executable": host_pin,
+        "source_head": current_source["head"],
+        "source_identity": current_source,
+        "continuation": {
+            "schema": RESUME_SCHEMA,
+            "prior_head": original["source_head"],
+            "prior_evidence_sha256": {name: build_source.sha(ROOT / name) for name in PRIOR_EVIDENCE},
+        },
+    }
+    selected_path = RESUME_RECORD / "selection.json"
+    mounts = [ROOT / name for name in helpers.MOUNTS]
+    if not args.inside:
+        need(all(path.is_dir() and not path.is_symlink() and not any(path.iterdir())
+                 for path in mounts), "S13_REVIEW_FRESH_SERVICE_MOUNTS")
+        RESUME_RECORD.mkdir(mode=0o700)
+        write_json(selected_path, selection)
+        argv = ["/usr/bin/bwrap", "--unshare-user", "--unshare-net", "--unshare-pid",
+                "--die-with-parent", "--bind", "/", "/", "--proc", "/proc", "--dev", "/dev"]
+        for path in mounts:
+            argv.extend(["--perms", "0700", "--tmpfs", str(path)])
+        argv.extend([sys.executable, "-B", str(Path(__file__).resolve()), "resume",
+                     "--host", str(executable), "--sha256", args.sha256, "--inside"])
+        raise SystemExit(subprocess.run(argv, cwd=SOURCE).returncode)
+
+    need(os.getpid() <= 3 and read_json(selected_path) == selection, "S13_REVIEW_OWNED_NAMESPACE")
+    helpers.restore_services(ROOT, ROOT, SERVICE_SCOPE)
+    helpers.clear_stale_client_sockets(ROOT)
+    run = lab.Run(native)
+    history = controller.History(lab, run)
+    anchor_floor = max(cold["authenticated_anchor"], history.last)
+    handovers = controller.FinancialAuthority(lab, run, history.manifest)
+    base = [sys.executable, "-B", native / "bin/cec-lab-driver.py"]
+    sample = LiveReadiness()
+    try:
+        controller.start_retained(lab, [*base, "start", "--run", native], handovers)
+        history.progress(handovers)
+        need(time.time() < controller.funded_until(), "S13_ORIGINAL_FUNDED_WINDOW_EXPIRED")
+        with (RESUME_RECORD / "managed-review.log").open("xb") as output:
+            process = None
+            before = None
+            try:
+                while process is None or process.poll() is None:
+                    need(time.time() < controller.funded_until(), "S13_ORIGINAL_FUNDED_WINDOW_EXPIRED")
+                    financial_ready = handovers.tick()
+                    height = sample(history)
+                    if height is not None:
+                        history.advance(height - 1)
+                        if (process is None and financial_ready and history.last > anchor_floor
+                                and history.fresh_successor(history.last)):
+                            history.save_pin(history.last)
+                            write_json(RESUME_RECORD / "wallet-resumed-anchor.json", history.last)
+                            before = history.monetary_counts()
+                            write_json(RESUME_RECORD / "monetary-counters-before.json", before)
+                            process = subprocess.Popen(
+                                [executable, selected_path, "--phase", RESUME_PHASE], cwd=SOURCE,
+                                env={**os.environ, "RAYON_NUM_THREADS": "4"},
+                                stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+                            )
+                    time.sleep(1)
+                need(process.returncode == 0, "S13_MANAGED_REVIEW_FAILED")
+            finally:
+                if process is not None and process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=45)
+                if before is not None:
+                    after = history.monetary_counts()
+                    write_json(RESUME_RECORD / "monetary-counters-after.json", after)
+                    need(before == after, "S13_REVIEW_FINANCIAL_SUBMISSION")
+    finally:
+        try:
+            handovers.stop()
+        finally:
+            controller.invoke(lab, [*base, "stop", "--run", native], "native-stop", 90)
+            helpers.retain_services(ROOT, RESUME_RECORD, SERVICE_SCOPE)
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "build":
         return build()
+    if len(sys.argv) > 1 and sys.argv[1] == "resume":
+        return review_continuation()
     if len(sys.argv) > 1 and Path(sys.argv[1]).is_file() and "--inside" not in sys.argv:
         build_source = load("w21_s13_build_source", SOURCE / "scripts/dpos-s01-build.py")
         selected = read_json(Path(sys.argv[1]))
