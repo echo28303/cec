@@ -56,6 +56,26 @@ def stopped_identity(home):
     return {name: s10.file_identity(home / name) for name in paths}
 
 
+def joined_operator_cut(live, height, block_hash):
+    reply = live.api(MANAGED, "get_health")
+    if not reply["ok"]:
+        return False
+    data = reply["data"]
+    service = data["operator_service"]
+    native = service["native"]
+    guard = native.get("guard") or {}
+    lifecycle = service["lifecycle"]
+    age = service["observation_age_ms"]
+    return (data["height"] == height and data["consensus_ready"]
+            and native["consensus_available"] and native["state"] == "VERIFIED_SYNCHRONIZED"
+            and lifecycle["state"] == "SERVING" and not lifecycle["admission_closed"]
+            and service["sync"]["state"] == "CONSISTENT"
+            and str(guard.get("committed_height")) == str(height)
+            and (guard.get("block_id_hash") or "").lower() == block_hash.lower()
+            and guard.get("app_hash") == data["state_hash_hex"]
+            and age is not None and age <= service["fresh_for_ms"])
+
+
 def contains_candidate(raw, expected):
     if len(raw) < 8 or int.from_bytes(raw[:4], "little") != len(raw) - 4:
         return False
@@ -112,6 +132,9 @@ def exercise(live, wallet_image, wallet, manifest, selection):
     live.wait(lambda: live.tip(roles) >= header_height, "S12_TRUST_SUCCESSOR", 45)
     s10.capture_history(live, header_height, wallet)
     pin = live.independent_pin(header_height, 1)
+    anchor_hash = read(pin)["header_hash"]
+    live.wait(lambda: joined_operator_cut(live, header_height, anchor_hash),
+              "S12_SELECTED_SUCCESSOR_JOINED", 10)
     passive_before = passive_cut(live)
     save(output / "admin-ready.json", {"header_height": header_height, "pin_sha256": digest(pin),
                                       "pool": pool["pool_hex"], "administrator": pool["operator_hex"],
@@ -169,6 +192,14 @@ def exercise(live, wallet_image, wallet, manifest, selection):
     save(output / "admin-included.json", {"header_height": inclusion + 1, "pin_sha256": digest(successor)})
     admin = marker("wallet-admin-included.json", 190)
     seconds["admin_dispatch_to_verified_effect"] = time.monotonic() - admin_start
+
+    stale = marker("wallet-stop-stale-review.json")
+    advanced = stale["height"] + 1
+    live.wait(lambda: live.tip(roles) >= advanced, "S12_STOP_CUT_ADVANCED", 45)
+    advanced_block = s10.observe_signed(live, advanced)["block_id"]["hash"]
+    live.wait(lambda: joined_operator_cut(live, advanced, advanced_block),
+              "S12_ADVANCED_STOP_CUT_JOINED", 10)
+    save(output / "stale-stop-advanced.json", {"height": advanced})
 
     stop = marker("wallet-stop-original.json")
     stop_start = time.monotonic()

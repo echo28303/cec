@@ -734,7 +734,17 @@ mod linux {
                 "incorrect factor authorized critical Stop",
             )?;
             let stale_grant = approve(&stale, self.factor)?;
-            let later = self.wait_signing(old_height + 1)?;
+            marker(
+                self.output,
+                "wallet-stop-stale-review.json",
+                &json!({"height": old_height}),
+            )?;
+            let advanced: Value = wait_marker(self.output, "stale-stop-advanced.json", 60)?;
+            let height = advanced["height"]
+                .as_u64()
+                .filter(|h| *h > old_height)
+                .ok_or_else(|| io::Error::other("selected Stop cut did not advance"))?;
+            let later = self.wait_signing(height)?;
             check(
                 apply(stale, &stale_grant).is_err() && lookup(stale_id)?.is_none(),
                 "changed native cut dispatched or retained a stale Stop",
