@@ -74,6 +74,36 @@ SOURCE_NEEDED; live W16.02 concerns later Send Max and supplies no missing vote.
    refuses and conceals the uncertain selector until reauthentication. Never
    reset, silently choose another saved source or retry as a new mutation.
 
+### Verified receiving input in the single-draft editor
+
+Call `begin_share_intake` for the authenticated selection and verify a complete
+receiving envelope with `native_share::verify_complete_receiving`. Supply the
+independently confirmed contact root, destination and full delivery context.
+`ShareIntake::publish` projects the current verified proposal. Recipient trust
+acceptance and financial approval have separate native owners.
+
+Use `publish_working_draft` for protected display under Hide Amounts and consult
+`DraftView::format` before enabling edit or discard. Only an empty slot or
+`DraftFormat::VerifiedReceiving` belongs to this editor. The optional native
+receiving metadata retains the destination and delivery generation alongside the
+exact signed input bytes. Its absence preserves the original encoding of other
+drafts, including batch, Repeat, request and local-app records.
+
+For a deliberate save, prepare `ReceivingDraftEdit` with exact ID, parent,
+fresh revision, selected asset, integer amount and separate memo and note. Keep
+the opaque receipt from `prepare_receiving_draft_edit` before calling
+`edit_receiving_draft`. For confirmed discard, capture `draft_discard_receipt`
+before `discard_draft_guarded`. The guarded methods use the same protected CAS.
+The host supplies a short non-reentrant workspace check at the native write
+boundary. Save also checks policy time there.
+
+After an uncertain acknowledgement, reopen the same authenticated source with
+`open_saved_reconciling` and the original receipt. Attach a fresh session, then
+call `query_draft_mutation` with the current token and account. Its result
+distinguishes retained exact intent from authenticated absence. Read the latest
+working slot separately. Reconciliation preserves a successor and never creates
+a mutation on absence.
+
 ### Protection, compatibility and non-effects
 
 The existing encrypted authenticated `NetworkStore` remains the only draft
