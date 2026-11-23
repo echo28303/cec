@@ -3,7 +3,10 @@
 //! disposable mount. Keep the historical accounts and policies untouched.
 use crate::{
     Id,
-    native_network::AccountRoute,
+    native_network::{
+        AccountRoute, InstalledNetwork, NativeNetwork, NetworkConfiguration, NetworkKind,
+        ReleaseDefault,
+    },
     native_share::encode_complete_receiving,
     pndr_owner_setup::{self as setup, CreateWallet, SetupEnvironment, SetupState},
     pndr_recovery_kit::{ArchiveWorkerPin, TransportMode},
@@ -327,6 +330,31 @@ fn prepare_receiving_account() {
     assert_eq!(
         observation.bundle.as_ref().unwrap().as_slice(),
         checked.export()
+    );
+    // Enroll the ordinary installation-local selection before the application
+    // captures CURRENT. First initialization advances the encrypted vault.
+    drop((observation, selected, account));
+    let network_id = [0x33; 32];
+    drop(
+        NativeNetwork::open(
+            &mut custody,
+            credential(&password),
+            NetworkConfiguration::new(
+                vec![InstalledNetwork {
+                    id: network_id,
+                    label: "Disposable signed CEC fixture".into(),
+                    context,
+                    kind: NetworkKind::Testnet,
+                    enabled: true,
+                    release_qualified: true,
+                }],
+                ReleaseDefault::PublicTestnet {
+                    testnet: network_id,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap(),
     );
     let share = encode_complete_receiving(checked.export()).unwrap();
     write_once(&stage.join("receiving-share"), &share);
