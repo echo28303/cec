@@ -112,10 +112,7 @@ fn write_once(path: &Path, bytes: &[u8]) {
     crate::secret_store::write_new_sync(path, bytes).unwrap();
 }
 
-#[test]
-#[ignore = "Tauri S01 disposable receiver setup inside the prepare-fixture namespace"]
-fn prepare_receiving_account() {
-    assert!(std::process::id() <= 2, "requires isolated PID namespace");
+fn with_stopped_fixture(visit: impl FnOnce(&Path, &Path, &SetupEnvironment<'_>)) {
     let interfaces = fs::read_to_string("/proc/net/dev").unwrap();
     assert_eq!(
         interfaces
@@ -182,7 +179,18 @@ fn prepare_receiving_account() {
             sha256: decode_id(&archive.sha256_hex),
         },
     };
-    let context = AccountContext::from_setup(&env);
+    visit(&stage, root, &env);
+}
+
+#[test]
+#[ignore = "Tauri S01 disposable receiver setup inside the prepare-fixture namespace"]
+fn prepare_receiving_account() {
+    assert!(std::process::id() <= 2, "requires isolated PID namespace");
+    with_stopped_fixture(enroll_receiver);
+}
+
+fn enroll_receiver(stage: &Path, root: &Path, env: &SetupEnvironment<'_>) {
+    let context = AccountContext::from_setup(env);
     let directory = root.join("custody/r");
     let intent_path = stage.join("receiving-intent.json");
     let intent = if intent_path.symlink_metadata().is_ok() {
@@ -235,14 +243,14 @@ fn prepare_receiving_account() {
         context,
     };
     let status = custody
-        .initialize(credential(&password), &binding, &request, &env)
+        .initialize(credential(&password), &binding, &request, env)
         .expect("initialize genuine protected fixture from signed stopped history");
     assert_eq!(status.verified_height, 10);
     let account = AccountRoute::authenticate(&custody, &binding).unwrap();
     assert!(account.context() == context);
     let destination = custody.public_owner().unwrap();
     let selected = custody
-        .enroll(credential(&password), &binding, &request, &env)
+        .enroll(credential(&password), &binding, &request, env)
         .expect("enroll original archive and delivery custody");
     assert_eq!(selected.public_owner().unwrap(), destination);
 
@@ -384,4 +392,286 @@ fn prepare_receiving_account() {
         }))
         .unwrap(),
     );
+}
+
+#[derive(Deserialize)]
+struct ExistingOwner {
+    vault: Id,
+    command_id: [u8; 16],
+    backend: cec_wallet_catalog::BackendReference,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExpectedRecipient {
+    contact_root: String,
+    destination: String,
+    delivery_generation: String,
+}
+
+const DRAFT_FAULT_PHASE: &str = "CEC_TAURI_S01_DRAFT_FAULT_PHASE";
+
+#[test]
+#[ignore = "requires an owned sandbox copy, genuine signed recipient, and distinct processes"]
+fn cold_recovery_of_admitted_drafts() {
+    if let Some(phase) = std::env::var_os(DRAFT_FAULT_PHASE) {
+        return with_stopped_fixture(|stage, root, env| {
+            draft_fault_child(stage, root, env, phase.to_str().unwrap());
+        });
+    }
+    assert!(std::process::id() <= 2, "requires isolated PID namespace");
+    let app = std::env::current_exe().unwrap();
+    for phase in [
+        "edit-interruption",
+        "edit-recovery",
+        "discard-recovery",
+        "unrelated",
+    ] {
+        let status = std::process::Command::new(&app)
+            .args([
+                "--exact",
+                "tauri_s01_receiving_fixture::cold_recovery_of_admitted_drafts",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(DRAFT_FAULT_PHASE, phase)
+            .status()
+            .unwrap();
+        assert!(status.success(), "cold draft phase {phase}");
+    }
+}
+
+fn draft_fault_child(stage: &Path, root: &Path, env: &SetupEnvironment<'_>, phase: &str) {
+    use crate::{
+        WalletError,
+        native_network::{DraftFormat, ReceivingDraftEdit},
+        native_session::NativeWallet,
+        native_share::verify_complete_receiving,
+        protected_setup::network_store::fail_after_next_candidate,
+    };
+
+    let context = AccountContext::from_setup(env);
+    let source: ExistingOwner = serde_json::from_slice(&checked_bytes(
+        &root.join("owner-q.json"),
+        "c9f6e67e6e4e04ec085ed9904a6d00e7cb7940208a1af603757a04f0f4115370",
+    ))
+    .unwrap();
+    let directory = root.join("custody/q");
+    let password = Zeroizing::new(private_file(&stage.join("password"), 256));
+    let binding = AccountBinding {
+        backend: source.backend,
+        context,
+    };
+    let request = CreateWallet {
+        command_id: source.command_id,
+        directory: directory.join("account"),
+        transport: TransportMode::Off,
+    };
+    let custody = ProtectedSetup::open(&directory, source.vault, credential(&password)).unwrap();
+    let account = AccountRoute::authenticate(&custody, &binding).unwrap();
+    drop(custody);
+    let (wallet, session) = NativeWallet::begin_open(&directory, source.vault)
+        .unwrap()
+        .open(credential(&password), &binding, &request, env)
+        .unwrap();
+    let network_id = [0x33; 32];
+    let configuration = NetworkConfiguration::new(
+        vec![InstalledNetwork {
+            id: network_id,
+            label: "Disposable signed CEC fixture".into(),
+            context,
+            kind: NetworkKind::Testnet,
+            enabled: true,
+            release_qualified: true,
+        }],
+        ReleaseDefault::PublicTestnet {
+            testnet: network_id,
+        },
+    )
+    .unwrap();
+    let selected_file = directory.join("network-view-v1");
+    let candidate_file = directory.join("network-view-v1-candidate");
+    // This fresh opener receives only the authorized source and its selected
+    // network. Test sidecars are read later solely as independent assertions.
+    let recovered = NativeNetwork::open_saved_recover_draft(
+        &directory,
+        source.vault,
+        credential(&password),
+        configuration,
+        &wallet,
+        &session,
+        &account,
+        network_id,
+    );
+    if phase == "unrelated" {
+        assert!(matches!(recovered, Err(WalletError::PersistenceUncertain)));
+        let before: (u32, Id, Id) =
+            serde_json::from_slice(&private_file(&stage.join("unrelated-expected.json"), 4096))
+                .unwrap();
+        assert_ne!(before.0, std::process::id());
+        assert_eq!(
+            before.1,
+            <Id>::from(Sha256::digest(fs::read(selected_file).unwrap()))
+        );
+        assert_eq!(
+            before.2,
+            <Id>::from(Sha256::digest(fs::read(candidate_file).unwrap()))
+        );
+        return;
+    }
+    let (mut network, receipt) = recovered.unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    let share = private_file(&stage.join("receiving-share"), 32768);
+    let recipient: ExpectedRecipient =
+        serde_json::from_slice(&private_file(&stage.join("receiving-evidence.json"), 4096))
+            .unwrap();
+    let delivery_generation = recipient.delivery_generation.parse().unwrap();
+    let delivery = Context::new(
+        context.network,
+        context.configuration,
+        context.profile,
+        context.genesis,
+        Purpose::Delivery,
+        1,
+        delivery_generation,
+    )
+    .unwrap();
+    let proposal = verify_complete_receiving(
+        &share,
+        ContactPublicKey::parse(decode_id(&recipient.contact_root)).unwrap(),
+        &delivery,
+        decode_id(&recipient.destination),
+        now(),
+    )
+    .unwrap();
+    let edit = |network: &mut NativeNetwork, id, parent, revision, amount| {
+        let intake = network
+            .begin_share_intake(&wallet, &session, &account)
+            .unwrap();
+        let prepared = network
+            .prepare_receiving_draft_edit(
+                &account,
+                &proposal,
+                ReceivingDraftEdit {
+                    id,
+                    parent,
+                    revision,
+                    asset: [0; 32],
+                    amount,
+                    memo: "Disposable recipient message".into(),
+                    private_note: "Disposable installation note".into(),
+                },
+            )
+            .unwrap();
+        network.edit_receiving_draft(
+            &intake,
+            &wallet,
+            &session,
+            &account,
+            &proposal,
+            prepared,
+            || Ok(()),
+        )
+    };
+    let selected_draft = |network: &NativeNetwork| {
+        network
+            .working_draft(&network.token().unwrap(), &account)
+            .unwrap()
+    };
+    match phase {
+        "edit-interruption" => {
+            assert!(receipt.is_none());
+            assert!(selected_draft(&network).is_none());
+            let (id, first, revision) = (random(), random(), random());
+            edit(&mut network, id, None, first, 11).unwrap();
+            let before = fs::read(&selected_file).unwrap();
+            fail_after_next_candidate();
+            assert!(matches!(
+                edit(&mut network, id, Some(first), revision, 17),
+                Err(WalletError::PersistenceUncertain)
+            ));
+            assert_eq!(fs::read(&selected_file).unwrap(), before);
+            assert!(candidate_file.is_file());
+            write_once(
+                &stage.join("edit-expected.json"),
+                &serde_json::to_vec(&(std::process::id(), id, first, revision)).unwrap(),
+            );
+            std::process::exit(0);
+        }
+        "edit-recovery" => {
+            let (previous_pid, id, first, revision): (u32, Id, Id, Id) =
+                serde_json::from_slice(&private_file(&stage.join("edit-expected.json"), 4096))
+                    .unwrap();
+            assert_ne!(previous_pid, std::process::id());
+            let receipt = receipt.expect("recovered pending draft edit");
+            assert_eq!(receipt.operation(), revision);
+            let draft = selected_draft(&network).unwrap();
+            assert_eq!(
+                (draft.id, draft.revision, draft.parent),
+                (id, revision, Some(first))
+            );
+            assert_eq!(draft.fields.rows[0].input, share);
+            assert_eq!(draft.fields.rows[0].payment.amount, 17);
+            assert_eq!(draft.fields.memo, "Disposable recipient message");
+            assert_eq!(draft.fields.private_note, "Disposable installation note");
+            assert!(matches!(draft.format, DraftFormat::VerifiedReceiving(_)));
+            assert!(!candidate_file.exists());
+            let successor = random();
+            edit(&mut network, id, Some(revision), successor, 21).unwrap();
+            let token = network.token().unwrap();
+            assert!(
+                network
+                    .query_draft_mutation(&token, &account, receipt)
+                    .unwrap()
+            );
+            assert_eq!(selected_draft(&network).unwrap().revision, successor);
+            let discard = random();
+            fail_after_next_candidate();
+            assert!(matches!(
+                network.discard_draft(&token, &account, id, successor, discard),
+                Err(WalletError::PersistenceUncertain)
+            ));
+            assert!(candidate_file.is_file());
+            write_once(
+                &stage.join("discard-expected.json"),
+                &serde_json::to_vec(&(std::process::id(), discard)).unwrap(),
+            );
+            std::process::exit(0);
+        }
+        "discard-recovery" => {
+            let (previous_pid, discard): (u32, Id) =
+                serde_json::from_slice(&private_file(&stage.join("discard-expected.json"), 4096))
+                    .unwrap();
+            assert_ne!(previous_pid, std::process::id());
+            let receipt = receipt.expect("recovered pending draft discard");
+            assert_eq!(receipt.operation(), discard);
+            let token = network.token().unwrap();
+            assert!(
+                network
+                    .query_draft_mutation(&token, &account, receipt)
+                    .unwrap()
+            );
+            assert!(selected_draft(&network).is_none());
+            assert!(!candidate_file.exists());
+
+            let before = fs::read(&selected_file).unwrap();
+            fail_after_next_candidate();
+            assert!(matches!(
+                network.set_hide_amounts(random(), true),
+                Err(WalletError::PersistenceUncertain)
+            ));
+            assert_eq!(fs::read(&selected_file).unwrap(), before);
+            write_once(
+                &stage.join("unrelated-expected.json"),
+                &serde_json::to_vec(&(
+                    std::process::id(),
+                    <Id>::from(Sha256::digest(before)),
+                    <Id>::from(Sha256::digest(fs::read(candidate_file).unwrap())),
+                ))
+                .unwrap(),
+            );
+            std::process::exit(0);
+        }
+        _ => panic!("unsupported disposable draft fault phase"),
+    }
 }

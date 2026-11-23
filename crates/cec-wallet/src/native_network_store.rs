@@ -1160,6 +1160,38 @@ impl NetworkStore {
     ) -> Result<Option<NetworkSnapshot>> {
         self.reconcile_matching(operation, Some(intent))
     }
+    pub(crate) fn reconcile_receiving_draft(
+        &self,
+        account: &crate::native_network::AccountRoute,
+        expected_network: Id,
+    ) -> Result<(
+        NetworkSnapshot,
+        Option<crate::native_network::DraftMutation>,
+    )> {
+        let (selected, pending) = self.snapshot_and_candidate()?;
+        let Some(candidate) = pending else {
+            return Ok((selected, None));
+        };
+        if selected.batches != candidate.batches {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        let operation = candidate.operations.last().ok_or_else(refused)?;
+        let receipt = crate::native_network::NativeNetwork::recognize_receiving_draft_candidate(
+            selected.bytes(),
+            candidate.bytes(),
+            account,
+            expected_network,
+            operation.id,
+            operation.intent,
+        )?;
+        // Recheck the exact original under the write lease. If another owner
+        // already selected it, acknowledge only that retained history and keep
+        // any later revision selected.
+        let current = self
+            .reconcile_intent(operation.id, operation.intent)?
+            .ok_or(WalletError::PersistenceUncertain)?;
+        Ok((current, Some(receipt)))
+    }
     fn reconcile_matching(
         &self,
         operation: Id,

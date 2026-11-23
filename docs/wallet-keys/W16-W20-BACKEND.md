@@ -104,6 +104,15 @@ distinguishes retained exact intent from authenticated absence. Read the latest
 working slot separately. Reconciliation preserves a successor and never creates
 a mutation on absence.
 
+After process loss, `open_saved_recover_draft` requires fresh credentials,
+a selected operational account and an independently selected installed network.
+It recognizes only an authenticated pending verified-receiving draft edit or
+discard for that source. It checks the exact state transition and stored intent
+before reconciling under the native writer lease. Retain its returned receipt
+and query the outcome as above. If the store has no pending candidate, the
+open returns the current snapshot without a recovery receipt. An unrelated
+pending operation keeps its own recovery route.
+
 ### Protection, compatibility and non-effects
 
 The existing encrypted authenticated `NetworkStore` remains the only draft

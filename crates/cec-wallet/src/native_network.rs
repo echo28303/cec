@@ -522,9 +522,15 @@ impl DraftMutation {
     }
 }
 
-enum OpenOriginal {
+enum OpenOriginal<'a> {
     Required(Id),
     Draft(DraftMutation),
+    InterruptedReceivingDraft {
+        wallet: &'a NativeWallet,
+        session: &'a Session,
+        account: &'a AccountRoute,
+        expected_network: Id,
+    },
 }
 pub struct BatchPreparation {
     token: ViewToken,
@@ -584,7 +590,7 @@ impl NativeNetwork {
         current: Credential<'_>,
         configuration: NetworkConfiguration,
     ) -> Result<Self> {
-        Self::open_inner(custody, current, configuration, None)
+        Self::open_inner(custody, current, configuration, None).map(|(network, _)| network)
     }
     /// Fixed host-selected read-only presentation for an already authenticated
     /// custody. This creates no installation state and never opens, repairs or
@@ -642,6 +648,7 @@ impl NativeNetwork {
             configuration,
             original.map(OpenOriginal::Required),
         )
+        .map(|(network, _)| network)
     }
 
     /// Reconcile only this original. If the authenticated store can establish
@@ -664,28 +671,89 @@ impl NativeNetwork {
             configuration,
             Some(OpenOriginal::Draft(mutation)),
         )
+        .map(|(network, _)| network)
+    }
+
+    /// Recover an admitted receiving-draft write interrupted after its
+    /// authenticated candidate was recorded. Requires a freshly selected
+    /// operational account and the independently intended installed network.
+    /// Refuses unrelated pending operations and never creates a new intent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_saved_recover_draft(
+        directory: &Path,
+        vault: Id,
+        current: Credential<'_>,
+        configuration: NetworkConfiguration,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        expected_network: Id,
+    ) -> Result<(Self, Option<DraftMutation>)> {
+        account.check_wallet(wallet, session)?;
+        wallet.selected(session)?;
+        require(
+            account.identity.custody == vault
+                && account.key.root() == directory
+                && configuration.installed.iter().any(|network| {
+                    network.id == expected_network
+                        && network.context == account.context()
+                        && network.enabled
+                        && (network.kind != NetworkKind::Testnet || network.release_qualified)
+                }),
+        )?;
+        let mut custody = ProtectedSetup::open_network_view_custody(
+            directory,
+            vault,
+            borrow_credential(&current),
+        )?;
+        Self::open_inner(
+            &mut custody,
+            current,
+            configuration,
+            Some(OpenOriginal::InterruptedReceivingDraft {
+                wallet,
+                session,
+                account,
+                expected_network,
+            }),
+        )
     }
     fn open_inner(
         custody: &mut ProtectedSetup,
         current: Credential<'_>,
         configuration: NetworkConfiguration,
-        original: Option<OpenOriginal>,
-    ) -> Result<Self> {
+        original: Option<OpenOriginal<'_>>,
+    ) -> Result<(Self, Option<DraftMutation>)> {
         let initial = Self::initial_state(&configuration);
         let store = custody.open_network_view(current, &encode(&initial)?)?;
-        match original {
-            Some(OpenOriginal::Required(id)) => require(store.reconcile(id)?.is_some())?,
+        let (snapshot, recovered) = match original {
+            Some(OpenOriginal::InterruptedReceivingDraft {
+                wallet,
+                session,
+                account,
+                expected_network,
+            }) => wallet
+                .authority
+                .publish_session(session, || {
+                    account.check()?;
+                    store.reconcile_receiving_draft(account, expected_network)
+                })
+                .map_err(refused)??,
+            Some(OpenOriginal::Required(id)) => {
+                require(store.reconcile(id)?.is_some())?;
+                (store.snapshot()?, None)
+            }
             Some(OpenOriginal::Draft(mutation)) => {
                 store.reconcile_intent(mutation.operation, mutation.intent)?;
+                (store.snapshot()?, None)
             }
-            None => {}
-        }
-        let snapshot = store.snapshot()?;
+            None => (store.snapshot()?, None),
+        };
         let state: State = serde_json::from_slice(snapshot.bytes()).map_err(refused)?;
         state.validate()?;
         require(encode(&state)? == snapshot.bytes())?;
         let key = custody.exchange_record_key()?;
-        Ok(Self {
+        let network = Self {
             current: store.current(),
             store: Some(store),
             snapshot: Some(snapshot),
@@ -702,6 +770,79 @@ impl NativeNetwork {
             logical_activity: logical_activity::ActivityWindows::default(),
             installed_service_routes: None,
             uncertain: false,
+        };
+        Ok((network, recovered))
+    }
+
+    pub(crate) fn recognize_receiving_draft_candidate(
+        selected: &[u8],
+        candidate: &[u8],
+        account: &AccountRoute,
+        expected_network: Id,
+        operation: Id,
+        intent: Id,
+    ) -> Result<DraftMutation> {
+        let mut before: State = serde_json::from_slice(selected).map_err(refused)?;
+        let mut after: State = serde_json::from_slice(candidate).map_err(refused)?;
+        before.validate()?;
+        after.validate()?;
+        let uncertain = || WalletError::PersistenceUncertain;
+        if encode(&before)? != selected
+            || encode(&after)? != candidate
+            || before.hide_amounts
+            || before.selected.id != expected_network
+            || before.selected.context != account.identity.context
+        {
+            return Err(uncertain());
+        }
+        let source_entry = |state: &mut State| {
+            state
+                .drafts
+                .iter()
+                .position(|draft| draft.account == account.identity)
+                .map(|index| (index, state.drafts.remove(index)))
+        };
+        let old = source_entry(&mut before);
+        let new = source_entry(&mut after);
+        if before != after {
+            return Err(uncertain());
+        }
+        let exact = if let Some((index, next)) = new {
+            let expected = match &old {
+                None => index == before.drafts.len() && next.parent.is_none(),
+                Some((old_index, old)) => {
+                    old.receiving_input.is_some()
+                        && *old_index == index
+                        && old.id == next.id
+                        && next.parent == Some(old.revision)
+                }
+            };
+            if !expected || next.revision != operation || next.receiving_input.is_none() {
+                return Err(uncertain());
+            }
+            Self::draft_edit_intent(
+                account,
+                next.id,
+                next.parent,
+                next.revision,
+                &next.fields,
+                next.receiving_input,
+            )?
+        } else if let Some((_, old)) = old {
+            if old.receiving_input.is_none() {
+                return Err(uncertain());
+            }
+            Self::draft_discard_intent(account, old.id, old.revision)?
+        } else {
+            return Err(uncertain());
+        };
+        if exact != intent {
+            return Err(uncertain());
+        }
+        Ok(DraftMutation {
+            operation,
+            source: account.digest()?,
+            intent,
         })
     }
     fn initial_state(configuration: &NetworkConfiguration) -> State {
@@ -1590,13 +1731,17 @@ impl NativeNetwork {
         Ok(DraftMutation {
             operation,
             source: account.digest()?,
-            intent: hash(&encode(&(
-                "draft-discard-v1",
-                &account.identity,
-                id,
-                parent,
-            ))?),
+            intent: Self::draft_discard_intent(account, id, parent)?,
         })
+    }
+
+    fn draft_discard_intent(account: &AccountRoute, id: Id, parent: Id) -> Result<Id> {
+        Ok(hash(&encode(&(
+            "draft-discard-v1",
+            &account.identity,
+            id,
+            parent,
+        ))?))
     }
 
     /// Read the exact original from authenticated operation history. This
