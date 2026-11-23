@@ -779,6 +779,14 @@ pub mod native_share;
 
 #[cfg(all(
     test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod tauri_s01_receiving_fixture;
+
+#[cfg(all(
+    test,
     feature = "local-fault-tests",
     feature = "wallet-accounts-candidate",
     feature = "pndr-local-network-candidate"

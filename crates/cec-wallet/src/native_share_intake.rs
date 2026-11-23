@@ -37,6 +37,31 @@ pub enum ShareDraftOutcome {
     Existing { id: Id, revision: Id },
 }
 
+/// Exact terms selected by the native draft caller. All remain unapproved.
+pub struct ReceivingDraftEdit {
+    pub id: Id,
+    pub parent: Option<Id>,
+    pub revision: Id,
+    pub asset: Id,
+    pub amount: u64,
+    pub memo: String,
+    pub private_note: String,
+}
+
+pub struct PreparedReceivingDraftEdit {
+    id: Id,
+    parent: Option<Id>,
+    fields: DraftFields,
+    input: ReceivingDraftInput,
+    receipt: DraftMutation,
+}
+
+impl PreparedReceivingDraftEdit {
+    pub fn receipt(&self) -> DraftMutation {
+        self.receipt
+    }
+}
+
 fn now() -> Result<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -138,6 +163,95 @@ impl ShareIntake {
 }
 
 impl NativeNetwork {
+    /// Capture an exact unapproved edit for this verified receiving package
+    /// before the caller attempts to commit. Keeps known intended terms beside
+    /// the exact original bytes for reopening the editor.
+    pub fn prepare_receiving_draft_edit(
+        &self,
+        account: &AccountRoute,
+        proposal: &VerifiedShareProposal,
+        terms: ReceivingDraftEdit,
+    ) -> Result<PreparedReceivingDraftEdit> {
+        let receiving = proposal.receiving();
+        require(
+            proposal.fixed_request().is_none()
+                && terms.id != [0; 32]
+                && terms.revision != [0; 32]
+                && terms.parent != Some(terms.revision)
+                && terms.amount > 0
+                && crate::pndr_api::memo_valid(&terms.memo)
+                && terms.private_note.len() <= 4096,
+        )?;
+        let input = ReceivingDraftInput {
+            destination: receiving.destination(),
+            delivery_generation: receiving.delivery_generation(),
+        };
+        let fields = DraftFields {
+            rows: vec![DraftRow {
+                input: proposal.bytes().to_vec(),
+                payment: PaymentLeg {
+                    root_hex: hex::encode(receiving.root()),
+                    asset_hex: hex::encode(terms.asset),
+                    amount: terms.amount,
+                },
+            }],
+            memo: terms.memo,
+            private_note: terms.private_note,
+            request_id: None,
+            fee: 0,
+        };
+        let intent = Self::draft_edit_intent(
+            account,
+            terms.id,
+            terms.parent,
+            terms.revision,
+            &fields,
+            Some(input),
+        )?;
+        Ok(PreparedReceivingDraftEdit {
+            id: terms.id,
+            parent: terms.parent,
+            fields,
+            input,
+            receipt: DraftMutation {
+                operation: terms.revision,
+                source: account.digest()?,
+                intent,
+            },
+        })
+    }
+
+    /// Commit the exact edit through the protected NetworkStore CAS. The
+    /// receiving-only proposal stays distinct from recipient trust acceptance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn edit_receiving_draft(
+        &mut self,
+        intake: &ShareIntake,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        proposal: &VerifiedShareProposal,
+        prepared: PreparedReceivingDraftEdit,
+    ) -> Result<()> {
+        intake.check(self, wallet, session, account, proposal)?;
+        require(
+            !self.state.hide_amounts
+                && prepared.receipt.source == account.digest()?
+                && prepared.fields.rows[0].input == proposal.bytes(),
+        )?;
+        self.edit_draft_inner(
+            &intake.token,
+            account,
+            prepared.id,
+            prepared.parent,
+            prepared.receipt.operation,
+            prepared.fields,
+            Some(prepared.input),
+            false,
+        )
+        .map(|_| ())
+    }
+
     /// Capture current selection/account before asynchronous resolution. This
     /// performs no write, contact action, signature, quote or payment action.
     pub fn begin_share_intake(
@@ -300,6 +414,7 @@ impl NativeNetwork {
             parent,
             revision,
             fields,
+            None,
             parent.is_some(),
         )?;
         if replayed {

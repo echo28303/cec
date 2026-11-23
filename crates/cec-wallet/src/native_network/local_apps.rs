@@ -806,6 +806,7 @@ impl NativeNetwork {
             },
             batch: None,
             repeat_payment: false,
+            receiving_input: None,
         });
         state.app_drafts.push(receipt);
         let current = self.current.clone();

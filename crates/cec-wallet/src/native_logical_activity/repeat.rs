@@ -308,6 +308,7 @@ impl NativeNetwork {
             fields: candidate.fields.clone(),
             batch: None,
             repeat_payment: true,
+            receiving_input: None,
         });
         self.commit_guarded(identity.revision, intent, state, || {
             let lease = lease_head()?;

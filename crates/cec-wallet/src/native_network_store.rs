@@ -322,6 +322,13 @@ impl NetworkSnapshot {
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.body
     }
+    pub(crate) fn has_intent(&self, operation: Id, intent: Id) -> Result<bool> {
+        match self.operations.iter().find(|entry| entry.id == operation) {
+            Some(entry) if entry.intent == intent => Ok(true),
+            Some(_) => Err(refused()),
+            None => Ok(false),
+        }
+    }
     pub(crate) fn batch(&self, source: Id, draft: Id, revision: Id) -> Option<&BatchRecord> {
         self.batch_by_id(BatchRecord::group_id(source, draft, revision))
     }
@@ -1144,6 +1151,20 @@ impl NetworkStore {
         Ok(next)
     }
     pub(crate) fn reconcile(&self, operation: Id) -> Result<Option<NetworkSnapshot>> {
+        self.reconcile_matching(operation, None)
+    }
+    pub(crate) fn reconcile_intent(
+        &self,
+        operation: Id,
+        intent: Id,
+    ) -> Result<Option<NetworkSnapshot>> {
+        self.reconcile_matching(operation, Some(intent))
+    }
+    fn reconcile_matching(
+        &self,
+        operation: Id,
+        intent: Option<Id>,
+    ) -> Result<Option<NetworkSnapshot>> {
         self.check()?;
         if operation == [0; 32] {
             return Err(refused());
@@ -1151,20 +1172,20 @@ impl NetworkStore {
         let guard = lease(self.key.root())?;
         let selected = self.read_path(&self.key.root().join(SELECTED))?;
         let Some(candidate) = self.pending()? else {
+            let found = match intent {
+                Some(intent) => selected.has_intent(operation, intent)?,
+                None => selected.operations.iter().any(|entry| entry.id == operation),
+            };
             self.resync_selected()?;
             files::lease_current(&self.key.root().join(LOCK), &guard)?;
             self.check()?;
-            return Ok(selected
-                .operations
-                .iter()
-                .any(|o| o.id == operation)
-                .then_some(selected));
+            return Ok(found.then_some(selected));
         };
         if !candidate.successor_of(&selected)
             || candidate
                 .operations
                 .last()
-                .is_none_or(|o| o.id != operation)
+                .is_none_or(|o| o.id != operation || intent.is_some_and(|i| o.intent != i))
         {
             return Err(WalletError::PersistenceUncertain);
         }

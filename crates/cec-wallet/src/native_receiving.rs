@@ -66,6 +66,7 @@ pub struct ReceivingView {
     pub policy_validity: PolicyValidity,
     pub policy_source: PolicySource,
     pub bundle_id: Option<Id>,
+    pub delivery_generation: Option<u64>,
     pub generation: Option<u64>,
     pub parent: Option<Id>,
     pub issued_at: Option<u64>,
@@ -232,6 +233,7 @@ impl NativeWallet {
             policy_validity: PolicyValidity::Missing,
             policy_source: PolicySource::OriginalEnrollment,
             bundle_id: package.as_ref().map(|p| p.bundle_id()),
+            delivery_generation: package.as_ref().map(ReceivingPackage::delivery_generation),
             generation: package.as_ref().map(|p| p.generation()),
             parent: package.as_ref().map(|p| p.parent()),
             issued_at: package.as_ref().map(|p| p.issued_at()),
@@ -261,7 +263,7 @@ impl NativeWallet {
         };
         details
             .sources
-            .with_current(|| network.ordinary_balance_publish(&token, || ()))??;
+            .with_current(|| network.publish_selected(&token, || ()))??;
         Ok(details)
     }
 }
@@ -317,7 +319,7 @@ impl ReceivingDetails {
         }
         let view = self.cached_view(network)?;
         self.sources.with_current(|| {
-            network.ordinary_balance_publish(&self.token, || {
+            network.publish_selected(&self.token, || {
                 publish(&view, self.package.as_ref().map(|p| p.export()))
             })
         })?

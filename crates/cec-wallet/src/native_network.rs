@@ -28,7 +28,10 @@ mod tests;
 
 #[path = "native_share_intake.rs"]
 mod share_intake;
-pub use share_intake::{ShareDraftChoice, ShareDraftOutcome, ShareIntake};
+pub use share_intake::{
+    PreparedReceivingDraftEdit, ReceivingDraftEdit, ShareDraftChoice, ShareDraftOutcome,
+    ShareIntake,
+};
 
 #[path = "native_batch_editor.rs"]
 mod batch_editor;
@@ -316,6 +319,27 @@ struct Draft {
     batch: Option<BatchDraft>,
     #[serde(default, skip_serializing_if = "is_false")]
     repeat_payment: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receiving_input: Option<ReceivingDraftInput>,
+}
+
+/// Independently checked receiving terms retained with the unchanged signed
+/// input. The selected account supplies context and the payment leg the root.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceivingDraftInput {
+    pub destination: Id,
+    pub delivery_generation: u64,
+}
+
+#[derive(Clone, Copy)]
+pub enum DraftFormat {
+    VerifiedReceiving(ReceivingDraftInput),
+    ExternalApp,
+    Repeat,
+    Request,
+    Batch,
+    Other,
 }
 impl Draft {
     fn selected_fee(&self) -> Option<u64> {
@@ -407,6 +431,15 @@ impl State {
                         .all(|p| p.id != d.id && !p.account.same_source(&d.account))
                     && context_valid(d.account.context.into())
                     && (!d.repeat_payment || d.batch.is_none())
+                    && d.receiving_input.is_none_or(|input| {
+                        input.destination != [0; 32]
+                            && input.delivery_generation != 0
+                            && !d.repeat_payment
+                            && d.batch.is_none()
+                            && d.fields.request_id.is_none()
+                            && d.fields.fee == 0
+                            && matches!(d.fields.rows.as_slice(), [row] if row.payment.valid())
+                    })
                     && encode(&d.fields)?.len() <= MAX_DRAFT_BYTES
                     && match d.batch {
                         None => d.fields.rows.len() <= input::MAX_INPUT_ROWS,
@@ -471,6 +504,27 @@ pub struct DraftView {
     pub fields: DraftFields,
     pub selected_fee: Option<u64>,
     pub app_source: Option<local_apps::LocalAppDraftSource>,
+    pub format: DraftFormat,
+}
+
+/// Opaque native receipt identity for a local unapproved draft mutation.
+/// It retains the exact submitted intent without retaining its private text.
+#[derive(Clone, Copy)]
+pub struct DraftMutation {
+    operation: Id,
+    source: Id,
+    intent: Id,
+}
+
+impl DraftMutation {
+    pub fn operation(&self) -> Id {
+        self.operation
+    }
+}
+
+enum OpenOriginal {
+    Required(Id),
+    Draft(DraftMutation),
 }
 pub struct BatchPreparation {
     token: ViewToken,
@@ -582,18 +636,49 @@ impl NativeNetwork {
             vault,
             borrow_credential(&current),
         )?;
-        Self::open_inner(&mut custody, current, configuration, original)
+        Self::open_inner(
+            &mut custody,
+            current,
+            configuration,
+            original.map(OpenOriginal::Required),
+        )
+    }
+
+    /// Reconcile only this original. If the authenticated store can establish
+    /// its absence, open the current snapshot for an exact receipt query.
+    pub fn open_saved_reconciling(
+        directory: &Path,
+        vault: Id,
+        current: Credential<'_>,
+        configuration: NetworkConfiguration,
+        mutation: DraftMutation,
+    ) -> Result<Self> {
+        let mut custody = ProtectedSetup::open_network_view_custody(
+            directory,
+            vault,
+            borrow_credential(&current),
+        )?;
+        Self::open_inner(
+            &mut custody,
+            current,
+            configuration,
+            Some(OpenOriginal::Draft(mutation)),
+        )
     }
     fn open_inner(
         custody: &mut ProtectedSetup,
         current: Credential<'_>,
         configuration: NetworkConfiguration,
-        original: Option<Id>,
+        original: Option<OpenOriginal>,
     ) -> Result<Self> {
         let initial = Self::initial_state(&configuration);
         let store = custody.open_network_view(current, &encode(&initial)?)?;
-        if let Some(original) = original {
-            require(store.reconcile(original)?.is_some())?;
+        match original {
+            Some(OpenOriginal::Required(id)) => require(store.reconcile(id)?.is_some())?,
+            Some(OpenOriginal::Draft(mutation)) => {
+                store.reconcile_intent(mutation.operation, mutation.intent)?;
+            }
+            None => {}
         }
         let snapshot = store.snapshot()?;
         let state: State = serde_json::from_slice(snapshot.bytes()).map_err(refused)?;
@@ -961,7 +1046,11 @@ impl NativeNetwork {
     // Lock session first, then the same authenticated revision lease used by
     // the writers. A concurrent selection/privacy change cannot slip between
     // the revision check and release of scoped DATA.
-    fn publish_selected<T>(&self, token: &ViewToken, publish: impl FnOnce() -> T) -> Result<T> {
+    pub(crate) fn publish_selected<T>(
+        &self,
+        token: &ViewToken,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T> {
         self.ordinary_balance_cached(token)?;
         let (authority, session) = self.native()?;
         authority
@@ -1246,9 +1335,39 @@ impl NativeNetwork {
         revision: Id,
         fields: DraftFields,
     ) -> Result<()> {
-        self.edit_draft_inner(token, account, id, parent, revision, fields, false)
+        self.edit_draft_inner(token, account, id, parent, revision, fields, None, false)
             .map(|_| ())
     }
+    fn draft_edit_intent(
+        account: &AccountRoute,
+        id: Id,
+        parent: Option<Id>,
+        revision: Id,
+        fields: &DraftFields,
+        receiving_input: Option<ReceivingDraftInput>,
+    ) -> Result<Id> {
+        let body = match receiving_input {
+            Some(input) => encode(&(
+                "receiving-draft-edit-v1",
+                &account.identity,
+                id,
+                parent,
+                revision,
+                fields,
+                input,
+            ))?,
+            None => encode(&(
+                "draft-edit-v1",
+                &account.identity,
+                id,
+                parent,
+                revision,
+                fields,
+            ))?,
+        };
+        Ok(hash(&body))
+    }
+    #[allow(clippy::too_many_arguments)]
     fn edit_draft_inner(
         &mut self,
         token: &ViewToken,
@@ -1257,18 +1376,12 @@ impl NativeNetwork {
         parent: Option<Id>,
         revision: Id,
         fields: DraftFields,
+        receiving_input: Option<ReceivingDraftInput>,
         replace_batch_from_share: bool,
     ) -> Result<bool> {
         self.draft_scope(token, account)?;
         require(id != [0; 32] && revision != [0; 32] && parent != Some(revision))?;
-        let intent = hash(&encode(&(
-            "draft-edit-v1",
-            &account.identity,
-            id,
-            parent,
-            revision,
-            &fields,
-        ))?);
+        let intent = Self::draft_edit_intent(account, id, parent, revision, &fields, receiving_input)?;
         if self.replay(revision, intent)? {
             return Ok(true);
         }
@@ -1297,6 +1410,7 @@ impl NativeNetwork {
                 fields,
                 batch: None,
                 repeat_payment,
+                receiving_input,
             },
         )?;
         Ok(false)
@@ -1308,6 +1422,9 @@ impl NativeNetwork {
         if let Some(old) = state.drafts.iter_mut().find(|d| d.id == next.id) {
             require(old.account == next.account && next.parent == Some(old.revision))?;
             require(snapshot.batch(source, old.id, old.revision).is_none())?;
+            // Preserve the independently checked receiving expectations and
+            // provenance when a different editor targets this working slot.
+            require(old.receiving_input.is_some() == next.receiving_input.is_some())?;
             *old = next;
         } else {
             require(next.parent.is_none() && !state.app_drafts.iter().any(|r| r.id == next.id))?;
@@ -1323,8 +1440,28 @@ impl NativeNetwork {
         token: &ViewToken,
         account: &AccountRoute,
     ) -> Result<Option<DraftView>> {
+        self.publish_draft(token, account, false, |draft| draft)
+    }
+
+    /// Publish editor data only while ordinary display privacy permits it.
+    /// The callback runs under the selected native session and store snapshot.
+    pub fn publish_working_draft<T>(
+        &self,
+        token: &ViewToken,
+        account: &AccountRoute,
+        publish: impl FnOnce(Option<DraftView>) -> T,
+    ) -> Result<T> {
+        self.publish_draft(token, account, true, publish)
+    }
+
+    fn publish_draft<T>(
+        &self,
+        token: &ViewToken,
+        account: &AccountRoute,
+        respect_privacy: bool,
+        publish: impl FnOnce(Option<DraftView>) -> T,
+    ) -> Result<T> {
         self.draft_scope(token, account)?;
-        self.publish(token, || ())?;
         let draft = self
             .state
             .drafts
@@ -1334,19 +1471,34 @@ impl NativeNetwork {
             require(draft.account == account.identity)?;
         }
         let app_source = draft.and_then(|d| self.local_app_draft_source(account, d.id));
-        let (authority, session) = self.native()?;
-        authority
-            .publish_session_cached(session, || {
-                draft.map(|d| DraftView {
-                    id: d.id,
-                    revision: d.revision,
-                    parent: d.parent,
-                    fields: d.fields.clone(),
-                    selected_fee: d.selected_fee(),
-                    app_source,
-                })
-            })
-            .map_err(refused)
+        let format = draft.map(|d| {
+            if self.state.app_drafts.iter().any(|receipt| receipt.id == d.id) {
+                DraftFormat::ExternalApp
+            } else if d.repeat_payment {
+                DraftFormat::Repeat
+            } else if d.fields.request_id.is_some() {
+                DraftFormat::Request
+            } else if d.batch.is_some() {
+                DraftFormat::Batch
+            } else if let Some(input) = d.receiving_input {
+                DraftFormat::VerifiedReceiving(input)
+            } else {
+                DraftFormat::Other
+            }
+        });
+        self.publish_selected(token, || {
+            account.check()?;
+            require(!respect_privacy || !self.state.hide_amounts)?;
+            Ok(publish(draft.zip(format).map(|(d, format)| DraftView {
+                id: d.id,
+                revision: d.revision,
+                parent: d.parent,
+                fields: d.fields.clone(),
+                selected_fee: d.selected_fee(),
+                app_source,
+                format,
+            })))
+        })?
     }
     pub fn draft(&self, token: &ViewToken, account: &AccountRoute, id: Id) -> Result<DraftView> {
         let draft = self
@@ -1366,14 +1518,7 @@ impl NativeNetwork {
         parent: Id,
         operation: Id,
     ) -> Result<()> {
-        self.draft_scope(token, account)?;
-        require(id != [0; 32] && parent != [0; 32] && operation != [0; 32])?;
-        let intent = hash(&encode(&(
-            "draft-discard-v1",
-            &account.identity,
-            id,
-            parent,
-        ))?);
+        let intent = self.draft_discard_receipt(token, account, id, parent, operation)?.intent;
         if self.replay(operation, intent)? {
             return Ok(());
         }
@@ -1386,6 +1531,38 @@ impl NativeNetwork {
         require(state.drafts[index].revision == parent)?;
         state.drafts.remove(index);
         self.commit(operation, intent, state)
+    }
+
+    /// Capture the exact discard intent before attempting its ordinary CAS.
+    pub fn draft_discard_receipt(
+        &self,
+        token: &ViewToken,
+        account: &AccountRoute,
+        id: Id,
+        parent: Id,
+        operation: Id,
+    ) -> Result<DraftMutation> {
+        self.draft_scope(token, account)?;
+        require(id != [0; 32] && parent != [0; 32] && operation != [0; 32])?;
+        Ok(DraftMutation {
+            operation,
+            source: account.digest()?,
+            intent: hash(&encode(&("draft-discard-v1", &account.identity, id, parent))?),
+        })
+    }
+
+    /// Read the exact original from authenticated operation history. This
+    /// does not create or retry a mutation when its original is absent.
+    pub fn query_draft_mutation(
+        &self,
+        token: &ViewToken,
+        account: &AccountRoute,
+        receipt: DraftMutation,
+    ) -> Result<bool> {
+        self.draft_scope(token, account)?;
+        require(receipt.source == account.digest()?)?;
+        let snapshot = self.snapshot.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        self.publish_selected(token, || snapshot.has_intent(receipt.operation, receipt.intent))?
     }
     fn input_routes(&self) -> Vec<InputRoute> {
         self.configuration
