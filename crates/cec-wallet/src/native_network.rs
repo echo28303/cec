@@ -1335,8 +1335,18 @@ impl NativeNetwork {
         revision: Id,
         fields: DraftFields,
     ) -> Result<()> {
-        self.edit_draft_inner(token, account, id, parent, revision, fields, None, false)
-            .map(|_| ())
+        self.edit_draft_inner(
+            token,
+            account,
+            id,
+            parent,
+            revision,
+            fields,
+            None,
+            false,
+            || Ok(()),
+        )
+        .map(|_| ())
     }
     fn draft_edit_intent(
         account: &AccountRoute,
@@ -1378,6 +1388,7 @@ impl NativeNetwork {
         fields: DraftFields,
         receiving_input: Option<ReceivingDraftInput>,
         replace_batch_from_share: bool,
+        permit_write: impl FnOnce() -> Result<()>,
     ) -> Result<bool> {
         self.draft_scope(token, account)?;
         require(id != [0; 32] && revision != [0; 32] && parent != Some(revision))?;
@@ -1400,7 +1411,7 @@ impl NativeNetwork {
             .drafts
             .iter()
             .any(|draft| draft.id == id && draft.repeat_payment);
-        self.install_draft(
+        self.install_draft_guarded(
             revision,
             intent,
             Draft {
@@ -1413,10 +1424,20 @@ impl NativeNetwork {
                 repeat_payment,
                 receiving_input,
             },
+            permit_write,
         )?;
         Ok(false)
     }
     fn install_draft(&mut self, revision: Id, intent: Id, next: Draft) -> Result<()> {
+        self.install_draft_guarded(revision, intent, next, || Ok(()))
+    }
+    fn install_draft_guarded(
+        &mut self,
+        revision: Id,
+        intent: Id,
+        next: Draft,
+        permit_write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let source = hash(&encode(&next.account)?);
         let mut state = self.state.clone();
         let snapshot = self.snapshot.as_ref().ok_or(WalletError::RecoveryGuarded)?;
@@ -1432,7 +1453,7 @@ impl NativeNetwork {
             state.drafts.push(next);
         }
         // The same state validation and store CAS own occupancy for all formats.
-        self.commit(revision, intent, state)
+        self.commit_guarded(revision, intent, state, permit_write)
     }
     /// Discover the selected account's current draft after navigation or cold
     /// reopen. Absence is explicit and never manufactures a fresh draft.
@@ -1524,6 +1545,20 @@ impl NativeNetwork {
         parent: Id,
         operation: Id,
     ) -> Result<()> {
+        self.discard_draft_guarded(token, account, id, parent, operation, || Ok(()))
+    }
+
+    /// As with the ordinary exact discard, a replay only acknowledges the
+    /// original. A new write first needs the host's last non-reentrant check.
+    pub fn discard_draft_guarded(
+        &mut self,
+        token: &ViewToken,
+        account: &AccountRoute,
+        id: Id,
+        parent: Id,
+        operation: Id,
+        permit_write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let intent = self
             .draft_discard_receipt(token, account, id, parent, operation)?
             .intent;
@@ -1538,7 +1573,7 @@ impl NativeNetwork {
             .ok_or(WalletError::RecoveryGuarded)?;
         require(state.drafts[index].revision == parent)?;
         state.drafts.remove(index);
-        self.commit(operation, intent, state)
+        self.commit_guarded(operation, intent, state, permit_write)
     }
 
     /// Capture the exact discard intent before attempting its ordinary CAS.

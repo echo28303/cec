@@ -101,16 +101,20 @@ impl ShareIntake {
         require(self.generation == network.share_generation && self.account == account.digest()?)?;
         let selected = network.recipient_trust_context(&self.token, wallet)?;
         require(selected == account.context())?;
-        let time = now()?;
-        require(time >= self.clock_floor.get())?;
-        self.clock_floor.set(time);
-        proposal.ensure_current(time).map_err(refused)?;
+        self.check_time(proposal)?;
         if let Some(request) = proposal.fixed_request() {
             if let PayerRule::RestrictedPayer(payer) = request.request().body().payer_rule {
                 require(self.payer == Some(payer.contact_exchange_bytes()))?;
             }
         }
         Ok(())
+    }
+
+    fn check_time(&self, proposal: &VerifiedShareProposal) -> Result<()> {
+        let time = now()?;
+        require(time >= self.clock_floor.get())?;
+        self.clock_floor.set(time);
+        proposal.ensure_current(time).map_err(refused)
     }
 
     /// A valid object for another independently selected context suggests only
@@ -232,6 +236,7 @@ impl NativeNetwork {
         account: &AccountRoute,
         proposal: &VerifiedShareProposal,
         prepared: PreparedReceivingDraftEdit,
+        permit_write: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         intake.check(self, wallet, session, account, proposal)?;
         require(
@@ -248,6 +253,12 @@ impl NativeNetwork {
             prepared.fields,
             Some(prepared.input),
             false,
+            || {
+                permit_write()?;
+                intake
+                    .check_time(proposal)
+                    .map_err(|_| WalletError::ContactExpired)
+            },
         )
         .map(|_| ())
     }
@@ -416,6 +427,7 @@ impl NativeNetwork {
             fields,
             None,
             parent.is_some(),
+            || Ok(()),
         )?;
         if replayed {
             Ok(ShareDraftOutcome::Duplicate { id, revision })
