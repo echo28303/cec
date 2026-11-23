@@ -1381,7 +1381,8 @@ impl NativeNetwork {
     ) -> Result<bool> {
         self.draft_scope(token, account)?;
         require(id != [0; 32] && revision != [0; 32] && parent != Some(revision))?;
-        let intent = Self::draft_edit_intent(account, id, parent, revision, &fields, receiving_input)?;
+        let intent =
+            Self::draft_edit_intent(account, id, parent, revision, &fields, receiving_input)?;
         if self.replay(revision, intent)? {
             return Ok(true);
         }
@@ -1472,7 +1473,12 @@ impl NativeNetwork {
         }
         let app_source = draft.and_then(|d| self.local_app_draft_source(account, d.id));
         let format = draft.map(|d| {
-            if self.state.app_drafts.iter().any(|receipt| receipt.id == d.id) {
+            if self
+                .state
+                .app_drafts
+                .iter()
+                .any(|receipt| receipt.id == d.id)
+            {
                 DraftFormat::ExternalApp
             } else if d.repeat_payment {
                 DraftFormat::Repeat
@@ -1518,7 +1524,9 @@ impl NativeNetwork {
         parent: Id,
         operation: Id,
     ) -> Result<()> {
-        let intent = self.draft_discard_receipt(token, account, id, parent, operation)?.intent;
+        let intent = self
+            .draft_discard_receipt(token, account, id, parent, operation)?
+            .intent;
         if self.replay(operation, intent)? {
             return Ok(());
         }
@@ -1547,7 +1555,12 @@ impl NativeNetwork {
         Ok(DraftMutation {
             operation,
             source: account.digest()?,
-            intent: hash(&encode(&("draft-discard-v1", &account.identity, id, parent))?),
+            intent: hash(&encode(&(
+                "draft-discard-v1",
+                &account.identity,
+                id,
+                parent,
+            ))?),
         })
     }
 
@@ -1562,7 +1575,9 @@ impl NativeNetwork {
         self.draft_scope(token, account)?;
         require(receipt.source == account.digest()?)?;
         let snapshot = self.snapshot.as_ref().ok_or(WalletError::RecoveryGuarded)?;
-        self.publish_selected(token, || snapshot.has_intent(receipt.operation, receipt.intent))?
+        self.publish_selected(token, || {
+            snapshot.has_intent(receipt.operation, receipt.intent)
+        })?
     }
     fn input_routes(&self) -> Vec<InputRoute> {
         self.configuration

@@ -1174,7 +1174,10 @@ impl NetworkStore {
         let Some(candidate) = self.pending()? else {
             let found = match intent {
                 Some(intent) => selected.has_intent(operation, intent)?,
-                None => selected.operations.iter().any(|entry| entry.id == operation),
+                None => selected
+                    .operations
+                    .iter()
+                    .any(|entry| entry.id == operation),
             };
             self.resync_selected()?;
             files::lease_current(&self.key.root().join(LOCK), &guard)?;

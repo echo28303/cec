@@ -20,6 +20,7 @@ const HEADER_LEN: usize = MAGIC.len() + 1 + 4 + 4;
 /// 64-byte opaque local key. The shortest key produces 215 bytes, longest 278.
 pub const MAX_REFERENCE_BYTES: usize = 278;
 pub const MAX_LOCATOR_KEY_BYTES: usize = 64;
+pub const MAX_COMPLETE_RECEIVING_BYTES: usize = HEADER_LEN + MAX_PACKAGE_BYTES;
 pub const MAX_COMPLETE_BYTES: usize = HEADER_LEN + MAX_PACKAGE_BYTES + FIXED_REQUEST_LEN;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -348,6 +349,29 @@ pub fn verify_complete(
     };
     Ok(VerifiedShareProposal {
         content,
+        encoded: bytes.to_vec(),
+        verified_at: trusted_now,
+    })
+}
+
+/// Authenticate only a receiving proposal. This route has no payer or request
+/// terms and uses the complete original signed receiving history.
+pub fn verify_complete_receiving(
+    bytes: &[u8],
+    recipient: ContactPublicKey,
+    delivery: &Context,
+    destination: Id,
+    trusted_now: u64,
+) -> ShareResult<VerifiedShareProposal> {
+    let (purpose, receiving, _) = decode_complete(bytes)?;
+    if purpose != SharePurpose::Receiving {
+        return Err(ShareError::UnsupportedPurpose);
+    }
+    let receiving =
+        ReceivingPackage::verify(receiving, recipient, delivery, destination, trusted_now)
+            .map_err(|_| ShareError::Authentication)?;
+    Ok(VerifiedShareProposal {
+        content: VerifiedContent::Receiving(receiving),
         encoded: bytes.to_vec(),
         verified_at: trusted_now,
     })
