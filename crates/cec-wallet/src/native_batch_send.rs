@@ -289,9 +289,8 @@ fn part_intent(legs: &[PaymentLeg], memo: &str) -> Result<Id> {
 
 impl BatchOwner<'_> {
     fn identity(&self) -> Result<Id> {
-        self.client
-            .check_managed_session(&self.wallet.authority, self.session)
-            .map_err(refused)?;
+        self.wallet
+            .check_managed_client(self.session, self.client)?;
         self.client.managed_identity().map_err(refused)
     }
 }
@@ -540,7 +539,7 @@ impl NativeNetwork {
                     && recipient.destination == policy.destination(),
             )?;
         }
-        self.ordinary_balance_publish(&token, || check_batch_clock(&data))??;
+        self.publish_selected(&token, || check_batch_clock(&data))??;
         Ok(AcquiredPlan {
             source,
             context,
@@ -617,7 +616,7 @@ impl NativeNetwork {
         };
         self.revalidate_batch_plan(&owner, &plan.acquired, inputs, 0)?;
         let summary = plan.acquired.summary(None, None, &[], 0)?;
-        self.ordinary_balance_publish(&plan.acquired.token, || {
+        self.publish_selected(&plan.acquired.token, || {
             check_batch_clock(&plan.acquired.data)?;
             let result = publish(&summary);
             plan.displayed = true;
@@ -679,7 +678,7 @@ impl NativeNetwork {
                 .is_none(),
         )?;
         let token = plan.acquired.token.clone();
-        self.ordinary_balance_publish(&token, || NativeBatchSelection {
+        self.publish_selected(&token, || NativeBatchSelection {
             record,
             token: token.clone(),
             initial: Some(plan.acquired),
@@ -711,7 +710,7 @@ impl NativeNetwork {
         let record = self
             .batch_record(source, id, revision)?
             .ok_or(WalletError::RecoveryGuarded)?;
-        self.ordinary_balance_publish(&token, || NativeBatchSelection {
+        self.publish_selected(&token, || NativeBatchSelection {
             record,
             token: token.clone(),
             initial: None,
@@ -823,7 +822,7 @@ impl NativeNetwork {
         let summary = plan.summary(Some(record), Some(&proposal), &prior, offset)?;
         let current_parts = plan.parts();
         if current_parts.is_empty() {
-            return self.ordinary_balance_publish(&plan.token, || {
+            return self.publish_selected(&plan.token, || {
                 Err(BatchPartReviewFailure::Unavailable(Box::new(summary)))
             })?;
         }
@@ -856,7 +855,7 @@ impl NativeNetwork {
             },
         )?;
         let token = plan.token.clone();
-        Ok(self.ordinary_balance_publish(&token, || NativeBatchReview {
+        Ok(self.publish_selected(&token, || NativeBatchReview {
             acquired: plan,
             record: record.clone(),
             part: index,
@@ -888,7 +887,7 @@ impl NativeNetwork {
         };
         let offset = review.record.parts[review.part].start;
         self.revalidate_batch_plan(&owner, &review.acquired, inputs, offset)?;
-        self.ordinary_balance_publish(&review.acquired.token, || {
+        self.publish_selected(&review.acquired.token, || {
             check_batch_clock(&review.acquired.data)?;
             let result = publish(&review.summary, &review.view);
             review.displayed = true;
@@ -984,7 +983,7 @@ impl NativeNetwork {
             require(retained_original.as_ref().is_some_and(|original| {
                 original.request_sha256_hex() == hex::encode(request_hash)
             }))?;
-            self.ordinary_balance_publish(&token, || check_batch_clock(&review.acquired.data))??;
+            self.publish_selected(&token, || check_batch_clock(&review.acquired.data))??;
             Ok(authorization)
         })();
         match result {
@@ -1376,7 +1375,12 @@ impl NativeNetwork {
         {
             return Err(WalletError::PersistenceUncertain);
         }
-        let legs: Vec<_> = draft.fields.rows.iter().map(|row| row.payment.clone()).collect();
+        let legs: Vec<_> = draft
+            .fields
+            .rows
+            .iter()
+            .map(|row| row.payment.clone())
+            .collect();
         for part in &record.parts {
             if part_intent(&legs[part.start..part.end], &draft.fields.memo)? != part.intent {
                 return Err(WalletError::PersistenceUncertain);
