@@ -3924,12 +3924,15 @@ mod s08_fixed_request_tests {
         };
         assert!(reply.valid_for(&command));
         let mut different = serde_json::to_value(&command).unwrap();
+        let reviewed_bundle = different["receiving_bundle_id_hex"].clone();
         different["receiving_bundle_id_hex"] = serde_json::Value::String("80".repeat(32));
-        let changed_bundle = serde_json::from_value::<Command>(different.clone()).unwrap();
+        let changed_bundle =
+            serde_json::from_slice::<Command>(&serde_json::to_vec(&different).unwrap()).unwrap();
         assert!(!reply.valid_for(&changed_bundle));
-        different["receiving_bundle_id_hex"] = serde_json::to_value(&command).unwrap()["receiving_bundle_id_hex"].clone();
+        different["receiving_bundle_id_hex"] = reviewed_bundle;
         different["memo"] = serde_json::Value::String("other terms".into());
-        let changed_memo = serde_json::from_value::<Command>(different).unwrap();
+        let changed_memo =
+            serde_json::from_slice::<Command>(&serde_json::to_vec(&different).unwrap()).unwrap();
         assert!(!reply.valid_for(&changed_memo));
     }
 }
