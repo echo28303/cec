@@ -717,6 +717,24 @@ impl OriginalCommandRoute {
         let retained = self.resolve(client)?;
         self.recorded_response_for_resolved_original(client, &retained)
     }
+
+    /// Local attempt evidence is independent of settlement and actor status.
+    /// An attempt lock alone can survive a failure before the receipt or IPC.
+    pub fn delivery_evidence(&self) -> Result<OriginalDeliveryEvidence> {
+        let client = &self.client;
+        let retained = self.resolve(client)?;
+        let locked = client.has_original_delivery_lock(retained.local_request_id())?;
+        let evidence = match client.read_recorded_response(&retained) {
+            Ok(None) if !locked => OriginalDeliveryEvidence::RetainedUnattempted,
+            Err(ClientError::UnknownQueryOriginal) if locked => {
+                OriginalDeliveryEvidence::AttemptLockOnly
+            }
+            Ok(Some(_)) if locked => OriginalDeliveryEvidence::AttemptReceipt,
+            Ok(_) | Err(ClientError::UnknownQueryOriginal) => return Err(ClientError::Context),
+            Err(error) => return Err(error),
+        };
+        self.publish_observation(client, evidence)
+    }
     pub fn deliver_once_authorized(
         &self,
         authorization: &WireAuthorization,
@@ -732,6 +750,15 @@ impl OriginalCommandRoute {
         client.managed_identity()?;
         client.deliver_once_authorized(&retained, authorization)
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OriginalDeliveryEvidence {
+    RetainedUnattempted,
+    AttemptLockOnly,
+    AttemptReceipt,
 }
 
 #[derive(Clone)]
@@ -2135,6 +2162,53 @@ impl RuntimeClient {
         let command_id = bound_original_command_id(&command, binding.context)?;
         if self.protection.is_none()
             || account == [0; 32]
+
+    fn has_original_delivery_lock(&self, id: &str) -> Result<bool> {
+        if !identifier(id) {
+            return Err(ClientError::Invalid);
+        }
+        match fs::symlink_metadata(self.state.join(format!("{id}.delivery.lock"))) {
+            Ok(metadata)
+                if metadata.is_file()
+                    && metadata.uid() == owner()
+                    && metadata.mode() & 0o777 == 0o600
+                    && metadata.len() == 0 =>
+            {
+                Ok(true)
+            }
+            Ok(_) => Err(ClientError::PrivateFile),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(ClientError::Io),
+        }
+    }
+
+    fn has_original_delivery_records(&self, id: &str) -> Result<bool> {
+        self.managed_identity()?;
+        private_directory(&self.state)?;
+        let key = self.protection.as_ref().ok_or(ClientError::Authorization)?;
+        private_directory(key.root())?;
+        for path in [self.request_path(id)?, self.receipt_path(id)?] {
+            match fs::symlink_metadata(path) {
+                Ok(_) => return Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(_) => return Err(ClientError::Io),
+            }
+        }
+        self.has_original_delivery_lock(id)
+    }
+
+    /// Native handoff admission checks this specific ID in the owning stores.
+    /// A request, receipt, or lock without a valid route stays unavailable.
+    pub(crate) fn check_original_route_exists(&self, id: &str) -> Result<bool> {
+        if self.has_original_route(id)? {
+            return Ok(true);
+        }
+        if self.has_original_delivery_records(id)? {
+            return Err(ClientError::Context);
+        }
+        self.check_live()?;
+        Ok(false)
+    }
             || binding.backend.version == 0
             || binding.backend.genesis != binding.context.genesis
             || binding.backend.configuration != binding.context.configuration
@@ -5461,6 +5535,113 @@ mod tests {
         let observed = std::thread::spawn(move || {
             let (mut stream, _) = sink.accept().unwrap();
             stream
+
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    fn s02_retained_payment_cold_check_preserves_exact_attempt_boundary() {
+        const CHILD_ROOT: &str = "CEC_S02_TEST_COLD_HANDOFF_ROOT";
+        const ACCOUNT: crate::Id = [91; 32];
+        let binding = route_binding(10);
+        let draft = [92; 32];
+        let revision = [93; 32];
+        let id = crate::native_send_planning::draft_original_id(ACCOUNT, draft, revision);
+        let successor =
+            crate::native_send_planning::draft_original_id(ACCOUNT, draft, [94; 32]);
+        let TypedRuntimeCommand::ContactPayment {
+            operation: crate::pndr_api::Command::Confirm { quote, .. },
+        } = route_confirmation(&binding)
+        else {
+            unreachable!("the fixture has a Confirm command");
+        };
+        let command = |command_id: &str| TypedRuntimeCommand::ContactPayment {
+            operation: crate::pndr_api::Command::Confirm {
+                command_id: command_id.to_owned(),
+                quote: quote.clone(),
+            },
+        };
+        let open = |root: &Path| {
+            let authority = InteractiveAuthority::new([81; 32], true, [82; 32]).unwrap();
+            let session = authority
+                .open_session_if(&authority.authentication_stamp().unwrap())
+                .unwrap();
+            let key =
+                crate::protected_records::SelectedRecordKey::from_persisted(
+                    [71; 32], [72; 32], [73; 32], [74; 32], root,
+                )
+                .unwrap();
+            Arc::new(
+                RuntimeClient::open_protected_managed(
+                    &root.join("runtime.sock"),
+                    &root.join("state"),
+                    key,
+                    authority,
+                    session,
+                )
+                .unwrap(),
+            )
+        };
+        let verify = |client: Arc<RuntimeClient>| {
+            assert!(client.check_original_route_exists(&id).unwrap());
+            assert!(!client.check_original_route_exists(&successor).unwrap());
+            let exact = client.load_original_route(&binding, ACCOUNT, &id).unwrap();
+            let retained = exact.load_original().unwrap();
+            assert_eq!(exact.local_request_id(), id);
+            assert_eq!(retained.request_sha256_hex(), exact.request_sha256_hex());
+            assert_eq!(encode(retained.command()).unwrap(), encode(&command(&id)).unwrap());
+            assert_eq!(
+                exact.delivery_evidence().unwrap(),
+                OriginalDeliveryEvidence::RetainedUnattempted
+            );
+            assert!(exact.recorded_response_with_client(&client).unwrap().is_none());
+            assert!(matches!(
+                client.deliver_once(&retained),
+                Err(ClientError::Authorization)
+            ));
+            assert!(!client.receipt_path(&id).unwrap().exists());
+            assert!(!client.has_original_delivery_lock(&id).unwrap());
+        };
+        if let Some(path) = std::env::var_os(CHILD_ROOT) {
+            let client = open(Path::new(&path));
+            let (ids, complete) = client.activity_local_original_ids().unwrap();
+            assert!(complete && ids.contains(&id));
+            verify(client);
+            return;
+        }
+        let fixture = Fixture::new();
+        let client = open(&fixture.directory);
+        assert!(!client.check_original_route_exists(&id).unwrap());
+
+        // A known exact request with no owning route cannot prove absence.
+        client.retain(command(&successor)).unwrap();
+        assert!(matches!(
+            client.check_original_route_exists(&successor),
+            Err(ClientError::Context)
+        ));
+        fs::remove_file(client.request_path(&successor).unwrap()).unwrap();
+
+        INTERRUPT_ORIGINAL_ROUTE.with(|fault| fault.set(true));
+        assert!(matches!(
+            client.retain_bound(&binding, ACCOUNT, command(&id)),
+            Err(ClientError::Io)
+        ));
+        assert!(!client.request_path(&id).unwrap().exists());
+        let path = client.original_route_path(&id).unwrap();
+        let original = fs::read(&path).unwrap();
+        drop(client);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runtime_client::tests::s02_retained_payment_cold_check_preserves_exact_attempt_boundary",
+            ])
+            .env(CHILD_ROOT, &fixture.directory)
+            .output()
+            .unwrap();
+        assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(!fixture.directory.join("runtime.sock").exists());
+        verify(open(&fixture.directory));
+    }
+
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
             let mut length = [0; 4];

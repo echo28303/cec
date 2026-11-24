@@ -2066,6 +2066,9 @@ mod batch_send;
 pub(crate) use batch_send::classify_batch_child;
 pub use batch_send::*;
 
+#[path = "native_send_handoff.rs"]
+mod send_handoff;
+
 #[path = "native_fee_states.rs"]
 mod fee_states;
 use fee_states::AccelerationPreferences;

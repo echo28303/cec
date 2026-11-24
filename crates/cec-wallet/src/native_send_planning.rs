@@ -138,7 +138,7 @@ redacted!(
     SendApprovalFailure
 );
 
-fn draft_original_id(account: Id, draft: Id, revision: Id) -> String {
+pub(crate) fn draft_original_id(account: Id, draft: Id, revision: Id) -> String {
     let mut digest = Sha256::new();
     digest.update(b"CEC-NATIVE-SINGLE-SEND-ORIGINAL-v1");
     digest.update(account);
