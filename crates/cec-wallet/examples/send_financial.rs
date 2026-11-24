@@ -67,14 +67,18 @@ use std::{
 type Id = [u8; 32];
 const SLOT: [u8; 16] = [0x33; 16];
 const PASSWORD: &[u8] = b"S03 disposable local monetary test custody";
+static GUI_S02_PASSWORD: OnceLock<Vec<u8>> = OnceLock::new();
 fn random() -> Id {
     random_package_id().unwrap()
 }
 fn credential() -> Credential<'static> {
     Credential::Password {
         slot: SLOT,
-        password: PASSWORD,
+        password: fixture_password(),
     }
+}
+fn fixture_password() -> &'static [u8] {
+    GUI_S02_PASSWORD.get().map(Vec::as_slice).unwrap_or(PASSWORD)
 }
 fn now() -> u64 {
     SystemTime::now()
@@ -469,6 +473,7 @@ fn configuration(context: AccountContext) -> NetworkConfiguration {
             Fixture::W21ManagedBalance | Fixture::W21ManagedBalanceR2 => {
                 "Disposable S16 signed managed balance fixture"
             }
+            Fixture::GuiS02 => "Disposable S02 payment network",
             _ => "S03 isolated signed monetary fixture",
         }
         .into(),
@@ -535,6 +540,7 @@ fn main() {
         Fixture::W21RepeatR3,
         Fixture::W21ManagedBalance,
         Fixture::W21ManagedBalanceR2,
+        Fixture::GuiS02,
         Fixture::W21ProtectionRepair,
     ]
     .into_iter()
@@ -543,6 +549,18 @@ fn main() {
     FIXTURE.set(kind).unwrap();
     let workers: Workers = serde_json::from_value(selected["workers"].clone()).unwrap();
     let phase = std::env::args().skip(2).collect::<Vec<_>>();
+    if kind == Fixture::GuiS02 {
+        assert_eq!(config, root().join("selection.json"));
+        assert_eq!(selected["schema"], "cec-wallet-gui-s02-direct-selection-v1");
+        let path = root().join("password");
+        if phase == ["--phase", "identity"] {
+            put(&path, hex::encode(random()).as_bytes());
+        }
+        let password = fs::read(path).unwrap();
+        assert_eq!(password.len(), 64);
+        assert!(password.iter().all(u8::is_ascii_hexdigit));
+        GUI_S02_PASSWORD.set(password).unwrap();
+    }
     let protection_repair = kind == Fixture::W21ProtectionRepair;
     let resume_protection = phase == ["--phase", "w21-protection-resume-v6"];
     let integrated_protection = phase == ["--phase", "w21-integrated-protection"];

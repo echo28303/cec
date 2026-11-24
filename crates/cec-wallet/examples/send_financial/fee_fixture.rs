@@ -9,6 +9,8 @@ mod capacity_fixture;
 mod direct_send;
 #[path = "integrated_managed.rs"]
 mod integrated_managed;
+#[path = "gui_s02_setup.rs"]
+mod gui_s02_setup;
 use cec_abci::{cli::NamProfileFiles, client_trust::GuardMode};
 use cec_api::{Code, Request};
 use cec_core::{conditional::FeeGroup, pndr_s28_capacity::DposS06Local};
@@ -83,7 +85,7 @@ fn identity() {
                 .create_root(
                     Protection::Password {
                         slot: SLOT,
-                        password: PASSWORD,
+                        password: fixture_password(),
                     },
                     credential(),
                 )
@@ -1844,6 +1846,10 @@ pub(super) fn run(workers: &Workers) {
         }
     }
     let setup: Value = serde_json::from_slice(&fs::read(&selection).unwrap()).unwrap();
+    if fixture() == Fixture::GuiS02 {
+        assert_eq!(phase, ["--phase", "gui-s02-setup"]);
+        return gui_s02_setup::run(&env, workers, &authorization);
+    }
     let managed_schema = match fixture() {
         Fixture::W21ManagedBalance => Some("cec-wallet-w21-w27-s16-managed-balance-selection-v1"),
         Fixture::W21ManagedBalanceR2 => Some("cec-wallet-w21-w27-s16-managed-balance-r2-selection-v1"),

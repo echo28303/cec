@@ -49,6 +49,7 @@ pub enum Fixture {
     W21RepeatR3,
     W21ManagedBalance,
     W21ManagedBalanceR2,
+    GuiS02,
     W21ProtectionRepair,
 }
 impl Fixture {
@@ -76,6 +77,7 @@ impl Fixture {
             Self::W21RepeatR3 => cec_core::pndr_dpos_s06_binding::REPEAT_R3_ROOT,
             Self::W21ManagedBalance => cec_core::pndr_dpos_s06_binding::MANAGED_BALANCE_ROOT,
             Self::W21ManagedBalanceR2 => cec_core::pndr_dpos_s06_binding::MANAGED_BALANCE_R2_ROOT,
+            Self::GuiS02 => cec_core::pndr_dpos_s06_binding::GUI_S02_ROOT,
             Self::W21ProtectionRepair => cec_core::pndr_s28_grant::WALLET_W21_W27_S04_ROOT,
         })
     }
@@ -84,7 +86,7 @@ impl Fixture {
         self.is_fee_fixture()
             || self.is_lifecycle_fixture()
             || self.is_direct_fixture()
-            || matches!(self, Self::W21ManagedBalance | Self::W21ManagedBalanceR2)
+            || matches!(self, Self::W21ManagedBalance | Self::W21ManagedBalanceR2 | Self::GuiS02)
     }
 
     pub fn is_direct_fixture(self) -> bool {
@@ -801,6 +803,7 @@ impl NativeWallet {
             Fixture::W21Repeat,
             Fixture::W21RepeatR2,
             Fixture::W21RepeatR3,
+            Fixture::GuiS02,
         ]
         .into_iter()
         .find(|fixture| selected.directory() == fixture.root().join("custody/p/account"));

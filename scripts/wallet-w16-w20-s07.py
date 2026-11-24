@@ -242,7 +242,7 @@ def prepare(lab, controller, selection, selected, label):
 
 
 def run(lab, controller, selection, selected, *, phase, label, startup_budget, monetary_gate,
-        live_height, expected_ordinary_admissions):
+        live_height, expected_ordinary_admissions, observe=observe_activity):
     executable = prepare(lab, controller, selection, selected, label)
     driver = NATIVE / "bin/cec-lab-driver.py"
     lab = controller.load("w16_w20_frozen_cec_lab", driver)
@@ -282,9 +282,9 @@ def run(lab, controller, selection, selected, *, phase, label, startup_budget, m
         if monetary_gate:
             lab.require(before == expected_counters(0), f"{label}_INITIAL_MONETARY_COUNTERS")
         try:
-            observe_activity(lab, controller, history, handovers, executable, selection,
-                             phase=phase, label=label, startup_budget=startup_budget,
-                             live_height=live_height)
+            observe(lab, controller, history, handovers, executable, selection,
+                    phase=phase, label=label, startup_budget=startup_budget,
+                    live_height=live_height)
         finally:
             after = history.monetary_counts()
             controller.save(lab, ROOT / "monetary-counters-after.json", after)
