@@ -4041,6 +4041,7 @@ def dpos_s06_run_path(path):
                           repeat.parent.with_name("s16m3") / "native",
                           Path("/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s02/r1/native"),
                           Path("/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s02/r2/native"),
+                          Path("/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s02/r3/native"),
                           wallet_w03_s08 / "r1/native",
                           wallet_w03_s07 / "r1/native", wallet_w03_s07 / "r2/native",
                           wallet_w03_s05 / "r1/native", wallet_w03_s05 / "r2/native",

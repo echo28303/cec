@@ -199,7 +199,8 @@ fn enroll(
     )
     .unwrap();
     let clock = WallClock::start();
-    let required_until = time + FUNDED_SECONDS;
+    let funded_seconds = fixture().gui_s02_funded_seconds().unwrap_or(FUNDED_SECONDS);
+    let required_until = time.checked_add(funded_seconds).unwrap();
     for index in [1, 2, 0] {
         let owner = &mut owners[index];
         // Recipients have published their signed policies. The payer's local
@@ -1852,6 +1853,13 @@ pub(super) fn run(workers: &Workers) {
         match phase.as_slice() {
             [flag, name] if flag == "--phase" && name == "gui-s02-setup" => {
                 return gui_s02_setup::run(&env, workers, &authorization);
+            }
+            [flag, name]
+                if flag == "--phase"
+                    && name == "gui-s02-recipient-preflight"
+                    && fixture() == Fixture::GuiS02R3 =>
+            {
+                return gui_s02_accounting::recipient_preflight(&env);
             }
             [flag, name, original, request_sha256]
                 if flag == "--phase"

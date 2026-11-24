@@ -14,12 +14,15 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
     let before = monetary_counts(&env.genesis);
     save("validator-before.json", &before);
     let (owners, services, clock) = enroll(env, owner_keys, workers, |_| {});
-    let required_until = u64::from_be_bytes(
+    let funding_origin = u64::from_be_bytes(
         fs::read(root().join("funding-origin"))
             .unwrap()
             .try_into()
             .unwrap(),
-    ) + FUNDED_SECONDS;
+    );
+    let required_until = funding_origin
+        .checked_add(fixture().gui_s02_funded_seconds().unwrap())
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(required_until.checked_sub(now()).unwrap());
 
     let recipient = &owners[1];

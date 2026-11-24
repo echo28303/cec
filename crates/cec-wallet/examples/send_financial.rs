@@ -473,7 +473,9 @@ fn configuration(context: AccountContext) -> NetworkConfiguration {
             Fixture::W21ManagedBalance | Fixture::W21ManagedBalanceR2 => {
                 "Disposable S16 signed managed balance fixture"
             }
-            Fixture::GuiS02 | Fixture::GuiS02R2 => "Disposable S02 payment network",
+            Fixture::GuiS02 | Fixture::GuiS02R2 | Fixture::GuiS02R3 => {
+                "Disposable S02 payment network"
+            }
             _ => "S03 isolated signed monetary fixture",
         }
         .into(),
@@ -542,6 +544,7 @@ fn main() {
         Fixture::W21ManagedBalanceR2,
         Fixture::GuiS02,
         Fixture::GuiS02R2,
+        Fixture::GuiS02R3,
         Fixture::W21ProtectionRepair,
     ]
     .into_iter()
@@ -553,6 +556,10 @@ fn main() {
     if let Some(schema) = kind.gui_s02_selection_schema() {
         assert_eq!(config, root().join("selection.json"));
         assert_eq!(selected["schema"], schema);
+        let funded_seconds = selected.get("funded_seconds").map_or(1_800, |value| {
+            value.as_u64().expect("invalid S02 funded term")
+        });
+        assert_eq!(funded_seconds, kind.gui_s02_funded_seconds().unwrap());
         let path = root().join("password");
         if phase == ["--phase", "identity"] {
             put(&path, hex::encode(random()).as_bytes());

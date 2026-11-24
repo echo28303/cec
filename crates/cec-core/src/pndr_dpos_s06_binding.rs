@@ -33,6 +33,13 @@ pub const GUI_S02_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S02_ROOT;
 pub const GUI_S02_BINDING_SCHEMA: &str = "cec-wallet-gui-s02-direct-binding-v1";
 pub const GUI_S02_R2_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S02_R2_ROOT;
 pub const GUI_S02_R2_BINDING_SCHEMA: &str = "cec-wallet-gui-s02-direct-r2-binding-v1";
+pub const GUI_S02_R3_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S02_R3_ROOT;
+pub const GUI_S02_R3_BINDING_SCHEMA: &str = "cec-wallet-gui-s02-direct-r3-binding-v1";
+pub const GUI_S02_BINDINGS: [(&str, &str); 3] = [
+    (GUI_S02_ROOT, GUI_S02_BINDING_SCHEMA),
+    (GUI_S02_R2_ROOT, GUI_S02_R2_BINDING_SCHEMA),
+    (GUI_S02_R3_ROOT, GUI_S02_R3_BINDING_SCHEMA),
+];
 
 pub fn lifecycle_binding_schema(root: &std::path::Path) -> Option<&'static str> {
     [
@@ -46,10 +53,9 @@ pub fn lifecycle_binding_schema(root: &std::path::Path) -> Option<&'static str> 
         (REPEAT_R3_ROOT, REPEAT_R3_BINDING_SCHEMA),
         (MANAGED_BALANCE_ROOT, MANAGED_BALANCE_BINDING_SCHEMA),
         (MANAGED_BALANCE_R2_ROOT, MANAGED_BALANCE_BINDING_SCHEMA),
-        (GUI_S02_ROOT, GUI_S02_BINDING_SCHEMA),
-        (GUI_S02_R2_ROOT, GUI_S02_R2_BINDING_SCHEMA),
     ]
         .into_iter()
+        .chain(GUI_S02_BINDINGS)
         .find_map(|(path, schema)| (root.as_os_str() == std::path::Path::new(path).as_os_str()).then_some(schema))
 }
 
@@ -72,10 +78,8 @@ pub fn is_wallet_financial_schema(value: &Value) -> bool {
                 | REPEAT_R2_BINDING_SCHEMA
                 | REPEAT_R3_BINDING_SCHEMA
                 | MANAGED_BALANCE_BINDING_SCHEMA
-                | GUI_S02_BINDING_SCHEMA
-                | GUI_S02_R2_BINDING_SCHEMA
         )
-    )
+    ) || GUI_S02_BINDINGS.iter().any(|(_, schema)| value.as_str() == Some(*schema))
 }
 pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/run-02/restored/bob";
 pub const PREFLIGHT_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/preflight-02/restored/bob";
@@ -350,11 +354,12 @@ mod tests {
                 crossed["restored_owner_root"] = json!(format!("{other}/restored/bob"));
                 assert!(verify(&crossed).is_err());
             }
-            if matches!(schema, GUI_S02_BINDING_SCHEMA | GUI_S02_R2_BINDING_SCHEMA) {
-                let other = if root == GUI_S02_ROOT { GUI_S02_R2_ROOT } else { GUI_S02_ROOT };
-                let mut crossed = selected.clone();
-                crossed["restored_owner_root"] = json!(format!("{other}/restored/bob"));
-                assert!(verify(&crossed).is_err());
+            if GUI_S02_BINDINGS.iter().any(|(_, binding)| *binding == schema) {
+                for (other, _) in GUI_S02_BINDINGS.into_iter().filter(|(other, _)| *other != root) {
+                    let mut crossed = selected.clone();
+                    crossed["restored_owner_root"] = json!(format!("{other}/restored/bob"));
+                    assert!(verify(&crossed).is_err());
+                }
             }
             for crossed_schema in [
                 FINANCIAL_BINDING_SCHEMA,
@@ -367,9 +372,9 @@ mod tests {
                 REPEAT_R2_BINDING_SCHEMA,
                 REPEAT_R3_BINDING_SCHEMA,
                 MANAGED_BALANCE_BINDING_SCHEMA,
-                GUI_S02_BINDING_SCHEMA,
-                GUI_S02_R2_BINDING_SCHEMA,
-            ] {
+            ]
+            .into_iter()
+            .chain(GUI_S02_BINDINGS.into_iter().map(|(_, schema)| schema)) {
                 if crossed_schema != schema {
                     let mut crossed_schema_binding = selected.clone();
                     crossed_schema_binding["schema_version"] = json!(crossed_schema);

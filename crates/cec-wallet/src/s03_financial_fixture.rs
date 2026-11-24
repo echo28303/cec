@@ -51,6 +51,7 @@ pub enum Fixture {
     W21ManagedBalanceR2,
     GuiS02,
     GuiS02R2,
+    GuiS02R3,
     W21ProtectionRepair,
 }
 impl Fixture {
@@ -80,6 +81,7 @@ impl Fixture {
             Self::W21ManagedBalanceR2 => cec_core::pndr_dpos_s06_binding::MANAGED_BALANCE_R2_ROOT,
             Self::GuiS02 => cec_core::pndr_dpos_s06_binding::GUI_S02_ROOT,
             Self::GuiS02R2 => cec_core::pndr_dpos_s06_binding::GUI_S02_R2_ROOT,
+            Self::GuiS02R3 => cec_core::pndr_dpos_s06_binding::GUI_S02_R3_ROOT,
             Self::W21ProtectionRepair => cec_core::pndr_s28_grant::WALLET_W21_W27_S04_ROOT,
         })
     }
@@ -96,6 +98,15 @@ impl Fixture {
         match self {
             Self::GuiS02 => Some("cec-wallet-gui-s02-direct-selection-v1"),
             Self::GuiS02R2 => Some("cec-wallet-gui-s02-direct-r2-selection-v1"),
+            Self::GuiS02R3 => Some("cec-wallet-gui-s02-direct-r3-selection-v1"),
+            _ => None,
+        }
+    }
+
+    pub fn gui_s02_funded_seconds(self) -> Option<u64> {
+        match self {
+            Self::GuiS02 | Self::GuiS02R2 => Some(1_800),
+            Self::GuiS02R3 => Some(3_600),
             _ => None,
         }
     }
@@ -169,9 +180,9 @@ fn root() -> &'static Path {
     Path::new(ROOT)
 }
 fn gui_s02_payer_root(directory: &Path) -> Result<&'static Path> {
-    [Fixture::GuiS02, Fixture::GuiS02R2]
+    cec_core::pndr_dpos_s06_binding::GUI_S02_BINDINGS
         .into_iter()
-        .map(Fixture::root)
+        .map(|(root, _)| Path::new(root))
         .find(|root| directory == root.join("custody/p/account"))
         .ok_or(WalletError::RecoveryGuarded)
 }
@@ -842,6 +853,7 @@ impl NativeWallet {
             Fixture::W21RepeatR3,
             Fixture::GuiS02,
             Fixture::GuiS02R2,
+            Fixture::GuiS02R3,
         ]
         .into_iter()
         .find(|fixture| selected.directory() == fixture.root().join("custody/p/account"));
