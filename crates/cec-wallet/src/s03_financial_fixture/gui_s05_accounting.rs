@@ -213,7 +213,6 @@ impl NativeWallet {
                 outbox.command == command
                     && outbox.tx == candidate_id
                     && request.command == command
-                    && request.local_command == *original
                     && request.matches_intent(&intent)?
                     && request.fee == quote.fee
                     && request.legs.len() == quote.legs.len()

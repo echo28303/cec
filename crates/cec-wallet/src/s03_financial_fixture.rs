@@ -26,7 +26,7 @@ use std::{
 };
 
 mod gui_s05_accounting;
-pub use gui_s05_accounting::{GuiS05Accounting, GuiS05OriginalAccounting};
+pub use gui_s05_accounting::{GuiS05Accounting, GuiS05Incoming, GuiS05OriginalAccounting};
 
 pub const ROOT: &str = cec_core::pndr_s28_grant::WALLET_W16_W20_S03_ROOT;
 /// Exact isolated selections that share the ordinary protected setup paths.

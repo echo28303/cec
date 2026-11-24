@@ -39,6 +39,9 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
                 &recipient.account,
                 |view, bytes| {
                     assert!(view.original_protection_retained);
+                    if s05 {
+                        assert_eq!(view.generation, Some(1));
+                    }
                     let bytes = bytes.unwrap();
                     let policy = ReceivingPackage::verify(
                         bytes,
