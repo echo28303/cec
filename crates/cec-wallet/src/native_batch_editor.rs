@@ -1206,6 +1206,12 @@ impl NativeNetwork {
         Ok(draft)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_managed_batch_occupancy(&self, account: &AccountRoute) -> Result<bool> {
+        self.managed_batch_existing(account)
+            .map(|draft| draft.is_some())
+    }
+
     /// Recover protected expectations even when a saved policy expired.
     /// The host must keep the returned DATA inside the native workspace guard.
     pub fn managed_batch_recipient_inputs(

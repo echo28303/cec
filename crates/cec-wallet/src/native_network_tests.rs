@@ -1764,6 +1764,7 @@ fn s14_durable_app_candidate_precedes_revoke_and_recovers_exactly() {
         .open_methods(current())
         .unwrap();
     network.attach_native(&wallet, &session).unwrap();
+    assert!(!network.test_managed_batch_occupancy(&account).unwrap());
     let key = SigningKey::from_bytes(&random());
     let public_key = key.verifying_key().to_bytes();
     let enrollment = network
@@ -1911,6 +1912,15 @@ fn s14_durable_app_candidate_precedes_revoke_and_recovers_exactly() {
         .unwrap()
         .unwrap();
     assert_eq!(retained.revision, revision);
+    assert!(matches!(retained.format, DraftFormat::ExternalApp));
+    let selected_file = fixture.directory.join("network-view-v1");
+    let before = fs::read(&selected_file).unwrap();
+    assert!(matches!(
+        network.test_managed_batch_occupancy(&account),
+        Err(WalletError::RecoveryGuarded)
+    ));
+    assert_eq!(fs::read(&selected_file).unwrap(), before);
+    assert!(!fixture.directory.join("network-view-v1-candidate").exists());
     let source = retained.app_source.unwrap();
     assert_eq!(source.request_digest, request_digest(&request).unwrap());
     assert!(source.permission_revoked);

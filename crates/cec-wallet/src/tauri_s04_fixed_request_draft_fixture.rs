@@ -165,6 +165,12 @@ fn exercise(stage: &Path, root: &Path, env: &SetupEnvironment<'_>, phase: &str) 
             alternative.at + 300,
         );
         let before = fs::read(&selected_file).unwrap();
+        assert!(matches!(
+            network.test_managed_batch_occupancy(&account),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        assert_eq!(fs::read(&selected_file).unwrap(), before);
+        assert!(!candidate_file.exists());
         for (bytes, receiving, expected) in [
             (
                 retained.bytes(),
@@ -242,6 +248,7 @@ fn exercise(stage: &Path, root: &Path, env: &SetupEnvironment<'_>, phase: &str) 
         std::process::exit(0);
     }
     assert!(current.is_none() && recovered.is_none());
+    assert!(!network.test_managed_batch_occupancy(&account).unwrap());
     let offer = Offer::new(context);
     let payer = wallet
         .acquire_receiving(&session, &network, &account)
