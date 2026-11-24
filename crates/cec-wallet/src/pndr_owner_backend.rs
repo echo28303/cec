@@ -9365,7 +9365,6 @@ fn receive_only_command(command: &TypedRuntimeCommand, abort_trade: Option<Id>) 
     matches!(
         command,
         TypedRuntimeCommand::Status
-            | TypedRuntimeCommand::OrdinaryBalances
             | TypedRuntimeCommand::Sync
             | TypedRuntimeCommand::Stop
             | TypedRuntimeCommand::ReceivedSpendability { .. }
@@ -9446,7 +9445,6 @@ fn receiving_actor_refuses_original_continuation_and_financial_commands() {
     ));
     for command in [
         TypedRuntimeCommand::Status,
-        TypedRuntimeCommand::OrdinaryBalances,
         TypedRuntimeCommand::Sync,
         TypedRuntimeCommand::Stop,
         TypedRuntimeCommand::ReceivedSpendability {

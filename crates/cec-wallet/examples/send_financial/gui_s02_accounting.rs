@@ -342,17 +342,8 @@ fn recipient_evidence(
         output.amount.exact().unwrap().atomic().0,
         u128::from(expected.atoms)
     );
-    let balances = client.ordinary_balances().ok();
-    if output.status == NativeIncomingStatus::Available {
-        let cut = incoming.availability_cut.as_ref().unwrap();
-        let balance = balances
-            .as_ref()
-            .expect("eligible receipt has coherent balances");
-        assert_eq!(&balance.cut, cut);
-        let (_, reserved, available) = activity_fixture::cec_funding(balance);
-        assert_eq!(reserved, 0);
-        assert!(available >= u128::from(expected.atoms));
-    }
+    assert_eq!(output.status, NativeIncomingStatus::Received);
+    assert!(incoming.availability_cut.is_none());
     assert_eq!(client.financial_dispatch_counts(), (0, 0));
     drop(client);
     let stopped = recipient.wallet.close().unwrap().unwrap();
