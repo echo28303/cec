@@ -546,6 +546,12 @@ impl PersonalStore {
         self.check(&admit)?;
         let lease = self.lease()?;
         let snapshot = self.read(false)?;
+        if !matches!(
+            snapshot.record_origin(id),
+            Some(PersonalValue::Contact { .. })
+        ) {
+            return Err(WalletError::UnknownOperation);
+        }
         let row = snapshot
             .selected_records()
             .find(|row| row.id == id)
@@ -553,10 +559,7 @@ impl PersonalStore {
         if row.conflicted {
             return Err(WalletError::PersonalConflict);
         }
-        let value = row
-            .value
-            .filter(|value| matches!(value, PersonalValue::Contact { .. }))
-            .ok_or(WalletError::UnknownOperation)?;
+        let value = row.value.ok_or(WalletError::TerminalOperation)?;
         if row.revision != revision {
             return Err(WalletError::PersonalConflict);
         }
@@ -818,6 +821,8 @@ impl PersonalStore {
                 let selected = self.read(false)?;
                 if let Some(revision) = selected.matching_mutation_revision(expected)? {
                     check_origin(mutation_origin(&selected, expected)?)?;
+                    self.check(&admit)?;
+                    sync_selected(self.key.root())?;
                     receipt = Some((expected.record_id, revision));
                 }
             }
