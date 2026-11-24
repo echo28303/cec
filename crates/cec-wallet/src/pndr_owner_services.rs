@@ -3919,7 +3919,7 @@ impl PndrOwnerServices {
             .inspect_err(|error| eprintln!("PNDR_OWNER_CONFIG stage=ORIGINAL_ARCHIVE_AUTHORITY reason=RECOVERY_KIT_READ class={error}"))?;
         let a = self.read_record(&selected.endpoint_root.join("sa/config"), 16384)?;
         let b = self.read_record(&selected.endpoint_root.join("sb/config"), 16384)?;
-        cec_core::pndr_s28_grant::verify_local_archive_authority(
+        let authority = cec_core::pndr_s28_grant::verify_local_archive_authority(
             &original.0,
             &enrollment,
             &kit,
@@ -3927,6 +3927,11 @@ impl PndrOwnerServices {
             binding.capacity,
         )
         .map_err(|_| WalletError::Artifact)?;
+        if run_root == cec_core::pndr_dpos_s06_binding::GUI_S03_R1_ROOT
+            && self.config.required_until > authority.max_funded_until
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
         Ok(true)
     }
     /// Require the additional audit. Ordinary archives execute the enrolled
@@ -6960,11 +6965,15 @@ impl PndrOwnerServices {
             return false;
         };
         let descriptor = self.genesis.ledger().descriptor();
+        let ordinary_role = ["p", "q"].into_iter().any(|role| {
+            self.config.endpoint_root == root.join(role)
+                && self.config.owner_root == root.join("custody").join(role).join("account")
+        });
+        let receive_only_role = schema == cec_core::pndr_dpos_s06_binding::GUI_S03_R1_BINDING_SCHEMA
+            && self.config.endpoint_root == root.join("r")
+            && self.config.owner_root == root.join("custody/r/account");
         self.protected.is_some()
-            && ["p", "q"].into_iter().any(|role| {
-                self.config.endpoint_root == root.join(role)
-                    && self.config.owner_root == root.join("custody").join(role).join("account")
-            })
+            && (ordinary_role || receive_only_role)
             && self.config.history_blocks == root.join("history")
             && descriptor.dpos_s06_local()
             && descriptor.local_pndr_authorization().is_some_and(|permit| {
@@ -6973,22 +6982,23 @@ impl PndrOwnerServices {
     }
 
     #[cfg(feature = "pndr-local-network-candidate")]
-    pub(crate) fn is_gui_s02_recipient_history(&self) -> bool {
-        use cec_core::pndr_dpos_s06_binding::{GUI_S02_R2_ROOT, GUI_S02_R3_ROOT};
+    pub(crate) fn is_gui_receive_history(&self) -> bool {
+        use cec_core::pndr_dpos_s06_binding::{GUI_S02_R2_ROOT, GUI_S02_R3_ROOT, GUI_S03_R1_ROOT};
         self.is_w16_w20_s07_history()
-            && [GUI_S02_R2_ROOT, GUI_S02_R3_ROOT].into_iter().any(|root| {
-                self.config.endpoint_root.as_os_str() == Path::new(root).join("q").as_os_str()
-            })
+            && (self.config.endpoint_root.parent() == Some(Path::new(GUI_S03_R1_ROOT))
+                || [GUI_S02_R2_ROOT, GUI_S02_R3_ROOT].into_iter().any(|root| {
+                    self.config.endpoint_root.as_os_str() == Path::new(root).join("q").as_os_str()
+                }))
     }
 
     #[cfg(feature = "pndr-local-network-candidate")]
-    pub(crate) fn advance_gui_s02_recipient_history(
+    pub(crate) fn advance_gui_receive_history(
         &self,
         wallet: &mut WalletV2,
         view: &mut VerifiedIncremental,
         deadline: Instant,
     ) -> Result<()> {
-        if !self.is_gui_s02_recipient_history() {
+        if !self.is_gui_receive_history() {
             return Err(WalletError::RecoveryGuarded);
         }
         let height = self.available_w16_w20_s06_history(view.height());
@@ -8349,7 +8359,7 @@ impl PndrOwnerServices {
         // fixture root. Only the path-only request and encrypted catalog
         // objects cross this transport boundary. Opening keys stays in root.
         #[cfg(feature = "pndr-local-network-candidate")]
-        let transport = if self.is_gui_s02_recipient_history()
+        let transport = if self.is_gui_receive_history()
             && self.config.discovery_original
                 == self.config.endpoint_root.join("own-receive-original")
             && self.config.receive_enrollment
@@ -8508,11 +8518,15 @@ impl PndrOwnerServices {
                 self.read_record(&output, bound)
             }
         )?;
-        // The fresh R3 coordinator uploads and checks Q's encrypted recovery
-        // key in both catalogs before publishing provider readiness.
+        // These coordinators upload and check the selected receiving
+        // recovery key in both catalogs before publishing provider readiness.
         let require_enrolled_key = transport.is_some()
-            && self.config.endpoint_root.parent()
-                == Some(Path::new(cec_core::pndr_dpos_s06_binding::GUI_S02_R3_ROOT));
+            && [
+                cec_core::pndr_dpos_s06_binding::GUI_S02_R3_ROOT,
+                cec_core::pndr_dpos_s06_binding::GUI_S03_R1_ROOT,
+            ]
+            .into_iter()
+            .any(|root| self.config.endpoint_root.parent() == Some(Path::new(root)));
         drop(transport);
         let copies = stage!("DECODE_OBJECTS", decode_discovery(&raw, pair.capacity))?;
         if copies[0].len() != copies[1].len()

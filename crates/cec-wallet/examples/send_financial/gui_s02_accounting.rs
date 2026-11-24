@@ -1,36 +1,53 @@
 //! Verify one payment already released by the ordinary GUI. The sender is
-//! read from the stopped protected store. Only the receiver's own signed-history
-//! intake and incoming discovery may do work.
+//! read from the stopped protected store. The S03 readback also uses passive
+//! reads of the recipient's independently authenticated owner.
 use super::*;
 use cec_nam::operation::AdmissionPolicy;
 use cec_wallet::{
-    native_network::NativeIncomingStatus,
+    native_network::{
+        NativeActivityBody, NativeActivityDirection, NativeActivityFilter, NativeIncomingStatus,
+        NativeLogicalActivityKind,
+    },
     native_session::NativeTrustInput,
     ordinary_balances::OrdinaryBalances,
-    pndr_owner_runtime::{OwnerRuntimeConfig, ReleaseSettings},
-    runtime_client::OriginalDeliveryEvidence,
+    pndr_owner_runtime::{OwnerRuntimeConfig, OwnerRuntimeReport, ReleaseSettings},
+    runtime_client::{ClientError, OriginalDeliveryEvidence},
     runtime_ipc::{RuntimeResponse, TypedRuntimeCommand},
     s03_financial_fixture::GuiS02Accounting,
 };
 
+#[derive(Clone, Copy)]
+enum GuiSelection {
+    S02,
+    S03,
+}
+
 fn selected_live_manifest(env: &SetupEnvironment<'_>) -> Value {
+    selected_manifest(env, GuiSelection::S02)
+}
+
+fn selected_manifest(env: &SetupEnvironment<'_>, selection: GuiSelection) -> Value {
+    let (env_prefix, file_prefix, schema) = match selection {
+        GuiSelection::S02 => ("CEC_S02", "gui-s02-selection-", "cec-tauri-s02-live-v1"),
+        GuiSelection::S03 => ("CEC_S03", "gui-s03-selection-", "cec-tauri-s03-live-r1-v1"),
+    };
     assert_eq!(
-        PathBuf::from(std::env::var_os("CEC_S02_FIXTURE_STAGE").unwrap()),
+        PathBuf::from(std::env::var_os(format!("{env_prefix}_FIXTURE_STAGE")).unwrap()),
         root()
     );
-    let name = std::env::var("CEC_S02_SELECTION_NAME").unwrap();
+    let name = std::env::var(format!("{env_prefix}_SELECTION_NAME")).unwrap();
     let height: u64 = name
-        .strip_prefix("gui-s02-selection-")
+        .strip_prefix(file_prefix)
         .and_then(|name| name.strip_suffix(".json"))
         .unwrap()
         .parse()
         .unwrap();
     assert!(height > env.original_height);
-    assert_eq!(name, format!("gui-s02-selection-{height}.json"));
-    let expected = std::env::var("CEC_S02_SELECTION_SHA256").unwrap();
+    assert_eq!(name, format!("{file_prefix}{height}.json"));
+    let expected = std::env::var(format!("{env_prefix}_SELECTION_SHA256")).unwrap();
     assert_eq!(hex::encode(sha(&root().join(&name))), expected);
     let manifest: Value = load(&name);
-    assert_eq!(manifest["schema"], "cec-tauri-s02-live-v1");
+    assert_eq!(manifest["schema"], schema);
     assert_eq!(manifest["root"], json!(root()));
     assert_eq!(manifest["original_height"], env.original_height);
     assert_eq!(
@@ -226,11 +243,23 @@ fn open_live_recipient(
     manifest: &Value,
     contact_root: &str,
 ) -> (Owner, RuntimeClient, Instant) {
-    check_owner_files(manifest, "q");
-    let mut recipient = open_retained_role(env, Role::Recipient);
-    let config: OwnerRuntimeConfig = load("q-runtime.json");
-    assert!(config.receive_only);
-    assert_eq!(config.own_contact_root_hex, contact_root);
+    open_managed_role(env, manifest, Role::Recipient, true, Some(contact_root))
+}
+
+fn open_managed_role(
+    env: &SetupEnvironment<'_>,
+    manifest: &Value,
+    role: Role,
+    receive_only: bool,
+    contact_root: Option<&str>,
+) -> (Owner, RuntimeClient, Instant) {
+    check_owner_files(manifest, role.name());
+    let mut recipient = open_retained_role(env, role);
+    let config: OwnerRuntimeConfig = load(&format!("{}-runtime.json", role.name()));
+    assert_eq!(config.receive_only, receive_only);
+    if let Some(contact_root) = contact_root {
+        assert_eq!(config.own_contact_root_hex, contact_root);
+    }
     assert_eq!(config.owner_root, recipient.request.directory);
     assert_eq!(config.socket, config.owner_root.join("actor.sock"));
     assert_eq!(config.history_blocks, env.history_blocks);
@@ -255,7 +284,7 @@ fn open_live_recipient(
     };
     let input = NativeTrustInput::new(
         cec_api::id(manifest["pin"]["sha256"].as_str().unwrap()).unwrap(),
-        "Independently selected S02 signed pin".into(),
+        "Independently selected GUI signed pin".into(),
         manifest["pin"]["path"].as_str().unwrap().into(),
         env.history_helper.into(),
         env.engine_genesis.into(),
@@ -273,6 +302,17 @@ fn open_live_recipient(
             (Instant::now() + Duration::from_secs(120)).min(deadline),
         )
         .unwrap();
+    if matches!(role, Role::Onward) {
+        assert!(receive_only);
+        let mut wrong_role: OwnerRuntimeConfig =
+            serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+        wrong_role.receive_only = false;
+        assert!(matches!(
+            recipient.wallet.start(&recipient.session, wrong_role, deadline),
+            Err(cec_wallet::WalletError::RecoveryGuarded)
+        ));
+        assert!(!config.socket.exists());
+    }
     let socket = config.socket.clone();
     let state = config.owner_root.join("runtime-client");
     recipient
@@ -388,6 +428,393 @@ pub(super) fn recipient_preflight(env: &SetupEnvironment<'_>) {
     );
 }
 
+/// Establish the ordinary recipient's baseline and independently exercise the
+/// receive-only role on the same isolated provider route before P can approve.
+pub(super) fn s03_recipient_preflight(env: &SetupEnvironment<'_>) {
+    let started = Instant::now();
+    let manifest = selected_manifest(env, GuiSelection::S03);
+    let enrollment: Value = load("receiving-evidence.json");
+    let recipient_root = enrollment["contact_root"].as_str().unwrap();
+    let before: Value = load("validator-before.json");
+    assert_eq!(monetary_counts(&env.genesis), before);
+    let ordinary = preflight_role(env, &manifest, Role::Recipient, recipient_root, false);
+    let receive_only = preflight_role(env, &manifest, Role::Onward, recipient_root, true);
+    let after = monetary_counts(&env.genesis);
+    assert_eq!(after, before);
+    println!(
+        "{}",
+        json!({
+            "schema": "cec-wallet-gui-s03-recipient-provider-preflight-v1",
+            "passed": true,
+            "contact_root": recipient_root,
+            "bundle_id": enrollment["bundle_id"],
+            "policy_commitment": enrollment["policy_commitment"],
+            "funded_until": manifest["funded_until"],
+            "ordinary": ordinary,
+            "receive_only": receive_only,
+            "validator_counts_before": before,
+            "validator_counts_after": after,
+            "elapsed_seconds": started.elapsed().as_secs_f64(),
+        })
+    );
+}
+
+fn preflight_role(
+    env: &SetupEnvironment<'_>,
+    manifest: &Value,
+    role: Role,
+    recipient_root: &str,
+    receive_only: bool,
+) -> Value {
+    let expected_root = (!receive_only).then_some(recipient_root);
+    let (owner, client, deadline) =
+        open_managed_role(env, manifest, role, receive_only, expected_root);
+    let client = Arc::new(client);
+    sync(&owner, &client, env);
+    let status = client.status_details().unwrap();
+    let native_cut = serde_json::to_value(
+        owner
+            .wallet
+            .current_chain_observation(&owner.session)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(status.verified_height > env.original_height);
+    assert_eq!(status.private_scan_height, status.verified_height);
+    assert_eq!(native_cut["state_height"], status.verified_height);
+    assert_eq!(status.pending_commands, 0);
+    assert!(!status.paused && !status.seed_only_guard && !status.contradiction_guard);
+
+    let mut baseline = None;
+    let mut read_only_quote_refused = false;
+    if receive_only {
+        // Quote is a structurally valid request with no grant, proof or
+        // submission. The receiving-only actor must refuse it before planning.
+        let quote = WalletCommand::Quote {
+            legs: vec![cec_wallet::pndr_api::PaymentLeg {
+                root_hex: recipient_root.to_owned(),
+                asset_hex: hex::encode(NATIVE),
+                amount: 1,
+            }],
+            memo: String::new(),
+            request_id: None,
+            fee: TARGET_FEE,
+        };
+        assert!(quote.valid());
+        assert!(matches!(
+            client.contact_payment(quote),
+            Err(ClientError::RuntimeRefused)
+        ));
+        read_only_quote_refused = true;
+    } else {
+        let selected: OrdinaryBalances = load("recipient-before.json");
+        let observed = client.ordinary_balances().unwrap();
+        assert!(selected.valid() && observed.valid());
+        assert_eq!(observed.wallet_id, selected.wallet_id);
+        assert_eq!(observed.cut.verified_height, status.verified_height);
+        assert_eq!(activity_fixture::cec_funding(&observed), (0, 0, 0));
+        assert_eq!(observed.coverage.enumerated_notes, 0);
+        assert!(observed.assets.is_empty() && selected.assets.is_empty());
+        assert_eq!(activity_page(&owner, &client).0["rows"], json!([]));
+        baseline = Some(observed);
+    }
+
+    let first = discover_recipient(&owner, &client);
+    let mut completion = first.clone();
+    while completion.status == ResponseStatus::Accepted && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(
+            Instant::now() < deadline,
+            "recipient provider preflight expired"
+        );
+        completion = discover_recipient(&owner, &client);
+    }
+    let joined = close_passive_recipient(owner, client);
+    assert_eq!(
+        completion.status,
+        ResponseStatus::Observed,
+        "{} discovery preflight refused or pending: {:?}",
+        role.name(),
+        completion.error_code
+    );
+    assert!(completion.error_code.is_none());
+    assert!(matches!(
+        completion.contact_payment,
+        Some(WalletResponse::Discovery {
+            new_requests: 0,
+            new_payments: 0,
+        })
+    ));
+    assert!(joined.network_jobs_started >= 1);
+    json!({
+        "role": role.name(),
+        "receive_only": receive_only,
+        "before_discovery_owner_status": status,
+        "before_discovery_native_cut": native_cut,
+        "baseline_ordinary_balances": baseline,
+        "read_only_quote_refused": read_only_quote_refused,
+        "role_change_refused": receive_only,
+        "discovery_initial_status": first.status,
+        "discovery_initial_code": first.error_code,
+        "discovery_completion_status": completion.status,
+        "discovery_result": completion.contact_payment,
+        "financial_dispatch_counts": [0, 0],
+        "stop_report": joined,
+    })
+}
+
+fn close_passive_recipient(mut owner: Owner, client: Arc<RuntimeClient>) -> OwnerRuntimeReport {
+    assert_eq!(client.financial_dispatch_counts(), (0, 0));
+    drop(client);
+    let joined = owner.wallet.close().unwrap().unwrap();
+    assert_eq!(joined.proof_jobs_started, 0);
+    assert_eq!(joined.worker_failures, 0);
+    assert_eq!(joined.unfinished_workers, 0);
+    assert!(joined.terminal_error.is_none());
+    joined
+}
+
+fn activity_page(
+    owner: &Owner,
+    client: &Arc<RuntimeClient>,
+) -> (Value, Option<cec_wallet::native_network::NativeActivityKey>) {
+    let window = owner
+        .network
+        .acquire_logical_activity(&owner.wallet, &owner.session, &owner.account, client, None)
+        .unwrap();
+    let (mut page, key) = owner
+        .network
+        .publish_logical_activity_page(
+            &owner.wallet,
+            &owner.session,
+            &owner.account,
+            client,
+            None,
+            &window,
+            &NativeActivityFilter::default(),
+            cec_wallet::pndr_api::MAX_ACTIVITY,
+            None,
+            |page| {
+                assert!(page.next.is_none() && !page.coverage.may_have_more_owner_history);
+                assert!(!page.coverage.incoming_partial && !page.coverage.exact_originals_partial);
+                let key = match page.rows.as_slice() {
+                    [] => None,
+                    [row] => {
+                        assert_eq!(row.kind, NativeLogicalActivityKind::Incoming);
+                        assert_eq!(row.direction, NativeActivityDirection::Received);
+                        assert!(row.original_id.is_none());
+                        Some(row.key)
+                    }
+                    _ => panic!("disposable recipient has unexpected extra Activity rows"),
+                };
+                (serde_json::to_value(page).unwrap(), key)
+            },
+        )
+        .unwrap();
+    if let Some(key) = key {
+        page["detail"] = owner
+            .network
+            .publish_logical_activity_detail(
+                &owner.wallet,
+                &owner.session,
+                &owner.account,
+                client,
+                None,
+                &window,
+                &key,
+                |detail| {
+                    assert!(matches!(&detail.body, NativeActivityBody::Incoming(_)));
+                    serde_json::to_value(detail).unwrap()
+                },
+            )
+            .unwrap();
+    }
+    (page, key)
+}
+
+fn s03_recipient_evidence(
+    env: &SetupEnvironment<'_>,
+    manifest: &Value,
+    settlement: RecipientSettlement<'_>,
+) -> Value {
+    let (owner, client, deadline) =
+        open_managed_role(env, manifest, Role::Recipient, false, Some(settlement.root));
+    let client = Arc::new(client);
+
+    // The normal Activity index must find the receipt without our being told
+    // which transaction to select by the sender or any renderer state.
+    let (activity, key) = activity_page(&owner, &client);
+    assert!(key.is_some());
+    let id = activity["rows"][0]["transaction_id"].as_str().unwrap();
+    assert_eq!(id, hex::encode(settlement.candidate));
+    assert_eq!(activity["detail"]["row"], activity["rows"][0]);
+    let WalletResponse::IncomingActivity { facts } = client
+        .contact_payment(WalletCommand::IncomingActivity {
+            tx_id_hex: id.to_owned(),
+        })
+        .unwrap()
+    else {
+        panic!("recipient owner did not return authenticated incoming DATA");
+    };
+    let [output] = facts.outputs.as_slice() else {
+        panic!("expected exactly one incoming output owned by Q");
+    };
+    let index = settlement.expected_index.unwrap();
+    assert_eq!(output.output_index, index);
+    assert_eq!(output.asset, NATIVE);
+    assert_eq!(output.received_height, settlement.inclusion);
+    assert_eq!(output.amount.atomic().0, u128::from(settlement.principal));
+    assert!(output.eligible_at_cut);
+    let eligibility = facts
+        .availability
+        .as_ref()
+        .expect("missing owning eligibility");
+    assert_eq!(
+        eligibility.service_valid_until_unix,
+        manifest["funded_until"].as_u64().unwrap()
+    );
+    assert!(now() < eligibility.service_valid_until_unix);
+    assert_eq!(facts.transaction_id_hex, id);
+
+    let before: OrdinaryBalances = load("recipient-before.json");
+    let after = client.ordinary_balances().unwrap();
+    assert!(before.valid() && after.valid());
+    assert_eq!(before.wallet_id, after.wallet_id);
+    assert_eq!(facts.context.wallet_id, after.wallet_id);
+    assert_eq!(facts.context.selection.network, after.cut.network);
+    assert_eq!(facts.context.selection.config, after.cut.config);
+    assert_eq!(facts.context.selection.profile, after.cut.profile);
+    assert_eq!(facts.context.selection.genesis, after.cut.genesis);
+    assert_eq!(eligibility.cut, after.cut);
+    assert_eq!(facts.observation.height, after.cut.verified_height);
+    assert_eq!(facts.observation.height, after.cut.private_scan_height);
+    assert!(facts.observation.height >= settlement.inclusion);
+    assert_eq!(activity["coverage"]["checkpoint"], json!(facts.observation));
+    assert_eq!(activity_fixture::cec_funding(&before), (0, 0, 0));
+    let principal = u128::from(settlement.principal);
+    assert_eq!(
+        activity_fixture::cec_funding(&after),
+        (principal, 0, principal)
+    );
+    assert_eq!(after.assets.len(), 1);
+    assert_eq!(
+        after.coverage.enumerated_notes,
+        before.coverage.enumerated_notes + 1
+    );
+    assert_eq!(after.coverage.spent_notes, 0);
+    assert_eq!(before.coverage.spent_notes, 0);
+    let witness = client.received_spendability(id).unwrap();
+    assert_eq!(witness.owned_output_count, 1);
+    assert_eq!(witness.witness_verified_output_count, 1);
+    assert_eq!(witness.verified_height, after.cut.verified_height);
+    assert_eq!(witness.private_scan_height, after.cut.private_scan_height);
+    assert!(witness.spendable());
+
+    let retained = recipient_command_inventory(&owner, &client);
+    let joined = close_passive_recipient(owner, client);
+    assert_eq!(joined.network_jobs_started, 0);
+
+    // Verify Q's cut separately from P's inclusion/settlement replay.
+    let replay = VerifiedReplay::replay_until(
+        &env.genesis,
+        env.history_helper,
+        env.engine_genesis,
+        env.history_blocks,
+        facts.observation.height,
+        deadline,
+    )
+    .unwrap();
+    let successor = replay
+        .verify_follow_on_until(
+            &env.genesis,
+            env.history_helper,
+            env.engine_genesis,
+            env.history_blocks,
+            deadline,
+        )
+        .unwrap();
+    assert_eq!(successor.height, facts.observation.height + 1);
+    let ledger = replay.ledger();
+    assert_eq!(
+        hex::encode(ledger.state_hash()),
+        facts.observation.state_hash_hex
+    );
+    assert_eq!(
+        Some(hex::encode(replay.native_tip())),
+        facts.observation.block_hash_hex
+    );
+    assert_eq!(ledger.committed_payments().len(), 1);
+    let committed = &ledger.committed_payments()[0];
+    assert_eq!(committed.payment().tx_id(), &settlement.candidate);
+    assert_eq!(committed.height(), settlement.inclusion);
+    let commitment = settlement.commitments[usize::from(index)];
+    assert_eq!(
+        committed.payment().commitments()[usize::from(index)],
+        commitment
+    );
+    assert_eq!(
+        ledger.commitments()[committed.first_position() as usize + usize::from(index)],
+        commitment
+    );
+
+    json!({
+        "process": std::process::id(),
+        "activity": activity,
+        "output_index": index,
+        "matched_commitment": hex::encode(commitment),
+        "eligibility": eligibility,
+        "witness": witness,
+        "signed_cut": facts.observation,
+        "successor_height": successor.height,
+        "successor_hash": hex::encode(successor.block_hash),
+        "baseline": before,
+        "ordinary_balances": after,
+        "held_reserved_available_atoms": [principal.to_string(), String::from("0"), principal.to_string()],
+        "retained_commands": retained,
+        "financial_dispatch_counts": [0, 0],
+        "stop_report": joined,
+    })
+}
+
+fn recipient_command_inventory(owner: &Owner, client: &RuntimeClient) -> Value {
+    let state = owner.request.directory.join("runtime-client");
+    let mut syncs = 0;
+    let mut discoveries = 0;
+    let mut contact_acceptances = 0;
+    for entry in fs::read_dir(&state).unwrap() {
+        let path = entry.unwrap().path();
+        if !path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .ends_with(".request.json")
+        {
+            continue;
+        }
+        let retained = client.load_retained_file(&path).unwrap();
+        match retained.command() {
+            TypedRuntimeCommand::Sync => syncs += 1,
+            TypedRuntimeCommand::ContactPayment {
+                operation: WalletCommand::Discover { .. },
+            } => {
+                discoveries += 1;
+            }
+            TypedRuntimeCommand::ContactPayment {
+                operation: WalletCommand::AcceptContact { .. },
+            } => contact_acceptances += 1,
+            _ => panic!("unexpected protected request retained by the disposable recipient"),
+        }
+    }
+    assert!(syncs >= 1 && discoveries >= 1);
+    json!({
+        "sync_requests": syncs,
+        "discover_requests": discoveries,
+        "contact_acceptance_requests": contact_acceptances,
+        "financial_requests": 0,
+    })
+}
+
 fn recipient_evidence(
     env: &SetupEnvironment<'_>,
     manifest: &Value,
@@ -476,6 +903,26 @@ pub(super) fn run(
     request_sha256: &str,
     include_recipient: bool,
 ) {
+    run_selected(
+        env,
+        original,
+        request_sha256,
+        GuiSelection::S02,
+        include_recipient,
+    );
+}
+
+pub(super) fn s03_accounting(env: &SetupEnvironment<'_>, original: &str, request_sha256: &str) {
+    run_selected(env, original, request_sha256, GuiSelection::S03, true);
+}
+
+fn run_selected(
+    env: &SetupEnvironment<'_>,
+    original: &str,
+    request_sha256: &str,
+    selection: GuiSelection,
+    include_recipient: bool,
+) {
     let started = Instant::now();
     let id: [u8; 16] = hex::decode(original).unwrap().try_into().unwrap();
     assert_eq!(hex::encode(id), original);
@@ -483,7 +930,7 @@ pub(super) fn run(
         hex::encode(cec_api::id(request_sha256).unwrap()),
         request_sha256
     );
-    let manifest = selected_live_manifest(env);
+    let manifest = selected_manifest(env, selection);
     check_owner_files(&manifest, "p");
     let before_counts: Value = load("validator-before.json");
     let sender = open_retained_owner(env);
@@ -560,32 +1007,32 @@ pub(super) fn run(
     drop(client);
     assert!(sender.wallet.close().unwrap().is_none());
 
-    eprintln!("S02 guarded sender accounting and independent signed replay verified");
+    eprintln!("Guarded sender accounting and independent signed replay verified");
     let commitments: Vec<_> = stored
         .outputs
         .iter()
         .map(|output| output.commitment)
         .collect();
     let recipient = include_recipient.then(|| {
-        recipient_evidence(
-            env,
-            &manifest,
-            RecipientSettlement {
-                root: &leg.payment.root_hex,
-                candidate: stored.candidate,
-                inclusion: stored.fees.collected.as_ref().unwrap().checkpoint.height,
-                principal: leg.payment.amount,
-                commitments: &commitments,
-                expected_index: Some(
-                    stored
-                        .outputs
-                        .iter()
-                        .find(|output| !output.change)
-                        .unwrap()
-                        .index,
-                ),
-            },
-        )
+        let settlement = RecipientSettlement {
+            root: &leg.payment.root_hex,
+            candidate: stored.candidate,
+            inclusion: stored.fees.collected.as_ref().unwrap().checkpoint.height,
+            principal: leg.payment.amount,
+            commitments: &commitments,
+            expected_index: Some(
+                stored
+                    .outputs
+                    .iter()
+                    .find(|output| !output.change)
+                    .unwrap()
+                    .index,
+            ),
+        };
+        match selection {
+            GuiSelection::S02 => recipient_evidence(env, &manifest, settlement),
+            GuiSelection::S03 => s03_recipient_evidence(env, &manifest, settlement),
+        }
     });
     let after_counts = include_recipient.then(|| monetary_counts(&env.genesis));
     let admissions = after_counts.as_ref().map(|after| {
@@ -605,7 +1052,10 @@ pub(super) fn run(
         admissions
     });
     let result = json!({
-        "schema": "cec-wallet-gui-s02-accounting-v1",
+        "schema": match selection {
+            GuiSelection::S02 => "cec-wallet-gui-s02-accounting-v1",
+            GuiSelection::S03 => "cec-wallet-gui-s03-accounting-v1",
+        },
         "original_id":original, "request_sha256":request_sha256,
         "quote_id":quote.quote_id, "quote_valid_until":quote.valid_until,
         "historical_transport":receipt.status,

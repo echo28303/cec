@@ -21,7 +21,7 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
             .unwrap(),
     );
     let required_until = funding_origin
-        .checked_add(fixture().gui_s02_funded_seconds().unwrap())
+        .checked_add(fixture().gui_payment_funded_seconds().unwrap())
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(required_until.checked_sub(now()).unwrap());
 
@@ -70,13 +70,14 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
         "wallet-start-anchor-request.json",
         &json!({"original_height":env.original_height}),
     );
-    let anchor = wait("GUI S02 authenticated startup anchor", || {
+    let anchor = wait("GUI authenticated startup anchor", || {
         fs::read(root().join("wallet-start-anchor.json"))
             .ok()
             .and_then(|raw| serde_json::from_slice(&raw).ok())
     });
+    let incoming_selection = fixture() == Fixture::GuiS03R1;
     for (index, mut owner) in owners.into_iter().enumerate() {
-        if index > 1 {
+        if index > 1 && !incoming_selection {
             owner.wallet.close().unwrap();
             break;
         }
@@ -84,33 +85,38 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
         let mut config = runtime_config_for_role(&owner, env, workers, required_until, None, role);
         let state = owner.request.directory.join("runtime-client");
         mkdir(&state);
-        if matches!(role, Role::Recipient) {
+        if !incoming_selection && matches!(role, Role::Recipient) {
             config.receive_only = true;
-            save("q-runtime.json", &config);
+        }
+        save(&format!("{}-runtime.json", role.name()), &config);
+        if incoming_selection || !config.receive_only {
+            trust(&owner, env, anchor, GuardMode::Create);
+        }
+        if config.receive_only {
             owner.wallet.close().unwrap();
             continue;
         }
-        save("p-runtime.json", &config);
         let socket = config.socket.clone();
-        trust(&owner, env, anchor, GuardMode::Create);
-        let funding = owner
-            .wallet
-            .fixture_fee_funding(
-                &owner.session,
-                &owner.request,
-                env,
-                &config.services,
-                deadline,
-            )
-            .unwrap();
-        assert_eq!(funding.keys().copied().collect::<Vec<_>>(), [30, 40, 1000]);
-        save(
-            "sender-funding.json",
-            &funding
-                .into_iter()
-                .map(|(amount, nullifier)| (amount, hex::encode(nullifier)))
-                .collect::<BTreeMap<_, _>>(),
-        );
+        if role == Role::Payer {
+            let funding = owner
+                .wallet
+                .fixture_fee_funding(
+                    &owner.session,
+                    &owner.request,
+                    env,
+                    &config.services,
+                    deadline,
+                )
+                .unwrap();
+            assert_eq!(funding.keys().copied().collect::<Vec<_>>(), [30, 40, 1000]);
+            save(
+                "sender-funding.json",
+                &funding
+                    .into_iter()
+                    .map(|(amount, nullifier)| (amount, hex::encode(nullifier)))
+                    .collect::<BTreeMap<_, _>>(),
+            );
+        }
         owner
             .wallet
             .start(&owner.session, config, deadline)
@@ -122,14 +128,21 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
         import_policy(
             &owner,
             &client,
-            &fs::read(root().join("p-change.public")).unwrap(),
+            &fs::read(root().join(format!("{}-change.public", role.name()))).unwrap(),
             "My funded change policy",
         );
         sync(&owner, &client, env);
         let balances = client.ordinary_balances().unwrap();
-        assert_eq!(activity_fixture::cec_funding(&balances), (1070, 0, 1070));
         assert_eq!(client.financial_dispatch_counts(), (0, 0));
-        save("sender-before.json", &balances);
+        if role == Role::Payer {
+            assert_eq!(activity_fixture::cec_funding(&balances), (1070, 0, 1070));
+            save("sender-before.json", &balances);
+        } else {
+            assert!(balances.valid());
+            assert!(balances.assets.is_empty());
+            assert_eq!(balances.coverage.enumerated_notes, 0);
+            save("recipient-before.json", &balances);
+        }
         drop(client);
         owner.wallet.close().unwrap();
     }

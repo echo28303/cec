@@ -4340,7 +4340,7 @@ impl PndrOwnerBackend {
             TypedRuntimeCommand::Sync
                 if self.config.receive_only
                     && self.config.history_target.is_none()
-                    && self.services.is_gui_s02_recipient_history() =>
+                    && self.services.is_gui_receive_history() =>
             {
                 if self.recovered_observation
                     || self.policy.paused
@@ -4353,7 +4353,7 @@ impl PndrOwnerBackend {
                 }
                 let deadline =
                     history_observation_deadline(self.config.observation_deadline, Instant::now())?;
-                self.services.advance_gui_s02_recipient_history(
+                self.services.advance_gui_receive_history(
                     &mut self.wallet,
                     &mut self.view,
                     deadline,

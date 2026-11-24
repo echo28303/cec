@@ -67,7 +67,7 @@ use std::{
 type Id = [u8; 32];
 const SLOT: [u8; 16] = [0x33; 16];
 const PASSWORD: &[u8] = b"S03 disposable local monetary test custody";
-static GUI_S02_PASSWORD: OnceLock<Vec<u8>> = OnceLock::new();
+static GUI_PAYMENT_PASSWORD: OnceLock<Vec<u8>> = OnceLock::new();
 fn random() -> Id {
     random_package_id().unwrap()
 }
@@ -78,7 +78,7 @@ fn credential() -> Credential<'static> {
     }
 }
 fn fixture_password() -> &'static [u8] {
-    GUI_S02_PASSWORD.get().map(Vec::as_slice).unwrap_or(PASSWORD)
+    GUI_PAYMENT_PASSWORD.get().map(Vec::as_slice).unwrap_or(PASSWORD)
 }
 fn now() -> u64 {
     SystemTime::now()
@@ -476,6 +476,7 @@ fn configuration(context: AccountContext) -> NetworkConfiguration {
             Fixture::GuiS02 | Fixture::GuiS02R2 | Fixture::GuiS02R3 => {
                 "Disposable S02 payment network"
             }
+            Fixture::GuiS03R1 => "Disposable S03 incoming payment network",
             _ => "S03 isolated signed monetary fixture",
         }
         .into(),
@@ -545,6 +546,7 @@ fn main() {
         Fixture::GuiS02,
         Fixture::GuiS02R2,
         Fixture::GuiS02R3,
+        Fixture::GuiS03R1,
         Fixture::W21ProtectionRepair,
     ]
     .into_iter()
@@ -553,13 +555,13 @@ fn main() {
     FIXTURE.set(kind).unwrap();
     let workers: Workers = serde_json::from_value(selected["workers"].clone()).unwrap();
     let phase = std::env::args().skip(2).collect::<Vec<_>>();
-    if let Some(schema) = kind.gui_s02_selection_schema() {
+    if let Some(schema) = kind.gui_payment_selection_schema() {
         assert_eq!(config, root().join("selection.json"));
         assert_eq!(selected["schema"], schema);
         let funded_seconds = selected.get("funded_seconds").map_or(1_800, |value| {
-            value.as_u64().expect("invalid S02 funded term")
+            value.as_u64().expect("invalid GUI fixture funded term")
         });
-        assert_eq!(funded_seconds, kind.gui_s02_funded_seconds().unwrap());
+        assert_eq!(funded_seconds, kind.gui_payment_funded_seconds().unwrap());
         let path = root().join("password");
         if phase == ["--phase", "identity"] {
             put(&path, hex::encode(random()).as_bytes());
@@ -567,7 +569,7 @@ fn main() {
         let password = fs::read(path).unwrap();
         assert_eq!(password.len(), 64);
         assert!(password.iter().all(u8::is_ascii_hexdigit));
-        GUI_S02_PASSWORD.set(password).unwrap();
+        GUI_PAYMENT_PASSWORD.set(password).unwrap();
     }
     let protection_repair = kind == Fixture::W21ProtectionRepair;
     let resume_protection = phase == ["--phase", "w21-protection-resume-v6"];
@@ -966,6 +968,26 @@ fn runtime_config_with_settings(
         .wallet
         .fixture_signed_policies(&owner.session, fixture(), role)
         .unwrap();
+    let receive_only = if fixture() == Fixture::GuiS03R1 {
+        let permit = env
+            .genesis
+            .ledger()
+            .descriptor()
+            .local_pndr_authorization()
+            .unwrap();
+        let binding = &permit.manifest()["pndr_binding"];
+        assert_eq!(
+            binding["schema_version"],
+            cec_core::pndr_dpos_s06_binding::GUI_S03_R1_BINDING_SCHEMA,
+        );
+        match binding["runtime_roles"][role.name()].as_str() {
+            Some("ordinary") => false,
+            Some("receive_only") => true,
+            _ => panic!("missing admitted S03 runtime role"),
+        }
+    } else {
+        false
+    };
     let own_root = hex::encode(&policies[0][11..43]);
     let change_root = hex::encode(&policies[1][11..43]);
     let (profile, authorization, api_address) = if fixture().is_dpos_financial_fixture() {
@@ -989,7 +1011,7 @@ fn runtime_config_with_settings(
             "127.0.0.1:29402",
         )
     };
-    serde_json::from_value(json!({"schema":cec_wallet::pndr_owner_runtime::SCHEMA,"owner_root":owner.request.directory,"wallet_directory":owner.request.directory.join("wallet"),"restored_indexed_directory":null,"keyring_directory":owner.request.directory.join("keyring"),"socket":owner.request.directory.join("actor.sock"),"open_mode":"published","receive_only":false,"expected":{"network_hex":hex::encode(context.network),"config_hex":hex::encode(context.configuration),"profile_hex":hex::encode(context.profile),"genesis_hex":hex::encode(context.genesis)},"own_contact_root_hex":own_root,"own_change_root_hex":change_root,"engine_genesis":pin(env.engine_genesis),"profile_directory":profile,"history_helper":pin(env.history_helper),"history_blocks":env.history_blocks,"public_pages":owner.request.directory.join("public-pages"),"contact_history_worker":workers.contact,"seal_worker":workers.seal,"escrow_worker":null,"services":settings_value(settings),"release":{"mode":"local","authorization":pin(&authorization),"api_address":api_address,"maximum_response_bytes":1048576,"timeout_ms":30000},"requests":null,"startup_timeout_seconds":300,"proof_timeout_seconds":1800,"seal_timeout_ms":120000,"history_target":target})).unwrap()
+    serde_json::from_value(json!({"schema":cec_wallet::pndr_owner_runtime::SCHEMA,"owner_root":owner.request.directory,"wallet_directory":owner.request.directory.join("wallet"),"restored_indexed_directory":null,"keyring_directory":owner.request.directory.join("keyring"),"socket":owner.request.directory.join("actor.sock"),"open_mode":"published","receive_only":receive_only,"expected":{"network_hex":hex::encode(context.network),"config_hex":hex::encode(context.configuration),"profile_hex":hex::encode(context.profile),"genesis_hex":hex::encode(context.genesis)},"own_contact_root_hex":own_root,"own_change_root_hex":change_root,"engine_genesis":pin(env.engine_genesis),"profile_directory":profile,"history_helper":pin(env.history_helper),"history_blocks":env.history_blocks,"public_pages":owner.request.directory.join("public-pages"),"contact_history_worker":workers.contact,"seal_worker":workers.seal,"escrow_worker":null,"services":settings_value(settings),"release":{"mode":"local","authorization":pin(&authorization),"api_address":api_address,"maximum_response_bytes":1048576,"timeout_ms":30000},"requests":null,"startup_timeout_seconds":300,"proof_timeout_seconds":1800,"seal_timeout_ms":120000,"history_target":target})).unwrap()
 }
 fn trust(
     owner: &Owner,

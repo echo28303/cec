@@ -326,6 +326,23 @@ struct ActivityData {
     pending_export: Arc<Mutex<Option<export::PreparedExport>>>,
 }
 
+impl ActivityData {
+    fn has_incoming_availability(&self) -> bool {
+        self.rows.iter().any(|detail| {
+            matches!(&detail.body, NativeActivityBody::Incoming(view) if view.availability_cut.is_some())
+        })
+    }
+
+    fn refresh_incoming_availability(&mut self, current_chain_epoch: Option<u64>) {
+        for detail in &mut self.rows {
+            if let NativeActivityBody::Incoming(view) = &mut detail.body {
+                view.refresh_availability(current_chain_epoch);
+                detail.row.status = incoming_status(view);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ActivityWindows {
     data: Arc<Mutex<Option<ActivityData>>>,
@@ -1259,6 +1276,19 @@ fn unavailable_outgoing(
     })
 }
 
+fn incoming_status(view: &NativeIncomingActivity) -> NativeLogicalActivityStatus {
+    if view.availability_cut.is_some()
+        && view
+            .outputs
+            .iter()
+            .all(|output| output.status == NativeIncomingStatus::Available)
+    {
+        NativeLogicalActivityStatus::AvailableAtCut
+    } else {
+        NativeLogicalActivityStatus::Received
+    }
+}
+
 fn project_incoming(
     scope: &ActivityScope<'_>,
     view: NativeIncomingActivity,
@@ -1274,21 +1304,12 @@ fn project_incoming(
         .iter()
         .map(|output| output.received_height)
         .max();
-    let status = if view
-        .outputs
-        .iter()
-        .all(|output| output.status == NativeIncomingStatus::Available)
-    {
-        NativeLogicalActivityStatus::AvailableAtCut
-    } else {
-        NativeLogicalActivityStatus::Received
-    };
     Ok(NativeLogicalActivityDetail {
         row: NativeActivityRow {
             key: row_key(scope.source.account, b"incoming", &id),
             direction: NativeActivityDirection::Received,
             kind: NativeLogicalActivityKind::Incoming,
-            status,
+            status: incoming_status(&view),
             original_id: None,
             transaction_id: Some(view.transaction_id_hex.clone()),
             assets: assets.into_iter().collect(),
@@ -1577,10 +1598,44 @@ impl NativeNetwork {
             self.activity_cached_binding(wallet, session, account, client, window)?;
         let publish = || {
             self.publish_activity(&token, |_| {
-                let data = self.logical_activity.data.lock().map_err(refused)?;
-                let data = data.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+                let mut data = self.logical_activity.data.lock().map_err(refused)?;
+                let data = data.as_mut().ok_or(WalletError::RecoveryGuarded)?;
                 require(data.id == window.0)?;
-                data.owner.check()?;
+                if !data.has_incoming_availability() {
+                    data.owner.check()?;
+                    return present(data);
+                }
+                // Reuse the acquired outputs, but requalify the owning cut
+                // and eligibility lifetime on each publication. A busy head
+                // or replaced trust can still leave an authenticated receipt.
+                let owner = &data.owner;
+                let head = cec_abci::joint_head::lease_retained_publication(
+                    &owner.keyring,
+                    owner.selection,
+                )
+                .ok();
+                if head.is_none() {
+                    owner.check()?;
+                }
+                let current_epoch = if head.is_some() && !wallet.runtime_is_finished() {
+                    let current = wallet
+                        .authority
+                        .chain_trust()
+                        .map_err(refused)?
+                        .as_ref()
+                        .map(|chain| chain.check_owner_payment_cut(&owner.context, &owner.cut))
+                        .transpose()
+                        .map_err(refused)?
+                        .unwrap_or(false);
+                    if current {
+                        wallet.authority.chain_epoch().ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                data.refresh_incoming_availability(current_epoch);
                 present(data)
             })?
         };
@@ -1626,8 +1681,8 @@ impl NativeNetwork {
             let render = || {
                 self.with_presentation_selection(account, |grants| {
                     require(grants == expected_grants)?;
-                    let data = self.logical_activity.data.lock().map_err(refused)?;
-                    let data = data.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+                    let mut data = self.logical_activity.data.lock().map_err(refused)?;
+                    let data = data.as_mut().ok_or(WalletError::RecoveryGuarded)?;
                     require(data.id == activity.window.0)?;
                     let owner = &data.owner;
                     require(!owner.retained || wallet.runtime_is_finished())?;
@@ -1646,6 +1701,15 @@ impl NativeNetwork {
                         .transpose()
                         .map_err(refused)?
                         .unwrap_or(false);
+                    if data.has_incoming_availability() {
+                        let current_epoch = if current && !wallet.runtime_is_finished() {
+                            authority.chain_epoch().ok()
+                        } else {
+                            None
+                        };
+                        data.refresh_incoming_availability(current_epoch);
+                    }
+                    let owner = &data.owner;
                     let page = RecentActivityPage {
                         source: if owner.retained {
                             RecentActivitySource::StoppedRetainedOwner

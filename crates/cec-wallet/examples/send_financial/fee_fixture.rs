@@ -199,7 +199,7 @@ fn enroll(
     )
     .unwrap();
     let clock = WallClock::start();
-    let funded_seconds = fixture().gui_s02_funded_seconds().unwrap_or(FUNDED_SECONDS);
+    let funded_seconds = fixture().gui_payment_funded_seconds().unwrap_or(FUNDED_SECONDS);
     let required_until = time.checked_add(funded_seconds).unwrap();
     for index in [1, 2, 0] {
         let owner = &mut owners[index];
@@ -1849,7 +1849,23 @@ pub(super) fn run(workers: &Workers) {
         }
     }
     let setup: Value = serde_json::from_slice(&fs::read(&selection).unwrap()).unwrap();
-    if fixture().gui_s02_selection_schema().is_some() {
+    if fixture() == Fixture::GuiS03R1 {
+        match phase.as_slice() {
+            [flag, name] if flag == "--phase" && name == "gui-s03-setup" => {
+                return gui_s02_setup::run(&env, workers, &authorization);
+            }
+            [flag, name] if flag == "--phase" && name == "gui-s03-recipient-preflight" => {
+                return gui_s02_accounting::s03_recipient_preflight(&env);
+            }
+            [flag, name, original, request_sha256]
+                if flag == "--phase" && name == "gui-s03-accounting" =>
+            {
+                return gui_s02_accounting::s03_accounting(&env, original, request_sha256);
+            }
+            _ => panic!("expected S03 setup, recipient preflight or exact original accounting"),
+        }
+    }
+    if fixture().gui_payment_selection_schema().is_some() {
         match phase.as_slice() {
             [flag, name] if flag == "--phase" && name == "gui-s02-setup" => {
                 return gui_s02_setup::run(&env, workers, &authorization);

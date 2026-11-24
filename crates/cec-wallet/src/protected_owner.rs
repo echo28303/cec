@@ -3660,6 +3660,20 @@ impl crate::pndr_owner_runtime::ProtectedRuntimeCustody for SelectedOwner {
             return Err(WalletError::RecoveryGuarded);
         }
         require_marker(&self.directory, self.vault_id)?;
+        if self.directory.parent().and_then(Path::parent).is_some_and(|root| {
+            root == Path::new(cec_core::pndr_dpos_s06_binding::GUI_S03_R1_ROOT).join("custody")
+        })
+        {
+            // The host's configured expiry cannot extend the authenticated
+            // protection term retained when this original kit was checked.
+            let saved: SavedSelection = serde_json::from_slice(
+                &self.read(&self.directory.join("saved-recovery-selection"), 8192)?,
+            )
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+            if c.services.required_until != saved.until {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
         if !c.socket.starts_with(&self.directory) {
             crate::protected_worker::require_tmpfs(
                 c.socket.parent().ok_or(WalletError::Permissions)?,

@@ -52,6 +52,7 @@ pub enum Fixture {
     GuiS02,
     GuiS02R2,
     GuiS02R3,
+    GuiS03R1,
     W21ProtectionRepair,
 }
 impl Fixture {
@@ -82,6 +83,7 @@ impl Fixture {
             Self::GuiS02 => cec_core::pndr_dpos_s06_binding::GUI_S02_ROOT,
             Self::GuiS02R2 => cec_core::pndr_dpos_s06_binding::GUI_S02_R2_ROOT,
             Self::GuiS02R3 => cec_core::pndr_dpos_s06_binding::GUI_S02_R3_ROOT,
+            Self::GuiS03R1 => cec_core::pndr_dpos_s06_binding::GUI_S03_R1_ROOT,
             Self::W21ProtectionRepair => cec_core::pndr_s28_grant::WALLET_W21_W27_S04_ROOT,
         })
     }
@@ -91,22 +93,23 @@ impl Fixture {
             || self.is_lifecycle_fixture()
             || self.is_direct_fixture()
             || matches!(self, Self::W21ManagedBalance | Self::W21ManagedBalanceR2)
-            || self.gui_s02_selection_schema().is_some()
+            || self.gui_payment_selection_schema().is_some()
     }
 
-    pub fn gui_s02_selection_schema(self) -> Option<&'static str> {
+    pub fn gui_payment_selection_schema(self) -> Option<&'static str> {
         match self {
             Self::GuiS02 => Some("cec-wallet-gui-s02-direct-selection-v1"),
             Self::GuiS02R2 => Some("cec-wallet-gui-s02-direct-r2-selection-v1"),
             Self::GuiS02R3 => Some("cec-wallet-gui-s02-direct-r3-selection-v1"),
+            Self::GuiS03R1 => Some("cec-wallet-gui-s03-incoming-r1-selection-v1"),
             _ => None,
         }
     }
 
-    pub fn gui_s02_funded_seconds(self) -> Option<u64> {
+    pub fn gui_payment_funded_seconds(self) -> Option<u64> {
         match self {
             Self::GuiS02 | Self::GuiS02R2 => Some(1_800),
-            Self::GuiS02R3 => Some(3_600),
+            Self::GuiS02R3 | Self::GuiS03R1 => Some(3_600),
             _ => None,
         }
     }
@@ -179,8 +182,8 @@ fn require(ok: bool) -> Result<()> {
 fn root() -> &'static Path {
     Path::new(ROOT)
 }
-fn gui_s02_payer_root(directory: &Path) -> Result<&'static Path> {
-    cec_core::pndr_dpos_s06_binding::GUI_S02_BINDINGS
+fn gui_payment_payer_root(directory: &Path) -> Result<&'static Path> {
+    cec_core::pndr_dpos_s06_binding::GUI_PAYMENT_BINDINGS
         .into_iter()
         .map(|(root, _)| Path::new(root))
         .find(|root| directory == root.join("custody/p/account"))
@@ -854,6 +857,7 @@ impl NativeWallet {
             Fixture::GuiS02,
             Fixture::GuiS02R2,
             Fixture::GuiS02R3,
+            Fixture::GuiS03R1,
         ]
         .into_iter()
         .find(|fixture| selected.directory() == fixture.root().join("custody/p/account"));
@@ -1067,7 +1071,7 @@ impl NativeWallet {
     pub fn fixture_gui_s02_guarded_reservation_count(&self, session: &Session) -> Result<usize> {
         let owner = self.selected(session)?;
         require(self.runtime_is_finished())?;
-        gui_s02_payer_root(owner.directory())?;
+        gui_payment_payer_root(owner.directory())?;
         let _lease = owner.setup_lease()?;
         let mut store = owner.open_guarded_financial_store()?;
         let count = store.inspection_locks()?.len();
@@ -1089,7 +1093,7 @@ impl NativeWallet {
         original: &str,
         request_sha256: &str,
     ) -> Result<Option<crate::pndr_api::PassiveOriginalObservation>> {
-        let root = gui_s02_payer_root(self.selected(session)?.directory())?;
+        let root = gui_payment_payer_root(self.selected(session)?.directory())?;
         require(env.history_blocks == root.join("history"))?;
         self.open_retained_activity_owner(session, &env.genesis)?
             .with_read(|reader| reader.observe_original(original, request_sha256))
@@ -1108,7 +1112,7 @@ impl NativeWallet {
         use cec_nam::{note::NATIVE, operation::Candidate, private::Payload};
 
         let selected = self.selected(session)?;
-        let root = gui_s02_payer_root(selected.directory())?;
+        let root = gui_payment_payer_root(selected.directory())?;
         let descriptor = env.genesis.ledger().descriptor();
         let permit = descriptor
             .local_pndr_authorization()

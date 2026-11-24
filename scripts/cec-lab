@@ -53,6 +53,12 @@ checkpoints = load_checkpoint_helper(Path(__file__).resolve().with_name("cec_che
 
 ROOT = Path(os.environ.get("CEC_LAB_REPOSITORY", str(Path(__file__).resolve().parents[1]))).resolve()
 
+GUI_S03_NATIVE = Path("/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s03/r1/native")
+GUI_S03_BINDING = "cec-wallet-gui-s03-incoming-r1-binding-v1"
+GUI_S03_RUNTIME_ROLES = {"p": "ordinary", "q": "ordinary", "r": "receive_only"}
+GUI_S03_NAMESPACE = (ROOT == GUI_S03_NATIVE.parents[3]
+                     and os.environ.get("CEC_LAB_GUI_S03_NATIVE") == str(GUI_S03_NATIVE))
+
 W21_SWAP_NATIVE = Path("/media/echo/WD4TB1/privacy_coin/cec/.local/w21-swap/s09-v1/native")
 W21_SWAP_TOPIC = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/w21-w27-foundation/cec")
 
@@ -62,6 +68,10 @@ def w21_swap_worktree_run(path: Path) -> bool:
 
 
 def support_directory() -> Path:
+    if GUI_S03_NAMESPACE:
+        # The isolated GUI launch binds the selected public policy file and
+        # records the source checkout before entering the namespace.
+        return ROOT.parent / "cec-support"
     # Worktrees resolve the main sibling through their shared repository.
     common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
                             cwd=ROOT, check=True, capture_output=True, text=True, timeout=15)
@@ -4042,6 +4052,7 @@ def dpos_s06_run_path(path):
                           Path("/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s02/r1/native"),
                           Path("/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s02/r2/native"),
                           Path("/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s02/r3/native"),
+                          GUI_S03_NATIVE,
                           wallet_w03_s08 / "r1/native",
                           wallet_w03_s07 / "r1/native", wallet_w03_s07 / "r2/native",
                           wallet_w03_s05 / "r1/native", wallet_w03_s05 / "r2/native",
@@ -4163,6 +4174,13 @@ def _finish_initialization_tail(run, plan, generated, native_roster, nodes, bina
     swaps_s18 = type(plan.get("swaps_s18")) is dict
     swaps_s07 = type(plan.get("swaps_s07")) is dict
     dpos_s06 = type(plan.get("dpos_s06")) is dict
+    gui_s03 = Path(args.run_dir).absolute() == GUI_S03_NATIVE
+    if gui_s03:
+        binding = plan.get("dpos_s06_binding")
+        require(GUI_S03_NAMESPACE and dpos_s06 and type(binding) is dict
+                and binding.get("schema_version") == GUI_S03_BINDING
+                and binding.get("runtime_roles") == GUI_S03_RUNTIME_ROLES,
+                "GUI_S03_EXACT_PLAN_AND_NAMESPACE")
     generator = str(run / binaries["generator"]["file"])
     if pndr_local:
         require(_current_local_topology(plan)
@@ -4243,14 +4261,26 @@ def _finish_initialization_tail(run, plan, generated, native_roster, nodes, bina
     if initialization_correction is not None:
         immutable.append("initialization-correction.json")
         immutable.extend(row["file"] for row in initialization_correction["retained_native_templates"].values())
-    git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, timeout=10, check=False)
-    dirty = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True, timeout=10, check=False)
+    if GUI_S03_NAMESPACE and run == GUI_S03_NATIVE:
+        # The supervisor commits and seals source provenance on the host.
+        # The fixture namespace has no access to the source repository's Git DB.
+        binding = read_json(run / "artifact-build.json")
+        from cec_artifacts import Store
+        _, build = Store(binding["store"], create=False).select(binding["build_id"])
+        source = build["provenance"]["source"]
+        require(re.fullmatch("[a-f0-9]{40}", source["head"]) is not None and source["dirty_tree"] == [],
+                "GUI_S03_SEALED_CLEAN_SOURCE")
+        code_commit, dirty_tree = source["head"], source["dirty_tree"]
+    else:
+        git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, timeout=10, check=False)
+        dirty = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True, timeout=10, check=False)
+        code_commit, dirty_tree = git.stdout.strip(), dirty.stdout.splitlines()
     manifest = {"schema": "cec-lab-manifest-v0", "run_id": run_id, "canonical_path": str(run),
         "sentinel_sha256": digest(run / "RUN-SENTINEL.json"), "engine_genesis_sha256": genesis_hash,
         "config_hash_hex": generated["config_hash_hex"], "profile_id_hex": generated["profile_id_hex"], "mode": plan["mode"],
         "binaries": binaries, "validators": nodes, "resources": plan["local"], "public_files": public_files,
         "immutable_files_sha256": {name: digest(run / name) for name in immutable},
-        "code_commit": git.stdout.strip(), "dirty_tree": dirty.stdout.splitlines(), "commands": commands,
+        "code_commit": code_commit, "dirty_tree": dirty_tree, "commands": commands,
         "wallet_protection": "NAM owner enrollment is retained separately; generator receives public owner commitments only",
         "plan_source_sha256": hashlib.sha256(input_bytes).hexdigest(), "driver_sha256": reference["driver_sha256"]}
     if initialization_correction is not None:

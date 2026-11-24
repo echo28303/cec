@@ -74,6 +74,14 @@ available in detail. The host applies lifecycle events immediately and conceals
 private copies on Lock, close or selection change. Reacquire after unlock or a
 binding change. [S01 Activity caller contract](W21-W27-03-BACKEND.md#s01-logical-activity)
 
+For an incoming payment, display each owned output's index, amount, asset and
+received height from the native detail. A verified availability cut qualifies
+only the outputs marked `Available`. Publish the page or detail again through
+the native window for a subsequent observation. Native publication checks the
+owner head, chain trust and service lifetime and can reduce an earlier
+eligibility observation to `Received`. Reacquire the selected snapshot after
+Sync or import. Obtain account totals separately from the ordinary balance owner.
+
 ## W21–W27.03 S02 local exports and receipts
 
 Open the selected operational wallet with visible amounts and acquire retained

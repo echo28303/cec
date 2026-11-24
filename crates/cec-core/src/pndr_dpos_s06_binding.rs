@@ -35,11 +35,18 @@ pub const GUI_S02_R2_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S02_R2_ROOT;
 pub const GUI_S02_R2_BINDING_SCHEMA: &str = "cec-wallet-gui-s02-direct-r2-binding-v1";
 pub const GUI_S02_R3_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S02_R3_ROOT;
 pub const GUI_S02_R3_BINDING_SCHEMA: &str = "cec-wallet-gui-s02-direct-r3-binding-v1";
-pub const GUI_S02_BINDINGS: [(&str, &str); 3] = [
+pub const GUI_S03_R1_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S03_R1_ROOT;
+pub const GUI_S03_R1_BINDING_SCHEMA: &str = "cec-wallet-gui-s03-incoming-r1-binding-v1";
+pub const GUI_PAYMENT_BINDINGS: [(&str, &str); 4] = [
     (GUI_S02_ROOT, GUI_S02_BINDING_SCHEMA),
     (GUI_S02_R2_ROOT, GUI_S02_R2_BINDING_SCHEMA),
     (GUI_S02_R3_ROOT, GUI_S02_R3_BINDING_SCHEMA),
+    (GUI_S03_R1_ROOT, GUI_S03_R1_BINDING_SCHEMA),
 ];
+
+fn gui_s03_runtime_roles() -> Value {
+    serde_json::json!({"p": "ordinary", "q": "ordinary", "r": "receive_only"})
+}
 
 pub fn lifecycle_binding_schema(root: &std::path::Path) -> Option<&'static str> {
     [
@@ -55,7 +62,7 @@ pub fn lifecycle_binding_schema(root: &std::path::Path) -> Option<&'static str> 
         (MANAGED_BALANCE_R2_ROOT, MANAGED_BALANCE_BINDING_SCHEMA),
     ]
         .into_iter()
-        .chain(GUI_S02_BINDINGS)
+        .chain(GUI_PAYMENT_BINDINGS)
         .find_map(|(path, schema)| (root.as_os_str() == std::path::Path::new(path).as_os_str()).then_some(schema))
 }
 
@@ -79,7 +86,7 @@ pub fn is_wallet_financial_schema(value: &Value) -> bool {
                 | REPEAT_R3_BINDING_SCHEMA
                 | MANAGED_BALANCE_BINDING_SCHEMA
         )
-    ) || GUI_S02_BINDINGS.iter().any(|(_, schema)| value.as_str() == Some(*schema))
+    ) || GUI_PAYMENT_BINDINGS.iter().any(|(_, schema)| value.as_str() == Some(*schema))
 }
 pub const RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/run-02/restored/bob";
 pub const PREFLIGHT_RESTORED_OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S06-FAST/v1/preflight-02/restored/bob";
@@ -227,6 +234,11 @@ pub fn verify(value: &Value) -> Result<Binding> {
             })
             .find(|allowed| restored == serde_json::json!(std::path::Path::new(allowed).join("restored/bob")))
             .ok_or(Error::InvalidAuthorization)?;
+        if selected_root == GUI_S03_R1_ROOT
+            && fields.remove("runtime_roles") != Some(gui_s03_runtime_roles())
+        {
+            return Err(Error::InvalidAuthorization);
+        }
         let root = std::path::Path::new(selected_root);
         let owners = fields
             .get_mut("owners")
@@ -344,6 +356,15 @@ mod tests {
             for (index, role) in ["p", "q", "r"].into_iter().enumerate() {
                 selected["owners"][index]["owner_root"] = json!(format!("{root}/custody/{role}/account"));
             }
+            if schema == GUI_S03_R1_BINDING_SCHEMA {
+                assert!(verify(&selected).is_err());
+                selected["runtime_roles"] = gui_s03_runtime_roles();
+                for (role, mode) in [("p", "receive_only"), ("q", "receive_only"), ("r", "ordinary")] {
+                    let mut wrong_role = selected.clone();
+                    wrong_role["runtime_roles"][role] = json!(mode);
+                    assert!(verify(&wrong_role).is_err());
+                }
+            }
             assert!(verify(&selected).is_ok());
             if schema == MANAGED_BALANCE_BINDING_SCHEMA {
                 let other = [MANAGED_BALANCE_ROOT, MANAGED_BALANCE_R2_ROOT]
@@ -354,8 +375,8 @@ mod tests {
                 crossed["restored_owner_root"] = json!(format!("{other}/restored/bob"));
                 assert!(verify(&crossed).is_err());
             }
-            if GUI_S02_BINDINGS.iter().any(|(_, binding)| *binding == schema) {
-                for (other, _) in GUI_S02_BINDINGS.into_iter().filter(|(other, _)| *other != root) {
+            if GUI_PAYMENT_BINDINGS.iter().any(|(_, binding)| *binding == schema) {
+                for (other, _) in GUI_PAYMENT_BINDINGS.into_iter().filter(|(other, _)| *other != root) {
                     let mut crossed = selected.clone();
                     crossed["restored_owner_root"] = json!(format!("{other}/restored/bob"));
                     assert!(verify(&crossed).is_err());
@@ -374,7 +395,7 @@ mod tests {
                 MANAGED_BALANCE_BINDING_SCHEMA,
             ]
             .into_iter()
-            .chain(GUI_S02_BINDINGS.into_iter().map(|(_, schema)| schema)) {
+            .chain(GUI_PAYMENT_BINDINGS.into_iter().map(|(_, schema)| schema)) {
                 if crossed_schema != schema {
                     let mut crossed_schema_binding = selected.clone();
                     crossed_schema_binding["schema_version"] = json!(crossed_schema);

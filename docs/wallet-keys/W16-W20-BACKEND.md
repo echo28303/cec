@@ -726,8 +726,12 @@ managed account and the exact transaction. Received comes from the
 recipient's authenticated output association. Available additionally needs
 the same current public and private scan cut and actual unspent, unlocked
 eligibility. The recipient can still show the authenticated Received record
-when that cut is guarded. Sender Activity carries no recipient import or
-reading signal.
+when that cut is guarded. The native detail includes the authenticated
+observation checkpoint and the separate ordinary eligibility cut. Logical
+Activity publication rechecks the eligibility cut, live actor, trust
+generation, and service lifetime. A retired eligibility observation leaves
+the original Received record available at its authenticated checkpoint.
+Sender Activity carries no recipient import or reading signal.
 
 For native Lock, trusted desktop lifecycle events and final-window close,
 revoke access before joining local work. With an asynchronous event, service

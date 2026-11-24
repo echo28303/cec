@@ -1228,6 +1228,48 @@ fn check_selected_runtime_workers_with_custody(
         cec_core::pndr_p6_binding::verify(&permit.manifest()["pndr_binding"])
     }
     .map_err(|_| Error::Configuration)?;
+    let selected_binding = &permit.manifest()["pndr_binding"];
+    if s06
+        && selected_binding["schema_version"]
+            == cec_core::pndr_dpos_s06_binding::GUI_S03_R1_BINDING_SCHEMA
+    {
+        // Binding verification above authenticates the exact run and role
+        // map. Selected service setup also checks the custody's real owner key
+        // against this same binding before the actor is opened.
+        let selected = custody.ok_or(Error::Configuration)?;
+        let owner = binding
+            .owners
+            .iter()
+            .find(|owner| {
+                owner.owner_root == config.owner_root
+                    && owner.owner_root == selected.directory()
+                    && owner.endpoint_root == config.services.endpoint_root
+            })
+            .ok_or(Error::Configuration)?;
+        let role = owner
+            .endpoint_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(Error::Configuration)?;
+        let receive_only = match selected_binding["runtime_roles"][role].as_str() {
+            Some("ordinary") => false,
+            Some("receive_only") => true,
+            _ => return Err(Error::Configuration),
+        };
+        let root = Path::new(cec_core::pndr_dpos_s06_binding::GUI_S03_R1_ROOT);
+        if !descriptor.network_admission_allowed()
+            || selected.restored_inputs().is_some()
+            || !matches!(config.open_mode, OpenMode::Published)
+            || !matches!(config.release, ReleaseSettings::Local { .. })
+            || config.receive_only != receive_only
+            || config.receive_only_external_abort_trade_hex.is_some()
+            || config.requests.is_some()
+            || config.history_blocks != root.join("history")
+            || config.services.clock != root.join("clock")
+        {
+            return Err(Error::Configuration);
+        }
+    }
     if swaps_s04 || swaps_s05 || swaps_s06 || swaps_s08 || swaps_s07 || swaps_s18 {
         let selected = config.escrow_worker.as_ref().ok_or(Error::Configuration)?;
         let expected = binding.workers.get("escrow").ok_or(Error::Configuration)?;
