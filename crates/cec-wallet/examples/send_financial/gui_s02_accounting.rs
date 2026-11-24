@@ -308,7 +308,9 @@ fn open_managed_role(
             serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
         wrong_role.receive_only = false;
         assert!(matches!(
-            recipient.wallet.start(&recipient.session, wrong_role, deadline),
+            recipient
+                .wallet
+                .start(&recipient.session, wrong_role, deadline),
             Err(cec_wallet::WalletError::RecoveryGuarded)
         ));
         assert!(!config.socket.exists());
@@ -512,9 +514,10 @@ fn preflight_role(
         assert!(selected.valid() && observed.valid());
         assert_eq!(observed.wallet_id, selected.wallet_id);
         assert_eq!(observed.cut.verified_height, status.verified_height);
-        assert_eq!(activity_fixture::cec_funding(&observed), (0, 0, 0));
-        assert_eq!(observed.coverage.enumerated_notes, 0);
-        assert!(observed.assets.is_empty() && selected.assets.is_empty());
+        assert_eq!(activity_fixture::cec_funding(&observed), (30, 0, 30));
+        assert_eq!(observed.coverage.enumerated_notes, 1);
+        assert_eq!(observed.assets, selected.assets);
+        assert_eq!(observed.assets.len(), 1);
         assert_eq!(activity_page(&owner, &client).0["rows"], json!([]));
         baseline = Some(observed);
     }
@@ -690,11 +693,13 @@ fn s03_recipient_evidence(
     assert_eq!(facts.observation.height, after.cut.private_scan_height);
     assert!(facts.observation.height >= settlement.inclusion);
     assert_eq!(activity["coverage"]["checkpoint"], json!(facts.observation));
-    assert_eq!(activity_fixture::cec_funding(&before), (0, 0, 0));
+    let baseline = activity_fixture::cec_funding(&before);
+    assert_eq!(baseline, (30, 0, 30));
     let principal = u128::from(settlement.principal);
+    let expected = baseline.0.checked_add(principal).unwrap();
     assert_eq!(
         activity_fixture::cec_funding(&after),
-        (principal, 0, principal)
+        (expected, 0, expected)
     );
     assert_eq!(after.assets.len(), 1);
     assert_eq!(
@@ -769,7 +774,7 @@ fn s03_recipient_evidence(
         "successor_hash": hex::encode(successor.block_hash),
         "baseline": before,
         "ordinary_balances": after,
-        "held_reserved_available_atoms": [principal.to_string(), String::from("0"), principal.to_string()],
+        "held_reserved_available_atoms": [expected.to_string(), String::from("0"), expected.to_string()],
         "retained_commands": retained,
         "financial_dispatch_counts": [0, 0],
         "stop_report": joined,

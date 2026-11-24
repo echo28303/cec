@@ -139,8 +139,8 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
             save("sender-before.json", &balances);
         } else {
             assert!(balances.valid());
-            assert!(balances.assets.is_empty());
-            assert_eq!(balances.coverage.enumerated_notes, 0);
+            assert_eq!(activity_fixture::cec_funding(&balances), (30, 0, 30));
+            assert_eq!(balances.assets.len(), 1);
             save("recipient-before.json", &balances);
         }
         drop(client);
