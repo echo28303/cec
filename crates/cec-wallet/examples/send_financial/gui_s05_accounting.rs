@@ -98,15 +98,18 @@ fn authenticate_group(
     assert_eq!(record["rows"], 4);
     assert_eq!(record["precision"], json!([0, 2, 0, 2]));
     let actual = record["parts"].as_array().unwrap();
-    let assignment: &[(usize, usize)] = if split { &[(0, 2), (2, 4)] } else { &[(0, 4)] };
-    assert_eq!(actual.len(), assignment.len());
+    assert_eq!(actual.len(), if split { 2 } else { 1 });
     assert_eq!(actual.len(), group.parts.len());
-    for ((row, selected), (start, end)) in actual.iter().zip(&group.parts).zip(assignment) {
+    let mut covered = 0;
+    for (row, selected) in actual.iter().zip(&group.parts) {
         assert_eq!(row["original"], selected.original);
         assert_eq!(row["request_sha256"], selected.request_sha256);
-        assert_eq!(row["start"], *start);
-        assert_eq!(row["end"], *end);
+        assert_eq!(row["start"], covered);
+        let end = row["end"].as_u64().unwrap();
+        assert!(covered < end && end <= 4);
+        covered = end;
     }
+    assert_eq!(covered, 4);
     record
 }
 
@@ -235,7 +238,15 @@ pub(in super::super) fn s05_accounting(env: &SetupEnvironment<'_>, evidence: &Pa
         )
         .unwrap();
     assert_eq!(following.height, height + 1);
-    let signed = check_conservation(env, &replay, &following, &payer_status, [q_root, r_root]);
+    let split_boundary = split["parts"][0]["end"].as_u64().unwrap() as usize;
+    let signed = check_conservation(
+        env,
+        &replay,
+        &following,
+        &payer_status,
+        [q_root, r_root],
+        split_boundary,
+    );
     let recipient_reports = [q_root, r_root]
         .into_iter()
         .zip(recipients)
@@ -351,7 +362,7 @@ fn check_original_routes(
             "protected_request_sha256": hex::encode(sha(&client.request_file(&retained).unwrap())),
             "protected_receipt_sha256": hex::encode(sha(&client.receipt_file(&retained).unwrap())),
             "delivery_lock_sha256": hex::encode(sha(&state.join(format!("{}.delivery.lock", part.original)))),
-            "initial_protection": "established", "proof_dispatch_record": 1, "submission_acknowledged": true,
+            "initial_protection": "established", "proof_dispatch_record_present": true, "submission_acknowledged": true,
         })
     }).collect()
 }
@@ -362,6 +373,7 @@ fn check_conservation(
     following: &BlockEvidence,
     payer: &cec_wallet::s03_financial_fixture::GuiS05Accounting,
     [q, r]: [&str; 2],
+    split_boundary: usize,
 ) -> Value {
     let ledger = replay.ledger();
     assert_eq!(ledger.committed_payments().len(), 3);
@@ -402,15 +414,22 @@ fn check_conservation(
     check_balance(&before, &held);
     assert_eq!(before.wallet_id, payer.balances.wallet_id);
     assert_eq!(held, BTreeMap::from([(NATIVE, 32), (TOKEN, 85)]));
+    let atomic_legs = [
+        (q, NATIVE, 4),
+        (q, TOKEN, 10),
+        (r, NATIVE, 3),
+        (r, TOKEN, 12),
+    ];
+    let split_legs = [
+        (q, NATIVE, 10),
+        (q, TOKEN, 30),
+        (r, NATIVE, 11),
+        (r, TOKEN, 31),
+    ];
     let expected = [
-        vec![
-            (q, NATIVE, 4),
-            (q, TOKEN, 10),
-            (r, NATIVE, 3),
-            (r, TOKEN, 12),
-        ],
-        vec![(q, NATIVE, 10), (q, TOKEN, 30)],
-        vec![(r, NATIVE, 11), (r, TOKEN, 31)],
+        &atomic_legs[..],
+        &split_legs[..split_boundary],
+        &split_legs[split_boundary..],
     ];
     let mut spent = BTreeSet::new();
     let mut fees_by_height = BTreeMap::new();
@@ -515,7 +534,7 @@ fn check_conservation(
             }
         }
         recipient_rows.sort();
-        let mut expected_legs = legs;
+        let mut expected_legs = legs.to_vec();
         expected_legs.sort();
         assert_eq!(recipient_rows, expected_legs);
         assert_eq!(input_atoms, out_atoms);

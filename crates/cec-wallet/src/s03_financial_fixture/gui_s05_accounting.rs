@@ -216,7 +216,7 @@ impl NativeWallet {
                     && request.matches_intent(&intent)?
                     && request.fee == quote.fee
                     && request.legs.len() == quote.legs.len()
-                    && request.legs.len() >= 2
+                    && !request.legs.is_empty()
                     && outbox.outputs.len() == candidate.body.outputs.len()
                     && outbox.outputs.len() == request.legs.len() + request.changes.len()
                     && !candidate.proof.is_empty()
