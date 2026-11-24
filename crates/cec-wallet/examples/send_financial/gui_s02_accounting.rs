@@ -212,17 +212,25 @@ fn signed_accounting(
     })
 }
 
+struct RecipientSettlement<'a> {
+    root: &'a str,
+    candidate: Id,
+    inclusion: u64,
+    principal: u64,
+    commitments: &'a [Id],
+    expected_index: Option<u16>,
+}
+
 fn recipient_evidence(
     env: &SetupEnvironment<'_>,
     manifest: &Value,
-    stored: &GuiS02Accounting,
-    recipient_root: &str,
+    settlement: RecipientSettlement<'_>,
 ) -> Value {
     check_owner_files(manifest, "q");
     let mut recipient = open_retained_role(env, Role::Recipient);
     let config: OwnerRuntimeConfig = load("q-runtime.json");
     assert!(config.receive_only);
-    assert_eq!(config.own_contact_root_hex, recipient_root);
+    assert_eq!(config.own_contact_root_hex, settlement.root);
     assert_eq!(config.owner_root, recipient.request.directory);
     assert_eq!(config.socket, config.owner_root.join("actor.sock"));
     assert_eq!(config.history_blocks, env.history_blocks);
@@ -275,72 +283,79 @@ fn recipient_evidence(
         .wallet
         .runtime_client(&recipient.session, &socket, &state)
         .unwrap();
-    // The sender has already settled through the GUI's owning Sync; this Sync
-    // selects the recipient's independent owning cut and never submits a payment.
+    // Only the receiving owner imports signed history and incoming delivery.
     sync(&recipient, &client, env);
     let after_sync = client.status_details().unwrap();
-    let inclusion = stored.fees.collected.as_ref().unwrap().checkpoint.height;
+    let inclusion = settlement.inclusion;
     assert!(after_sync.verified_height >= inclusion);
     assert_eq!(after_sync.private_scan_height, after_sync.verified_height);
     recipient.network.set_hide_amounts(random(), false).unwrap();
-    let discovery = client
-        .retain(TypedRuntimeCommand::ContactPayment {
-            operation: WalletCommand::Discover {
-                limit: cec_wallet::pndr_api::MAX_ACTIVITY,
-            },
-        })
-        .unwrap();
-    let preview = recipient
-        .wallet
-        .preview_command(&recipient.session, discovery.command())
-        .unwrap();
-    let grant = recipient
-        .wallet
-        .approve(&recipient.session, &preview)
-        .unwrap();
-    let result = client.deliver_once_authorized(&discovery, &grant).unwrap();
-    assert!(matches!(
-        result.status,
-        ResponseStatus::Accepted
-            | ResponseStatus::Observed
-            | ResponseStatus::Deferred
-            | ResponseStatus::Unknown
-    ));
-
-    let candidate = hex::encode(stored.candidate);
-    let incoming = loop {
-        let observed = recipient.network.observe_incoming_activity(
+    let candidate = hex::encode(settlement.candidate);
+    let observe = || {
+        recipient.network.observe_incoming_activity(
             &recipient.wallet,
             &recipient.session,
             &recipient.account,
             &client,
             &candidate,
-        );
-        match observed {
-            Ok(observed) if !observed.outputs.is_empty() => break observed,
-            Ok(_)
-            | Err(
-                cec_wallet::WalletError::UnknownOperation
-                | cec_wallet::WalletError::NotSynchronized,
-            ) => {}
-            Err(error) => panic!("authenticated recipient observation refused: {error}"),
+        )
+    };
+    let (incoming, discovery_status) = match observe().unwrap() {
+        existing if !existing.outputs.is_empty() => (existing, None),
+        _ => {
+            let discovery = client
+                .retain(TypedRuntimeCommand::ContactPayment {
+                    operation: WalletCommand::Discover {
+                        limit: cec_wallet::pndr_api::MAX_ACTIVITY,
+                    },
+                })
+                .unwrap();
+            let preview = recipient
+                .wallet
+                .preview_command(&recipient.session, discovery.command())
+                .unwrap();
+            let grant = recipient
+                .wallet
+                .approve(&recipient.session, &preview)
+                .unwrap();
+            let result = client.deliver_once_authorized(&discovery, &grant).unwrap();
+            assert!(matches!(
+                result.status,
+                ResponseStatus::Accepted
+                    | ResponseStatus::Observed
+                    | ResponseStatus::Deferred
+                    | ResponseStatus::Unknown
+            ));
+            let received = loop {
+                match observe() {
+                    Ok(observed) if !observed.outputs.is_empty() => break observed,
+                    Ok(_)
+                    | Err(
+                        cec_wallet::WalletError::UnknownOperation
+                        | cec_wallet::WalletError::NotSynchronized,
+                    ) => {}
+                    Err(error) => panic!("authenticated recipient observation refused: {error}"),
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "recipient incoming observation exhausted its funded window"
+                );
+                std::thread::sleep(Duration::from_secs(2));
+            };
+            (received, Some(result.status))
         }
-        assert!(
-            Instant::now() < deadline,
-            "recipient incoming observation exhausted its funded window"
-        );
-        std::thread::sleep(Duration::from_secs(2));
     };
     assert_eq!(incoming.transaction_id_hex, candidate);
     assert_eq!(incoming.outputs.len(), 1);
     let output = &incoming.outputs[0];
-    let expected = stored.outputs.iter().find(|output| !output.change).unwrap();
-    assert_eq!(output.output_index, expected.index);
+    if let Some(index) = settlement.expected_index {
+        assert_eq!(output.output_index, index);
+    }
     assert_eq!(output.asset, NATIVE);
     assert_eq!(output.received_height, inclusion);
     assert_eq!(
         output.amount.exact().unwrap().atomic().0,
-        u128::from(expected.atoms)
+        u128::from(settlement.principal)
     );
     assert_eq!(output.status, NativeIncomingStatus::Received);
     assert!(incoming.availability_cut.is_none());
@@ -352,8 +367,8 @@ fn recipient_evidence(
     assert!(stopped.terminal_error.is_none());
     json!({
         "incoming": incoming,
-        "matched_commitment": hex::encode(expected.commitment),
-        "discovery_status": result.status,
+        "matched_commitment": hex::encode(settlement.commitments[usize::from(output.output_index)]),
+        "discovery_status": discovery_status,
         "receive_only": true,
         "financial_dispatch_counts": [0, 0],
         "stop_report": stopped,
@@ -446,7 +461,30 @@ pub(super) fn run(env: &SetupEnvironment<'_>, original: &str, request_sha256: &s
     assert!(sender.wallet.close().unwrap().is_none());
 
     eprintln!("S02 guarded sender accounting and independent signed replay verified");
-    let recipient = recipient_evidence(env, &manifest, &stored, &leg.payment.root_hex);
+    let commitments: Vec<_> = stored
+        .outputs
+        .iter()
+        .map(|output| output.commitment)
+        .collect();
+    let recipient = recipient_evidence(
+        env,
+        &manifest,
+        RecipientSettlement {
+            root: &leg.payment.root_hex,
+            candidate: stored.candidate,
+            inclusion: stored.fees.collected.as_ref().unwrap().checkpoint.height,
+            principal: leg.payment.amount,
+            commitments: &commitments,
+            expected_index: Some(
+                stored
+                    .outputs
+                    .iter()
+                    .find(|output| !output.change)
+                    .unwrap()
+                    .index,
+            ),
+        },
+    );
     let after_counts = monetary_counts(&env.genesis);
     let before = before_counts.as_array().unwrap();
     let after = after_counts.as_array().unwrap();
@@ -593,4 +631,137 @@ pub(super) fn audit_attempt(env: &SetupEnvironment<'_>, original: &str, request_
     drop(client);
     assert!(sender.wallet.close().unwrap().is_none());
     println!("{record}");
+}
+
+/// Independent recipient receipt after signed inclusion. The approved GUI
+/// review, held response and cold observation are evidence bindings only.
+fn checked_gui_evidence(path: &Path, expected_sha256: &str) -> Value {
+    assert!(path.is_absolute() && path.starts_with(root()));
+    assert_eq!(path.canonicalize().unwrap(), path);
+    let metadata = fs::symlink_metadata(path).unwrap();
+    assert!(metadata.is_file() && metadata.len() <= 64 * 1024);
+    let bytes = fs::read(path).unwrap();
+    assert_eq!(hex::encode(Sha256::digest(&bytes)), expected_sha256);
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+pub(super) fn recipient_readback(env: &SetupEnvironment<'_>, evidence: &Path, digest: &str) {
+    let started = Instant::now();
+    let manifest = selected_live_manifest(env);
+    let evidence = checked_gui_evidence(evidence, digest);
+    assert_eq!(
+        evidence["schema"],
+        "cec-wallet-gui-s02-recipient-evidence-selection-v1"
+    );
+    let read = |field: &str| {
+        checked_gui_evidence(
+            Path::new(evidence[field]["path"].as_str().unwrap()),
+            evidence[field]["sha256"].as_str().unwrap(),
+        )
+    };
+    let approval = read("approved_review");
+    let held = read("held_response");
+    let cold = read("cold_check");
+    let review = &approval["review"];
+    let original = &cold["original"];
+    let original_id = original["original_id"].as_str().unwrap();
+    let request_sha256 = original["request_sha256"].as_str().unwrap();
+    assert_eq!(review["command_id"], original_id);
+    assert_eq!(held["native_response"]["original_id"], original_id);
+    assert_eq!(held["native_response"]["request_digest"], request_sha256);
+    assert_eq!(cold["row"]["original_id"], original_id);
+    assert_ne!(held["process"], cold["process"]);
+    assert_eq!(original["attempt"], "attempt_receipt");
+    assert_eq!(original["initial_protection"], "established");
+    assert!(matches!(
+        original["status"].as_str().unwrap(),
+        "submitted" | "awaiting_confirmation" | "confirmed"
+    ));
+    let candidate = cec_api::id(original["transaction_id"].as_str().unwrap()).unwrap();
+    let receiver = review["recipient_root_hex"].as_str().unwrap();
+    let enrollment: Value = load("receiving-evidence.json");
+    assert_eq!(receiver, enrollment["contact_root"]);
+    assert_eq!(
+        review["recipient_destination_hex"],
+        enrollment["destination"]
+    );
+    assert_eq!(review["recipient_bundle_hex"], enrollment["bundle_id"]);
+    assert_eq!(
+        review["recipient_policy_commitment_hex"],
+        enrollment["policy_commitment"]
+    );
+    assert_eq!(approval["package_sha256"], enrollment["package_sha256"]);
+    let principal: u64 = review["payment"]["atoms"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(review["cec_fee"]["atoms"], TARGET_FEE.to_string());
+    assert!(principal > 0);
+    assert_eq!(review["payment"]["asset_hex"], hex::encode(NATIVE));
+    assert_eq!(
+        review["total_cec_funding"]["atoms"],
+        principal.checked_add(TARGET_FEE).unwrap().to_string()
+    );
+    assert_eq!(review["change_output_count"], 1);
+
+    let inclusion = evidence["height"].as_u64().unwrap();
+    let replay = VerifiedReplay::replay(
+        &env.genesis,
+        env.history_helper,
+        env.engine_genesis,
+        env.history_blocks,
+        inclusion,
+    )
+    .unwrap();
+    let next = replay
+        .verify_follow_on_until(
+            &env.genesis,
+            env.history_helper,
+            env.engine_genesis,
+            env.history_blocks,
+            Instant::now() + Duration::from_secs(180),
+        )
+        .unwrap();
+    assert_eq!(next.height, inclusion + 1);
+    assert_eq!(replay.ledger().committed_payments().len(), 1);
+    let committed = &replay.ledger().committed_payments()[0];
+    let payment = committed.payment();
+    assert_eq!(committed.height(), inclusion);
+    assert_eq!(payment.tx_id(), &candidate);
+    assert_eq!(payment.fee(), TARGET_FEE);
+    assert_eq!(payment.commitments().len(), 2);
+
+    let before = monetary_counts(&env.genesis);
+    let recipient = recipient_evidence(
+        env,
+        &manifest,
+        RecipientSettlement {
+            root: receiver,
+            candidate,
+            inclusion,
+            principal,
+            commitments: payment.commitments(),
+            expected_index: None,
+        },
+    );
+    assert_eq!(monetary_counts(&env.genesis), before);
+    println!(
+        "{}",
+        json!({
+            "schema": "cec-wallet-gui-s02-recipient-readback-v1",
+            "selection_sha256": digest,
+            "original_id":original_id,
+            "request_sha256":request_sha256,
+            "candidate":hex::encode(candidate),
+            "signed_inclusion_height":inclusion,
+            "signed_inclusion_hash":hex::encode(replay.native_tip()),
+            "signed_successor_height":next.height,
+            "signed_successor_hash":hex::encode(next.block_hash),
+            "principal_atoms":principal,
+            "recipient":recipient,
+            "validator_submission_counters_unchanged":true,
+            "elapsed_seconds":started.elapsed().as_secs_f64(),
+        })
+    );
 }

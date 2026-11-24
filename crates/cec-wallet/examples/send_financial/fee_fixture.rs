@@ -1863,6 +1863,11 @@ pub(super) fn run(workers: &Workers) {
             {
                 return gui_s02_accounting::audit_attempt(&env, original, request_sha256);
             }
+            [flag, name, evidence, sha256]
+                if flag == "--phase" && name == "gui-s02-recipient-readback" =>
+            {
+                return gui_s02_accounting::recipient_readback(&env, Path::new(evidence), sha256);
+            }
             _ => panic!("expected S02 setup or an exact original read"),
         }
     }
