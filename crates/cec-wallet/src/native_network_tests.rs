@@ -1585,19 +1585,33 @@ fn s07_repeat_cold_candidate_binds_original_receiving_and_exact_revision() {
             .reconcile_verified_draft(&account, [2; 32], None)
             .is_err()
     );
+    drop(store);
     drop(network);
-    let (mut reopened, recovered) = NativeNetwork::open_saved_recover_draft(
+    wallet.close().unwrap();
+
+    // This component uses a methods-only wallet, so reopen the protected
+    // network store directly and exercise the exact candidate recognizer.
+    let mut custody = ProtectedSetup::open(&fixture.directory, fixture.vault, current()).unwrap();
+    let store = custody.open_network_view(current(), &selected).unwrap();
+    let (_, recovered) = store
+        .reconcile_verified_draft(&account, [1; 32], None)
+        .unwrap();
+    assert_eq!(recovered.unwrap().operation(), revision);
+    drop(store);
+    drop(custody);
+
+    let (wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    let mut reopened = NativeNetwork::open_saved(
         &fixture.directory,
         fixture.vault,
         current(),
         configuration(),
-        &wallet,
-        &session,
-        &account,
-        [1; 32],
+        None,
     )
     .unwrap();
-    assert_eq!(recovered.unwrap().operation(), revision);
     reopened.attach_native(&wallet, &session).unwrap();
     let token = reopened.token().unwrap();
     let saved = reopened.working_draft(&token, &account).unwrap().unwrap();
