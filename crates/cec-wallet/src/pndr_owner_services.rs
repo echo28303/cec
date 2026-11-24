@@ -6972,6 +6972,28 @@ impl PndrOwnerServices {
             })
     }
 
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn is_gui_s02_r2_recipient_history(&self) -> bool {
+        self.config.endpoint_root
+            == Path::new(cec_core::pndr_dpos_s06_binding::GUI_S02_R2_ROOT).join("q")
+            && self.is_w16_w20_s07_history()
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn advance_gui_s02_r2_recipient_history(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        deadline: Instant,
+    ) -> Result<()> {
+        if !self.is_gui_s02_r2_recipient_history() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let height = self.available_w16_w20_s06_history(view.height());
+        // Import the checked signed mirror and update the recipient scan.
+        self.advance_history_prefix(wallet, view, height, deadline, false)
+    }
+
     /// The live fixture mirrors the selected node's canonical signed DATA.
     /// Coverage is only a replay target. Existing protected history admission
     /// verifies signatures, current authority and durable reconciliation.
@@ -7457,14 +7479,13 @@ impl PndrOwnerServices {
         self.advance_history_input(wallet, view, height, deadline, true, Some(original))
     }
 
-    fn advance_history_input(
+    fn advance_history_prefix(
         &self,
         wallet: &mut WalletV2,
         view: &mut VerifiedIncremental,
         height: u64,
         deadline: Instant,
         fetch_original: bool,
-        original: Option<Id>,
     ) -> Result<()> {
         if height < view.height() {
             return Err(WalletError::History);
@@ -7567,9 +7588,21 @@ impl PndrOwnerServices {
             // The requested prefix is already independently verified. Rebind
             // its view to the current selected wallet head; the suffix helper
             // requires a strictly positive advance and cannot perform a no-op.
-            // Inclusion reconciliation below is still required after reopen.
             wallet.refresh_view(view)?;
         }
+        Ok(())
+    }
+
+    fn advance_history_input(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        height: u64,
+        deadline: Instant,
+        fetch_original: bool,
+        original: Option<Id>,
+    ) -> Result<()> {
+        self.advance_history_prefix(wallet, view, height, deadline, fetch_original)?;
         // Replay establishes genuine native inclusion, but does not itself
         // retire a sender's private operation/input locks. Obtain the ordinary
         // checked token for each exact S25 outbox that the verified view applied.

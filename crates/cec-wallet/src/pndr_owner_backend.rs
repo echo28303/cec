@@ -4336,6 +4336,30 @@ impl PndrOwnerBackend {
                 )?;
                 Ok(RuntimeResponse::new(ResponseStatus::Accepted))
             }
+            #[cfg(feature = "pndr-local-network-candidate")]
+            TypedRuntimeCommand::Sync
+                if self.config.receive_only
+                    && self.config.history_target.is_none()
+                    && self.services.is_gui_s02_r2_recipient_history() =>
+            {
+                if self.recovered_observation
+                    || self.policy.paused
+                    || !self.authority.as_ref().is_some_and(|gate| gate.active())
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                if self.inflight.is_some() {
+                    return Ok(RuntimeResponse::refused(ResponseCode::TransportBusy));
+                }
+                let deadline =
+                    history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+                self.services.advance_gui_s02_r2_recipient_history(
+                    &mut self.wallet,
+                    &mut self.view,
+                    deadline,
+                )?;
+                Ok(RuntimeResponse::new(ResponseStatus::Accepted))
+            }
             TypedRuntimeCommand::Sync
                 if self.config.history_target.is_none()
                     && (self.services.is_w16_w20_s06_history() || self.services.is_w16_w20_s07_history()) =>
