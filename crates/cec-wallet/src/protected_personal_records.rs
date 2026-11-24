@@ -797,7 +797,7 @@ impl PersonalStore {
             self.value(value, &catalog)?;
         }
         let candidate = old.successor(mutation)?;
-        self.publish_guarded(&old, &candidate, &admit, select)?;
+        self.publish_guarded(&old, &candidate, &admit, true, select)?;
         Ok(candidate)
     }
 
@@ -805,6 +805,7 @@ impl PersonalStore {
     /// while the selected base and pending candidate remain held.
     pub(crate) fn recover_guarded_mutation(
         &self,
+        expected: Option<&PersonalMutation>,
         check_origin: impl FnOnce(&PersonalValue) -> Result<()>,
         admit: impl Fn() -> Result<()>,
         select: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<()>,
@@ -812,12 +813,23 @@ impl PersonalStore {
         self.check(&admit)?;
         let _lease = self.lease()?;
         let Some((old, candidate, mutation)) = self.pending_mutation()? else {
+            let mut receipt = None;
+            if let Some(expected) = expected {
+                let selected = self.read(false)?;
+                if let Some(revision) = selected.matching_mutation_revision(expected)? {
+                    check_origin(mutation_origin(&selected, expected)?)?;
+                    receipt = Some((expected.record_id, revision));
+                }
+            }
             self.check(&admit)?;
-            return Ok(None);
+            return Ok(receipt);
         };
+        if expected.is_some_and(|expected| *expected != mutation) {
+            return Err(WalletError::PersistenceUncertain);
+        }
         check_origin(mutation_origin(&old, &mutation)?)?;
         let revision = candidate.mutation_revision(mutation.request_id)?;
-        self.publish_guarded(&old, &candidate, &admit, select)?;
+        self.publish_guarded(&old, &candidate, &admit, false, select)?;
         Ok(Some((mutation.record_id, revision)))
     }
 
@@ -1117,7 +1129,7 @@ impl PersonalStore {
         candidate: &PersonalSnapshot,
         admit: &impl Fn() -> Result<()>,
     ) -> Result<()> {
-        self.publish_guarded(old, candidate, admit, |select| select())
+        self.publish_guarded(old, candidate, admit, true, |select| select())
     }
 
     fn publish_guarded(
@@ -1125,6 +1137,7 @@ impl PersonalStore {
         old: &PersonalSnapshot,
         candidate: &PersonalSnapshot,
         admit: &impl Fn() -> Result<()>,
+        stage_if_missing: bool,
         mut admit_selection: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<()> {
         self.check(admit)?;
@@ -1145,6 +1158,8 @@ impl PersonalStore {
             if pending.as_slice() != bytes.as_slice() {
                 return Err(WalletError::PersistenceUncertain);
             }
+        } else if !stage_if_missing {
+            return Err(WalletError::PersistenceUncertain);
         } else if old != candidate {
             let encrypted = self
                 .key
@@ -1279,6 +1294,16 @@ mod tests {
             }),
         };
         let selected = fs::read(directory.join(SELECTED)).unwrap();
+        assert!(
+            wallet
+                .recover_contact_mutation_guarded(&session, &records, Some(&original), |_| {
+                    panic!("confirmed absence must never invoke a selection guard")
+                })
+                .unwrap()
+                .is_none()
+        );
+        assert!(!directory.join(CANDIDATE).exists());
+        assert_eq!(fs::read(directory.join(SELECTED)).unwrap(), selected);
         let refused = wallet.mutate_personal_records_guarded(&session, &records, &original, |_| {
             assert!(directory.join(CANDIDATE).is_file());
             assert_eq!(fs::read(directory.join(SELECTED)).unwrap(), selected);
@@ -1292,15 +1317,18 @@ mod tests {
         assert!(wallet.pending_contact_mutation(&session, &records).unwrap());
         let (foreign, foreign_session, foreign_records) = open();
         assert!(matches!(
-            wallet.recover_contact_mutation_guarded(&foreign_session, &foreign_records, |select| {
-                select()
-            }),
+            wallet.recover_contact_mutation_guarded(
+                &foreign_session,
+                &foreign_records,
+                None,
+                |select| { select() }
+            ),
             Err(WalletError::RecoveryGuarded)
         ));
         drop((foreign, foreign_session, foreign_records));
         assert_eq!(fs::read(directory.join(CANDIDATE)).unwrap(), retained);
         let receipt = wallet
-            .recover_contact_mutation_guarded(&session, &records, |select| select())
+            .recover_contact_mutation_guarded(&session, &records, None, |select| select())
             .unwrap()
             .unwrap();
         assert_eq!(receipt.record_id, original.record_id);
@@ -1324,12 +1352,24 @@ mod tests {
             unreachable!()
         };
         *favorite = true;
+        assert!(matches!(
+            wallet.mutate_personal_records_guarded(&session, &records, &successor, |_| {
+                Err(WalletError::RecoveryGuarded)
+            }),
+            Err(WalletError::RecoveryGuarded)
+        ));
         let newer = wallet
-            .mutate_personal_records_guarded(&session, &records, &successor, |select| select())
+            .recover_contact_mutation_guarded(&session, &records, Some(&successor), |select| {
+                select()
+            })
+            .unwrap()
             .unwrap();
         assert_ne!(newer.revision, receipt.revision);
         let replay = wallet
-            .mutate_personal_records_guarded(&session, &records, &original, |select| select())
+            .recover_contact_mutation_guarded(&session, &records, Some(&original), |_| {
+                panic!("selected receipt read must never invoke a selection guard")
+            })
+            .unwrap()
             .unwrap();
         assert!(replay == receipt);
         assert!(matches!(
@@ -1368,8 +1408,14 @@ mod tests {
         let retained = fs::read(directory.join(CANDIDATE)).unwrap();
         assert!(!wallet.pending_contact_mutation(&session, &records).unwrap());
         assert!(matches!(
-            wallet.recover_contact_mutation_guarded(&session, &records, |select| select()),
+            wallet.recover_contact_mutation_guarded(&session, &records, None, |select| select()),
             Err(WalletError::UnknownOperation)
+        ));
+        assert!(matches!(
+            wallet.recover_contact_mutation_guarded(&session, &records, Some(&original), |_| {
+                panic!("an unrelated pending candidate has its own recovery")
+            }),
+            Err(WalletError::PersistenceUncertain)
         ));
         assert_eq!(fs::read(directory.join(CANDIDATE)).unwrap(), retained);
         drop((wallet, session, records));

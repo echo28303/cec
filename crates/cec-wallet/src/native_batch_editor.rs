@@ -1383,14 +1383,16 @@ impl NativeNetwork {
         )
     }
 
-    /// Recover only a matching authenticated pending template edit, including
-    /// tombstones. The pending record selects its own original operation.
+    /// Reconcile the exact known template edit or recover the one authenticated
+    /// pending template edit, including a tombstone, on a cold open.
+    #[allow(clippy::too_many_arguments)]
     pub fn recover_managed_batch_template(
         &self,
         wallet: &NativeWallet,
         session: &Session,
         account: &AccountRoute,
         records: &PersonalRecords,
+        expected: Option<&PersonalMutation>,
         mut admit: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<Option<PersonalMutationReceipt>> {
         let token = self.batch_template_token(wallet, session, account)?;
@@ -1398,6 +1400,7 @@ impl NativeNetwork {
         wallet.recover_personal_mutation_matching_guarded(
             session,
             records,
+            expected,
             |value| check_batch_template(account, value),
             |select| {
                 let _lease = pin()?;

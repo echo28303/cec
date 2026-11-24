@@ -3938,6 +3938,7 @@ impl PndrOwnerServices {
             cec_core::pndr_dpos_s06_binding::GUI_S05_R2_ROOT,
             cec_core::pndr_dpos_s06_binding::GUI_S05_R3_ROOT,
             cec_core::pndr_dpos_s06_binding::GUI_S07_R1_ROOT,
+            cec_core::pndr_dpos_s06_binding::GUI_S07_R2_ROOT,
         ].contains(&run_root)
             && self.config.required_until > authority.max_funded_until
         {
@@ -6987,6 +6988,7 @@ impl PndrOwnerServices {
             cec_core::pndr_dpos_s06_binding::GUI_S05_R2_BINDING_SCHEMA,
             cec_core::pndr_dpos_s06_binding::GUI_S05_R3_BINDING_SCHEMA,
             cec_core::pndr_dpos_s06_binding::GUI_S07_R1_BINDING_SCHEMA,
+            cec_core::pndr_dpos_s06_binding::GUI_S07_R2_BINDING_SCHEMA,
         ].contains(&schema)
             && self.config.endpoint_root == root.join("r")
             && self.config.owner_root == root.join("custody/r/account");
@@ -7003,11 +7005,11 @@ impl PndrOwnerServices {
     pub(crate) fn is_gui_receive_history(&self) -> bool {
         use cec_core::pndr_dpos_s06_binding::{
             GUI_S02_R2_ROOT, GUI_S02_R3_ROOT, GUI_S03_R1_ROOT, GUI_S04_R1_ROOT, GUI_S05_R1_ROOT,
-            GUI_S05_R2_ROOT, GUI_S05_R3_ROOT, GUI_S07_R1_ROOT,
+            GUI_S05_R2_ROOT, GUI_S05_R3_ROOT, GUI_S07_R1_ROOT, GUI_S07_R2_ROOT,
         };
         self.is_w16_w20_s07_history()
             && ([GUI_S03_R1_ROOT, GUI_S04_R1_ROOT, GUI_S05_R1_ROOT, GUI_S05_R2_ROOT, GUI_S05_R3_ROOT,
-                GUI_S07_R1_ROOT]
+                GUI_S07_R1_ROOT, GUI_S07_R2_ROOT]
                 .into_iter()
                 .any(|root| self.config.endpoint_root.parent() == Some(Path::new(root)))
                 || [GUI_S02_R2_ROOT, GUI_S02_R3_ROOT].into_iter().any(|root| {
@@ -8553,6 +8555,7 @@ impl PndrOwnerServices {
                 cec_core::pndr_dpos_s06_binding::GUI_S05_R2_ROOT,
                 cec_core::pndr_dpos_s06_binding::GUI_S05_R3_ROOT,
                 cec_core::pndr_dpos_s06_binding::GUI_S07_R1_ROOT,
+                cec_core::pndr_dpos_s06_binding::GUI_S07_R2_ROOT,
             ]
             .into_iter()
             .any(|root| self.config.endpoint_root.parent() == Some(Path::new(root)));

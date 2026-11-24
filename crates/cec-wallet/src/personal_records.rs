@@ -703,6 +703,22 @@ impl PersonalSnapshot {
             .map(|event| event.revision)
             .ok_or(WalletError::Artifact)
     }
+    pub(crate) fn matching_mutation_revision(
+        &self,
+        expected: &PersonalMutation,
+    ) -> Result<Option<Id>> {
+        match self
+            .revisions
+            .iter()
+            .find(|event| event.mutation.request_id == expected.request_id)
+        {
+            Some(event) if event.mutation == *expected && event.resolved_heads.is_empty() => {
+                Ok(Some(event.revision))
+            }
+            Some(_) => Err(WalletError::PersonalConflict),
+            None => Ok(None),
+        }
+    }
     pub(crate) fn current_value(&self, record_id: Id, revision: Id) -> Result<&PersonalValue> {
         let heads = self.heads();
         let current = heads
@@ -870,16 +886,8 @@ impl PersonalSnapshot {
         Ok(())
     }
     pub(crate) fn successor(&self, mutation: &PersonalMutation) -> Result<Self> {
-        if let Some(old) = self
-            .revisions
-            .iter()
-            .find(|r| r.mutation.request_id == mutation.request_id)
-        {
-            return if old.mutation == *mutation && old.resolved_heads.is_empty() {
-                Ok(self.clone())
-            } else {
-                Err(WalletError::PersonalConflict)
-            };
+        if self.matching_mutation_revision(mutation)?.is_some() {
+            return Ok(self.clone());
         }
         if let Some(value) = &mutation.value {
             value.validate_edit()?;

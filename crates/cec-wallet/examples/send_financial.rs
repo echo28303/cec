@@ -482,6 +482,7 @@ fn configuration(context: AccountContext) -> NetworkConfiguration {
             Fixture::GuiS05R2 => "Disposable S05 R2 batch payment network",
             Fixture::GuiS05R3 => "Disposable S05 R3 guided split network",
             Fixture::GuiS07R1 => "Disposable S07 repeat and composition network",
+            Fixture::GuiS07R2 => "Disposable S07 R2 repeat and composition network",
             _ => "S03 isolated signed monetary fixture",
         }
         .into(),
@@ -557,6 +558,7 @@ fn main() {
         Fixture::GuiS05R2,
         Fixture::GuiS05R3,
         Fixture::GuiS07R1,
+        Fixture::GuiS07R2,
         Fixture::W21ProtectionRepair,
     ]
     .into_iter()
@@ -978,8 +980,8 @@ fn runtime_config_with_settings(
         .wallet
         .fixture_signed_policies(&owner.session, fixture(), role)
         .unwrap();
-    let receive_only = if fixture().is_gui_s05()
-        || matches!(fixture(), Fixture::GuiS03R1 | Fixture::GuiS04R1 | Fixture::GuiS07R1)
+    let receive_only = if fixture().is_gui_s05() || fixture().is_gui_s07()
+        || matches!(fixture(), Fixture::GuiS03R1 | Fixture::GuiS04R1)
     {
         let permit = env
             .genesis

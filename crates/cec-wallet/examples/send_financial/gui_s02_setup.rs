@@ -26,7 +26,7 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
     let deadline = Instant::now() + Duration::from_secs(required_until.checked_sub(now()).unwrap());
 
     let s05 = fixture().is_gui_s05();
-    let s07 = fixture() == Fixture::GuiS07R1;
+    let s07 = fixture().is_gui_s07();
     let mixed = s05 || s07;
     let split_only = fixture() == Fixture::GuiS05R3;
     let receiving = |recipient: &Owner, filename: &str| {

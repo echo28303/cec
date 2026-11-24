@@ -1853,7 +1853,7 @@ pub(super) fn run(workers: &Workers) {
         }
     }
     let setup: Value = serde_json::from_slice(&fs::read(&selection).unwrap()).unwrap();
-    if fixture() == Fixture::GuiS07R1 {
+    if fixture().is_gui_s07() {
         match phase.as_slice() {
             [flag, name] if flag == "--phase" && name == "gui-s07-setup" => {
                 return gui_s02_setup::run(&env, workers, &authorization);

@@ -648,17 +648,20 @@ impl NativeWallet {
             .map_err(refused)
     }
 
-    /// Authenticate and finish the exact pending Contact edit from an earlier
-    /// process. An unrelated personal candidate stays with its own recovery path.
+    /// Reconcile a Contact edit by exact selected receipt or authenticated
+    /// pending candidate. With no expected request, only cold pending recovery
+    /// is available. An absent or unrelated original never stages an edit.
     pub fn recover_contact_mutation_guarded(
         &self,
         session: &Session,
         records: &PersonalRecords,
+        expected: Option<&PersonalMutation>,
         admit: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<Option<PersonalMutationReceipt>> {
         self.recover_personal_mutation_matching_guarded(
             session,
             records,
+            expected,
             |origin| {
                 if matches!(origin, PersonalValue::Contact { .. }) {
                     Ok(())
@@ -689,12 +692,14 @@ impl NativeWallet {
         &self,
         session: &Session,
         records: &PersonalRecords,
+        expected: Option<&PersonalMutation>,
         check_origin: impl FnOnce(&PersonalValue) -> Result<()>,
         mut admit: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<Option<PersonalMutationReceipt>> {
         let _current = crate::protected_setup::current_read_lease(&self.directory)?;
         self.check_personal(session, records)?;
         let original = records.store.recover_guarded_mutation(
+            expected,
             check_origin,
             || self.check_personal(session, records),
             |select| {
