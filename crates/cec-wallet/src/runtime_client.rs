@@ -761,6 +761,15 @@ pub enum OriginalDeliveryEvidence {
     AttemptReceipt,
 }
 
+/// Authenticated data about one exact retained contact acceptance.
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+#[derive(Serialize)]
+pub struct RecipientAcceptanceEvidence {
+    pub acceptance_id: String,
+    pub request_digest: String,
+    pub policy_commitment: String,
+}
+
 #[derive(Clone)]
 struct ManagedSession {
     authority: Arc<InteractiveAuthority>,
@@ -4501,7 +4510,7 @@ impl RuntimeClient {
     pub fn recipient_acceptance_status(
         &self,
         acceptance: &crate::pndr_api::Command,
-    ) -> Result<Option<crate::pndr_api::ContactReview>> {
+    ) -> Result<Option<RecipientAcceptanceEvidence>> {
         use crate::pndr_api::{Command, Response};
         let Command::AcceptContact {
             acceptance_id_hex,
@@ -4517,12 +4526,20 @@ impl RuntimeClient {
             acceptance_id_hex: acceptance_id_hex.clone(),
             request_digest_hex: hex::encode(digest),
         };
-        let Response::ContactAcceptanceLookup { review, .. } = self.contact_payment(operation)? else {
+        let Response::ContactAcceptanceLookup {
+            acceptance_id_hex,
+            request_digest_hex,
+            review,
+        } = self.contact_payment(operation)? else {
             return Err(ClientError::Invalid);
         };
         if let Some(review) = review {
             return if &review == expected {
-                Ok(Some(review))
+                Ok(Some(RecipientAcceptanceEvidence {
+                    acceptance_id: acceptance_id_hex,
+                    request_digest: request_digest_hex,
+                    policy_commitment: review.policy_commitment_hex,
+                }))
             } else {
                 Err(ClientError::Context)
             };
