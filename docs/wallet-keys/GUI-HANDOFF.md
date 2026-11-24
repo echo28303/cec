@@ -1952,7 +1952,11 @@ before edit, discard, planning or approval. The native lookup derives the
 exact original from the protected working head and authenticated account.
 An owning route keeps that head in Activity. A partial or unreadable exact
 record keeps it guarded. Bounded Activity coverage alone cannot prove
-absence. An unrelated or successor head keeps its own identity.
+absence. An unrelated or successor head keeps its own identity. The
+ordinary managed route for this draft format uses the operational account's
+`runtime-client` directory. The native draft CAS checks the immutable
+assignment and partial local records while holding the protected store lease.
+Managed approval pins this same protected revision through assignment retention.
 
 `NativeApprovedSend::deliver_once` returns the original along with the actual
 `RuntimeResponse` or transport error. Use `query_with_client` for read-only
@@ -1972,6 +1976,14 @@ attempt receipt. Show these independently of historical transport, the actor's
 current observation and signed settlement. Cold Activity discovers the
 retained original through the native roster before opening its route for
 Check. A cold retained handle carries no one-use delivery grant.
+
+To finish after a confirmed payment, use the deliberate
+`finish_confirmed_receiving_draft` operation from the exact Activity original.
+It reobserves the owning current signed inclusion, subsequent observation,
+collected fee and established initial protection. It discards only the matching
+protected working revision through the existing draft CAS and receipt. The
+payment and its Activity record survive. Keep pending or uncertain originals
+guarded. Activity discovery, Check and Sync do not discard the draft.
 
 The isolated S03 fixture separates its explicit 1,800-second requested coverage
 from the original authenticated seven-day funded storage horizon used for

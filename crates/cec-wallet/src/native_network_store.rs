@@ -262,6 +262,7 @@ pub(crate) struct NetworkAccountBinding {
     pub(crate) backend: cec_wallet_catalog::BackendReference,
     pub(crate) context: crate::wallet_accounts::AccountContext,
     pub(crate) key: SelectedRecordKey,
+    pub(crate) initialized_backend: bool,
     pub(crate) current: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 macro_rules! redacted_debug { ($($t:ty),*) => { $( impl std::fmt::Debug for $t {
@@ -790,6 +791,7 @@ impl ProtectedSetup {
             backend: binding.backend.clone(),
             context,
             key: self.exchange_record_key()?,
+            initialized_backend: row.backend.is_some(),
             current: current.clone(),
         };
         if !current() {
@@ -893,23 +895,30 @@ impl NetworkStore {
     /// Pin one authenticated revision against preference changes. Both shared
     /// and exclusive acquisitions of this file use nonblocking flock.
     pub(crate) fn lease_snapshot(&self, expected: &NetworkSnapshot) -> Result<File> {
-        self.lease_selected_snapshot(expected, false)
+        self.lease_selected_snapshot(expected, false, libc::LOCK_SH)
+    }
+
+    /// Order publication of the managed original route against draft writes
+    /// and against another original on this exact working revision.
+    pub(crate) fn lease_send_retention(&self, expected: &NetworkSnapshot) -> Result<File> {
+        self.lease_selected_snapshot(expected, false, libc::LOCK_EX)
     }
 
     /// Owner permission administration may fence the selected revision while a
     /// valid draft candidate still awaits recovery. The shared lease keeps
     /// that exact selection stable and blocks publication of the candidate.
     pub(crate) fn lease_app_admin_snapshot(&self, expected: &NetworkSnapshot) -> Result<File> {
-        self.lease_selected_snapshot(expected, true)
+        self.lease_selected_snapshot(expected, true, libc::LOCK_SH)
     }
 
     fn lease_selected_snapshot(
         &self,
         expected: &NetworkSnapshot,
         allow_pending: bool,
+        lock: i32,
     ) -> Result<File> {
         self.check()?;
-        let guard = acquire_lease(self.key.root(), libc::LOCK_SH)?;
+        let guard = acquire_lease(self.key.root(), lock)?;
         let selected = self.read_path(&self.key.root().join(SELECTED))?;
         if &selected != expected
             || self
@@ -1011,12 +1020,24 @@ impl NetworkStore {
     /// Admit one new aggregate with the caller's exact semantic command intent.
     /// Explicit retries still require the original parent and complete body;
     /// semantic replay uses retry_intent before constructing a fresh aggregate.
+    #[cfg(test)]
     pub(crate) fn update_intent(
         &self,
         operation: Id,
         parent: Id,
         intent: Id,
         body: &[u8],
+    ) -> Result<NetworkSnapshot> {
+        self.update_intent_checked(operation, parent, intent, body, || Ok(()))
+    }
+
+    pub(crate) fn update_intent_checked(
+        &self,
+        operation: Id,
+        parent: Id,
+        intent: Id,
+        body: &[u8],
+        check: impl FnOnce() -> Result<()>,
     ) -> Result<NetworkSnapshot> {
         self.check()?;
         if body.len() > MAX_BODY_BYTES {
@@ -1051,6 +1072,7 @@ impl NetworkStore {
         if old.operations.len() >= MAX_OPERATIONS {
             return Err(WalletError::Limit);
         }
+        check()?;
         let mut next = old;
         next.body.zeroize();
         next.body = body.to_vec();

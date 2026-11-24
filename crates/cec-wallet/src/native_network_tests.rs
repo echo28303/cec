@@ -1276,6 +1276,121 @@ fn s02_reopened_receiving_draft_authenticates_complete_successor_and_exact_polic
 }
 
 #[test]
+fn s02_receiving_discard_cas_preserves_partial_original() {
+    use crate::native_share::{encode_complete_receiving, verify_complete_receiving};
+    use cec_crypto::pndr_nd1::{Context as DeliveryContext, Purpose};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let (fixture, mut custody) = Fixture::new();
+    let selected = binding(10);
+    let mut network = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();
+    let account = AccountRoute::authenticate(&custody, &selected).unwrap();
+    drop(custody);
+    let (wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (issuer, bundle) = signed_receiving_proposal(selected.context, now - 2, now + 60);
+    let c = selected.context;
+    let context = DeliveryContext::new(
+        c.network,
+        c.configuration,
+        c.profile,
+        c.genesis,
+        Purpose::Delivery,
+        1,
+        1,
+    )
+    .unwrap();
+    let bytes = encode_complete_receiving(&bundle).unwrap();
+    let destination = crate::nam_owner_from_seed(&[7; 32]).unwrap();
+    let proposal =
+        verify_complete_receiving(&bytes, issuer.public_key(), &context, destination, now).unwrap();
+    let (id, revision) = (random(), random());
+    let intake = network
+        .begin_share_intake(&wallet, &session, &account)
+        .unwrap();
+    let edit = network
+        .prepare_receiving_draft_edit(
+            &account,
+            &proposal,
+            ReceivingDraftEdit {
+                id,
+                parent: None,
+                revision,
+                asset: cec_nam::note::NATIVE,
+                amount: 17,
+                memo: String::new(),
+                private_note: String::new(),
+            },
+        )
+        .unwrap();
+    network
+        .edit_receiving_draft(
+            &intake,
+            &wallet,
+            &session,
+            &account,
+            &proposal,
+            edit,
+            || Ok(()),
+        )
+        .unwrap();
+    let token = network.token().unwrap();
+    let original = network
+        .working_draft_payment_original_id(&token, &account)
+        .unwrap()
+        .unwrap();
+    let root = fixture.directory.join("account");
+    let state = root.join("runtime-client");
+    mkdir(&root);
+    mkdir(&state);
+    let partial = state.join(format!("{original}.request.json"));
+    let operation = random();
+    let receipt = network
+        .draft_discard_receipt(&token, &account, id, revision, operation)
+        .unwrap();
+    assert!(matches!(
+        network.discard_draft_guarded(&token, &account, id, revision, operation, || {
+            // The first absence check has passed. Model a partial original
+            // arriving before this draft CAS takes the protected store lock.
+            fs::write(&partial, b"incomplete protected request").unwrap();
+            Ok(())
+        }),
+        Err(WalletError::RecoveryGuarded)
+    ));
+    drop(network);
+    let mut reopened = NativeNetwork::open_saved(
+        &fixture.directory,
+        fixture.vault,
+        current(),
+        configuration(),
+        None,
+    )
+    .unwrap();
+    reopened.attach_native(&wallet, &session).unwrap();
+    let token = reopened.token().unwrap();
+    assert!(
+        !reopened
+            .query_draft_mutation(&token, &account, receipt)
+            .unwrap()
+    );
+    let saved = reopened.working_draft(&token, &account).unwrap().unwrap();
+    assert_eq!((saved.id, saved.revision), (id, revision));
+    assert_eq!(fs::read(&partial).unwrap(), b"incomplete protected request");
+    assert!(matches!(
+        reopened.discard_draft(&token, &account, id, revision, random()),
+        Err(WalletError::RecoveryGuarded)
+    ));
+    wallet.close().unwrap();
+}
+
+#[test]
 fn s01_discard_preserves_real_protected_attempted_original_and_uncertainty() {
     use crate::pndr_api::{Quote, QuoteLeg, ServiceAllowance};
     use crate::runtime_client::{ClientError, RuntimeClient};

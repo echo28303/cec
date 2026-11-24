@@ -321,6 +321,7 @@ impl NativeNetwork {
         let command = TypedRuntimeCommand::ContactPayment { operation };
         let preview = wallet.preview_command(session, &command)?;
         let token = plan.token.clone();
+        self.require_open_send_revision(&token, account, plan.draft, plan.revision, Some(client))?;
         self.ordinary_balance_publish(&token, || NativeSendReview {
             plan,
             command,
@@ -389,18 +390,28 @@ impl NativeNetwork {
                 inputs,
                 |_| (),
             )?;
+            let retention = self.begin_receiving_send_retention(
+                &review.plan.token,
+                account,
+                review.plan.draft,
+                review.plan.revision,
+                client,
+            )?;
             let authorization = wallet.approve(session, &review.preview)?;
             // Managed calls take their own lifecycle lock. Never make this call
             // inside ordinary_balance_publish's native publication mutex.
             retention_may_have_completed = true;
-            retained_original = Some(self.retain_managed_original(
-                wallet,
-                session,
-                &review.plan.token,
-                account,
-                client,
-                review.command,
-            )?);
+            let retained = if retention.is_some() {
+                self.retain_managed_original_at_snapshot(
+                    wallet, session, &review.plan.token, account, client, review.command,
+                )
+            } else {
+                self.retain_managed_original(
+                    wallet, session, &review.plan.token, account, client, review.command,
+                )
+            }?;
+            retained_original = Some(retained);
+            drop(retention);
             self.checked_draft(
                 &review.plan.token,
                 account,
@@ -464,6 +475,7 @@ impl NativeNetwork {
         )?;
         wallet.check_recipient_trust(session, reader, self, &token)?;
         self.checked_draft(&token, account, id, revision, inputs, now()?)?;
+        self.require_open_send_revision(&token, account, id, revision, None)?;
         self.ordinary_balance_publish(&token, || NativeSendPlan {
             authority: wallet.authority.clone(),
             session: session.clone(),
@@ -546,6 +558,7 @@ impl NativeNetwork {
             inputs,
             now()?,
         )?;
+        self.require_open_send_revision(&plan.token, account, plan.draft, plan.revision, None)?;
         self.ordinary_balance_publish(&plan.token, || {
             check_plan_clock(&plan.data)?;
             Ok(publish(&plan.view()))
@@ -563,6 +576,7 @@ impl NativeNetwork {
         choices: &SendChoices,
         time: u64,
     ) -> Result<(ViewToken, Id, Id, AccountContext, SendPlanRequest)> {
+        self.require_open_send_revision(&self.token()?, account, id, revision, client)?;
         let (token, account_id, source, context) =
             self.ordinary_balance_binding(wallet, session, account)?;
         if let Some(client) = client {
@@ -773,6 +787,13 @@ impl NativeNetwork {
             plan.revision,
             inputs,
             now()?,
+        )?;
+        self.require_open_send_revision(
+            &plan.token,
+            account,
+            plan.draft,
+            plan.revision,
+            Some(client),
         )?;
         self.ordinary_balance_publish(&plan.token, || {
             check_plan_clock(&plan.data)?;

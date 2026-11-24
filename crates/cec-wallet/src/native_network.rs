@@ -233,6 +233,7 @@ pub struct AccountRoute {
     key: SelectedRecordKey,
     current: Arc<dyn Fn() -> bool + Send + Sync>,
     allocation_revision: u64,
+    initialized_backend: bool,
     verified_at: std::time::SystemTime,
 }
 impl AccountRoute {
@@ -251,6 +252,7 @@ impl AccountRoute {
             key: b.key,
             current: b.current,
             allocation_revision: b.allocation_revision,
+            initialized_backend: b.initialized_backend,
             verified_at: std::time::SystemTime::now(),
         })
     }
@@ -1273,6 +1275,17 @@ impl NativeNetwork {
         state: State,
         check: impl FnOnce() -> Result<G>,
     ) -> Result<()> {
+        self.commit_checked_draft(operation, intent, state, check, None)
+    }
+
+    fn commit_checked_draft<G>(
+        &mut self,
+        operation: Id,
+        intent: Id,
+        state: State,
+        check: impl FnOnce() -> Result<G>,
+        handoff: Option<send_handoff::ReceivingSendRoute<'_>>,
+    ) -> Result<()> {
         state.validate()?;
         let next_generation = self.generation.checked_add(1).ok_or(WalletError::Limit)?;
         let bytes = encode(&state)?;
@@ -1288,7 +1301,7 @@ impl NativeNetwork {
                 self.store
                     .as_ref()
                     .ok_or(WalletError::RecoveryGuarded)?
-                    .update_intent(
+                    .update_intent_checked(
                         operation,
                         self.snapshot
                             .as_ref()
@@ -1296,6 +1309,10 @@ impl NativeNetwork {
                             .digest(),
                         intent,
                         &bytes,
+                        || match handoff {
+                            Some(route) => route.require_absent(),
+                            None => Ok(()),
+                        },
                     )
             })
             .map_err(refused)??;
@@ -1575,6 +1592,17 @@ impl NativeNetwork {
             .drafts
             .iter()
             .any(|draft| draft.id == id && draft.repeat_payment);
+        let handoff = self
+            .state
+            .drafts
+            .iter()
+            .find(|draft| draft.id == id)
+            .map(|draft| send_handoff::ReceivingSendRoute::for_draft(account, draft))
+            .transpose()?
+            .flatten();
+        if let Some(route) = &handoff {
+            route.require_absent()?;
+        }
         self.install_draft_guarded(
             revision,
             intent,
@@ -1589,11 +1617,12 @@ impl NativeNetwork {
                 receiving_input,
             },
             permit_write,
+            handoff,
         )?;
         Ok(false)
     }
     fn install_draft(&mut self, revision: Id, intent: Id, next: Draft) -> Result<()> {
-        self.install_draft_guarded(revision, intent, next, || Ok(()))
+        self.install_draft_guarded(revision, intent, next, || Ok(()), None)
     }
     fn install_draft_guarded(
         &mut self,
@@ -1601,6 +1630,7 @@ impl NativeNetwork {
         intent: Id,
         next: Draft,
         permit_write: impl FnOnce() -> Result<()>,
+        handoff: Option<send_handoff::ReceivingSendRoute<'_>>,
     ) -> Result<()> {
         let source = hash(&encode(&next.account)?);
         let mut state = self.state.clone();
@@ -1611,13 +1641,14 @@ impl NativeNetwork {
             // Preserve the independently checked receiving expectations and
             // provenance when a different editor targets this working slot.
             require(old.receiving_input.is_some() == next.receiving_input.is_some())?;
+            require(old.receiving_input.is_none() || handoff.is_some())?;
             *old = next;
         } else {
             require(next.parent.is_none() && !state.app_drafts.iter().any(|r| r.id == next.id))?;
             state.drafts.push(next);
         }
         // The same state validation and store CAS own occupancy for all formats.
-        self.commit_guarded(revision, intent, state, permit_write)
+        self.commit_checked_draft(revision, intent, state, permit_write, handoff)
     }
     /// Discover the selected account's current draft after navigation or cold
     /// reopen. Absence is explicit and never manufactures a fresh draft.
@@ -1723,6 +1754,19 @@ impl NativeNetwork {
         operation: Id,
         permit_write: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
+        self.discard_draft_after_resolution(token, account, id, parent, operation, false, permit_write)
+    }
+
+    fn discard_draft_after_resolution(
+        &mut self,
+        token: &ViewToken,
+        account: &AccountRoute,
+        id: Id,
+        parent: Id,
+        operation: Id,
+        resolved: bool,
+        permit_write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let intent = self
             .draft_discard_receipt(token, account, id, parent, operation)?
             .intent;
@@ -1736,8 +1780,16 @@ impl NativeNetwork {
             .position(|d| d.id == id && d.account == account.identity)
             .ok_or(WalletError::RecoveryGuarded)?;
         require(state.drafts[index].revision == parent)?;
+        let handoff = if resolved {
+            None
+        } else {
+            send_handoff::ReceivingSendRoute::for_draft(account, &state.drafts[index])?
+        };
+        if let Some(route) = &handoff {
+            route.require_absent()?;
+        }
         state.drafts.remove(index);
-        self.commit_guarded(operation, intent, state, permit_write)
+        self.commit_checked_draft(operation, intent, state, permit_write, handoff)
     }
 
     /// Capture the exact discard intent before attempting its ordinary CAS.
@@ -2030,9 +2082,22 @@ impl NativeNetwork {
         client: &Arc<RuntimeClient>,
         command: TypedRuntimeCommand,
     ) -> Result<OriginalCommandRoute> {
+        self.ordinary_balance_sample()?;
+        self.retain_managed_original_at_snapshot(wallet, session, token, account, client, command)
+    }
+
+    pub(crate) fn retain_managed_original_at_snapshot(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        token: &ViewToken,
+        account: &AccountRoute,
+        client: &Arc<RuntimeClient>,
+        command: TypedRuntimeCommand,
+    ) -> Result<OriginalCommandRoute> {
         self.require_writable()?;
         self.ordinary_balance_cached(token)?;
-        self.ordinary_balance_binding(wallet, session, account)?;
+        self.selected_account_binding(wallet, session, account)?;
         wallet.check_managed_client(session, client)?;
         client
             .retain_bound(&account.binding(), account.digest()?, command)

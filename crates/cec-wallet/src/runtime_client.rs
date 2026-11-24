@@ -2071,13 +2071,22 @@ impl RuntimeClient {
         }
         Ok(self.state.join(format!("{id}.route.json")))
     }
-    fn original_route_path(&self, id: &str) -> Result<PathBuf> {
+    pub(crate) fn managed_original_path(root: &Path, id: &str) -> Result<PathBuf> {
+        if !identifier(id) {
+            return Err(ClientError::Invalid);
+        }
+        Ok(root.join(format!("native-original-{id}.route.json")))
+    }
+    pub(crate) fn original_route_path(&self, id: &str) -> Result<PathBuf> {
         let local = self.local_original_route_path(id)?;
         if self.managed.is_none() {
             return Ok(local);
         }
         let key = self.protection.as_ref().ok_or(ClientError::Authorization)?;
-        Ok(key.root().join(format!("native-original-{id}.route.json")))
+        Self::managed_original_path(key.root(), id)
+    }
+    pub(crate) fn managed_original_uses_state(&self, state: &Path) -> bool {
+        self.managed.is_some() && self.state == state
     }
     fn state_path_hash(&self) -> String {
         use std::os::unix::ffi::OsStrExt;

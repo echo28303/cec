@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 wallet-accounts-candidate = ["pndr-send-candidate", "dep:cec-wallet-keys", "dep:cec-wallet-catalog"]
+gui-s02-fixture-checks = ["wallet-accounts-candidate"]
 pndr-local-network-candidate = ["pndr-send-candidate", "cec-abci/pndr-local-network-candidate"]
 s10-local-node-test = ["wallet-accounts-candidate", "pndr-local-network-candidate", "dep:cec-node", "cec-node/s10-local-node-test"]
 pndr-send-candidate = ["pndr-note-import-candidate", "pndr-recovery-candidate"]
