@@ -517,6 +517,18 @@ struct Pending {
     native: Option<Arc<Authority>>,
     protection: Option<ProtectionJob>,
     initial_observed: bool,
+    reported_confirm_blocks: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ConfirmWorkBlock {
+    ProtectionLane,
+    CurrentChain,
+    ChainEpoch,
+    InactiveSession,
+    Paused,
+    BusyLane,
+    Stopping,
 }
 #[cfg(test)]
 struct B06ProofCompletionHold {
@@ -910,6 +922,15 @@ fn terminal_backend_error(stage: &'static str, error: &WalletError) -> ActorErro
         stage,
         class: backend_error_class(error),
     }
+}
+
+fn confirm_stage<T>(stage: &'static str, result: Result<T>) -> Result<T> {
+    let (status, class) = match &result {
+        Ok(_) => ("PASS", "none"),
+        Err(error) => ("FAIL", backend_error_class(error)),
+    };
+    eprintln!("PNDR_CONFIRM stage={stage} status={status} class={class}");
+    result
 }
 // Fixed internal labels only. These diagnostics never establish durable
 // consumption and never change the public refusal or retry semantics.
@@ -3691,6 +3712,7 @@ impl PndrOwnerBackend {
                     pending.phase = Phase::Begin;
                 }
                 pending.error = None;
+                pending.reported_confirm_blocks = 0;
             }
         } else if has_outbox {
             // Reconcile only the exact retained candidate and its protection
@@ -3704,6 +3726,7 @@ impl PndrOwnerBackend {
                 native: None,
                 protection: None,
                 initial_observed: false,
+                reported_confirm_blocks: 0,
             });
         } else {
             self.pending = Some(Pending {
@@ -3715,9 +3738,25 @@ impl PndrOwnerBackend {
                 native: None,
                 protection: None,
                 initial_observed: false,
+                reported_confirm_blocks: 0,
             });
         }
         Ok(ResponseStatus::Accepted)
+    }
+
+    fn note_confirm_work_block(&mut self, reason: ConfirmWorkBlock) {
+        let Some(pending) = self.pending.as_mut().filter(|pending| {
+            pending.phase == Phase::Begin
+                && pending.operation.payment_quote().is_ok()
+                && !pending.operation.reserve_only()
+        }) else {
+            return;
+        };
+        let flag = 1 << reason as u8;
+        if pending.reported_confirm_blocks & flag == 0 {
+            pending.reported_confirm_blocks |= flag;
+            eprintln!("PNDR_CONFIRM stage=select_work status=WAIT class={reason:?}");
+        }
     }
     /// Historical owner reads share one guarded resolver with no financial jobs.
     fn selected_disclosure(
@@ -5052,16 +5091,19 @@ impl PndrOwnerBackend {
                     }
                     Command::Confirm { command_id, quote } => {
                         let id = local(&command_id)?;
-                        self.check_payment_lane(id)?;
-                        let (operation, _) = self.contact.confirm(
-                            &mut self.wallet,
-                            &self.view,
-                            &command_id,
-                            &quote,
-                            now,
+                        confirm_stage("payment_lane", self.check_payment_lane(id))?;
+                        let (operation, _) = confirm_stage(
+                            "workflow",
+                            self.contact.confirm(
+                                &mut self.wallet,
+                                &self.view,
+                                &command_id,
+                                &quote,
+                                now,
+                            ),
                         )?;
-                        let status = self.queue_accepted_operation(&operation)?;
-                        let item = self.activity(&operation)?;
+                        let status = confirm_stage("queue", self.queue_accepted_operation(&operation))?;
+                        let item = confirm_stage("project_reply", self.activity(&operation))?;
                         self.response(
                             status,
                             Response::Operation { operation: item },
@@ -9947,6 +9989,10 @@ impl Backend for PndrOwnerBackend {
         &mut self,
         request: RuntimeRequest,
     ) -> std::result::Result<RuntimeResponse, ActorError> {
+        let confirming = matches!(
+            &request.command,
+            TypedRuntimeCommand::ContactPayment { operation: Command::Confirm { .. } }
+        );
         if matches!(
             request.command,
             TypedRuntimeCommand::ContactPayment { operation: Command::Protection { .. } }
@@ -9966,6 +10012,9 @@ impl Backend for PndrOwnerBackend {
             && crate::native_chain_trust::requires_current(&request.command)
             && self.chain_dispatch().is_err()
         {
+            if confirming {
+                eprintln!("PNDR_CONFIRM stage=execute_chain status=FAIL class=current_chain");
+            }
             return Ok(RuntimeResponse::refused(ResponseCode::ChainTrustGuarded));
         }
         if self.recovered_observation
@@ -10119,6 +10168,9 @@ impl Backend for PndrOwnerBackend {
             && crate::native_chain_trust::requires_current(&request.command)
             && self.chain_dispatch().is_err()
         {
+            if confirming {
+                eprintln!("PNDR_CONFIRM stage=refreshed_chain status=FAIL class=current_chain");
+            }
             return Ok(RuntimeResponse::refused(ResponseCode::ChainTrustGuarded));
         }
         // Refresh above may wait on the selected CURRENT service. Consume exact
@@ -10139,7 +10191,12 @@ impl Backend for PndrOwnerBackend {
                 &request.command,
             ) {
                 Ok(review) => review,
-                Err(_) => return Ok(RuntimeResponse::refused(ResponseCode::AuthorityGuarded)),
+                Err(_) => {
+                    if confirming {
+                        eprintln!("PNDR_CONFIRM stage=execute_authority status=FAIL class=authority_guarded");
+                    }
+                    return Ok(RuntimeResponse::refused(ResponseCode::AuthorityGuarded));
+                }
             },
             _ => None,
         };
@@ -10151,6 +10208,9 @@ impl Backend for PndrOwnerBackend {
             )
             && self.stage_chain_work(&request.command).is_err()
         {
+            if confirming {
+                eprintln!("PNDR_CONFIRM stage=effect_epoch status=FAIL class=current_chain");
+            }
             return Ok(RuntimeResponse::refused(ResponseCode::ChainTrustGuarded));
         }
         let requires_current = crate::native_chain_trust::requires_current(&request.command);
@@ -10182,6 +10242,9 @@ impl Backend for PndrOwnerBackend {
         );
         refreshed.map_err(|error| terminal_backend_error("execute_after_refresh", &error))?;
         if self.current_chain_selected() && requires_current && self.chain_dispatch().is_err() {
+            if confirming {
+                eprintln!("PNDR_CONFIRM stage=reply_chain status=FAIL class=current_chain");
+            }
             return Ok(RuntimeResponse::refused(ResponseCode::ChainTrustGuarded));
         }
         match result {
@@ -10244,21 +10307,27 @@ impl Backend for PndrOwnerBackend {
                 self.inflight = Some((ticket, pool));
                 return Ok(Some(WorkJob::Network { ticket, job: OwnerNetworkJob::ProtectionMaintenance(work) }));
             }
+            self.note_confirm_work_block(ConfirmWorkBlock::ProtectionLane);
             return Ok(None);
         }
         // No current permission survives an expiry or selected trust change.
         // Refusal leaves original operations and their input locks intact.
         let chain = match self.chain_dispatch() {
             Ok(chain) => chain,
-            Err(_) => return Ok(None),
+            Err(_) => {
+                self.note_confirm_work_block(ConfirmWorkBlock::CurrentChain);
+                return Ok(None);
+            }
         };
         if chain
             .as_ref()
             .is_some_and(|chain| self.chain_work_epoch != Some(chain.epoch))
         {
+            self.note_confirm_work_block(ConfirmWorkBlock::ChainEpoch);
             return Ok(None);
         }
         if self.authority.as_ref().is_some_and(|gate| !gate.active()) {
+            self.note_confirm_work_block(ConfirmWorkBlock::InactiveSession);
             return Ok(None);
         }
         let _native_swap_selection = match self.pending.as_ref().and_then(|pending| {
@@ -10353,6 +10422,12 @@ impl Backend for PndrOwnerBackend {
             }
         }
         if self.policy.paused || self.inflight.is_some() {
+            let reason = if self.policy.paused {
+                ConfirmWorkBlock::Paused
+            } else {
+                ConfirmWorkBlock::BusyLane
+            };
+            self.note_confirm_work_block(reason);
             return Ok(None);
         }
         #[cfg(feature = "pndr-local-network-candidate")]
@@ -11974,6 +12049,7 @@ impl Backend for PndrOwnerBackend {
         // Results arriving during pause remain bound and may be retained by the
         // actor. Stop invalidates tickets, preserving all durable locks/bytes.
         if reason == DeferReason::Stopping {
+            self.note_confirm_work_block(ConfirmWorkBlock::Stopping);
             #[cfg(test)]
             if let Some(pending) = &self.pending {
                 let mut held = CONFIRMED_RESERVATION_HOLD.lock().unwrap();
