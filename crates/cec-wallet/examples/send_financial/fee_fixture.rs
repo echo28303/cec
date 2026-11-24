@@ -15,6 +15,8 @@ mod gui_s02_accounting;
 mod gui_s02_setup;
 #[path = "gui_s05_original_audit.rs"]
 mod gui_s05_original_audit;
+#[path = "gui_s05_recipient_audit.rs"]
+mod gui_s05_recipient_audit;
 use cec_abci::{cli::NamProfileFiles, client_trust::GuardMode};
 use cec_api::{Code, Request};
 use cec_core::{conditional::FeeGroup, pndr_s28_capacity::DposS06Local};
@@ -1869,6 +1871,11 @@ pub(super) fn run(workers: &Workers) {
                 if flag == "--phase" && name == "gui-s05-stopped-accounting" && fixture() == Fixture::GuiS05R2 =>
             {
                 return gui_s02_accounting::s05_stopped_accounting(&env, Path::new(evidence), sha256);
+            }
+            [flag, name]
+                if flag == "--phase" && name == "gui-s05-stopped-recipient-receipts" && fixture() == Fixture::GuiS05R2 =>
+            {
+                return gui_s05_recipient_audit::read(&env, workers);
             }
             [flag, name, original, request_sha256]
                 if flag == "--phase" && name == "gui-s05-audit-original" && fixture() == Fixture::GuiS05R1 =>

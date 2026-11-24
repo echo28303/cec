@@ -108,6 +108,57 @@ fn checked_owner(
 }
 
 impl NativeWallet {
+    /// Inspect original two-copy delivery DATA against verified signed replay
+    /// with an independently unlocked, guarded Q/R owner. No import or actor.
+    #[doc(hidden)]
+    pub fn fixture_stopped_s05_recipient_receipts(
+        &self,
+        session: &Session,
+        env: &SetupEnvironment<'_>,
+        role: Role,
+        config: &crate::pndr_owner_runtime::OwnerRuntimeConfig,
+        replay: &cec_abci::observer::VerifiedReplay,
+        deadline: Instant,
+    ) -> Result<serde_json::Value> {
+        require(
+            matches!(role, Role::Recipient | Role::Onward)
+                && env.history_blocks == Fixture::GuiS05R2.root().join("history")
+                && Instant::now() < deadline,
+        )?;
+        checked_owner(self, session, env, role)?;
+        let selected = self.selected(session)?;
+        let _lease = selected.setup_lease()?;
+        let store = selected.open_guarded_financial_store()?;
+        let mut view = VerifiedIncremental::restore(
+            &env.genesis,
+            store.joint_head()?,
+            &selected.directory().join("public-pages"),
+        )
+        .map_err(|_| WalletError::History)?;
+        let retained_height = view.height();
+        let mut wallet = WalletV2::from_store(store);
+        let (originals, more) = wallet.store.pndr_workflow_operation_page(None, 1)?;
+        require(originals.is_empty() && !more)?;
+        let services = crate::pndr_owner_runtime::fixture_stopped_s05_services(
+            config, env.genesis.clone(), selected, deadline,
+        ).map_err(|_| WalletError::RecoveryGuarded)?;
+        let receipts = services.fixture_stopped_s05_receipts(
+            &mut wallet, &mut view, replay, deadline,
+        )?;
+        require(matches!(
+            wallet.store.check_native_writable(),
+            Err(WalletError::PersistenceUncertain)
+        ))?;
+        self.selected(session)?;
+        Ok(serde_json::json!({
+            "role": role.name(),
+            "contact_root": config.own_contact_root_hex,
+            "retained_private_scan_height": retained_height,
+            "matched_receipts": receipts,
+            "availability": "historical_only",
+        }))
+    }
+
     /// Open the exact protected group in its original source account. The
     /// detached fixture reads membership and original digests only.
     #[doc(hidden)]

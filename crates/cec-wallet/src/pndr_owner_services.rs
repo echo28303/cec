@@ -55,6 +55,10 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+#[path = "pndr_owner_services/stopped_s05_receipts.rs"]
+mod stopped_s05_receipts;
+
 const DPOS_I5_RUN: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01";
 fn local_codec_capacity(codec: ArchiveCodec) -> Capacity {

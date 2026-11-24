@@ -79,9 +79,9 @@ pub(crate) struct CheckedOrdinaryNote {
     pub(crate) witness: SpendWitness,
 }
 
-struct OpenedDelivery {
-    payload: Payload,
-    internal: bool,
+pub(crate) struct OpenedDelivery {
+    pub(crate) payload: Payload,
+    pub(crate) internal: bool,
 }
 
 impl WalletV2 {
@@ -276,7 +276,7 @@ impl WalletV2 {
         self.store.pndr_write_ring(&ring)?;
         self.refresh_view(view)
     }
-    fn pndr_open(
+    pub(crate) fn pndr_open(
         &mut self,
         view: &mut VerifiedIncremental,
         frame: &[u8],

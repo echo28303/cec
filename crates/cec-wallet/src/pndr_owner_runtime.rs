@@ -2034,6 +2034,30 @@ struct ComposedConfiguration {
     seal_pin: WorkerPin,
 }
 
+#[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+pub(crate) fn fixture_stopped_s05_services(
+    config: &OwnerRuntimeConfig,
+    genesis: Arc<ApplicationGenesis>,
+    selected: &dyn ProtectedRuntimeCustody,
+    deadline: Instant,
+) -> Result<Arc<PndrOwnerServices>> {
+    selected.check_config(config).map_err(|_| Error::Configuration)?;
+    check_runtime_configuration_modes(config, true, false, false, false)?;
+    let context = RequestContext {
+        network: id(&config.expected.network_hex)?,
+        config: id(&config.expected.config_hex)?,
+        profile: id(&config.expected.profile_hex)?,
+        genesis: id(&config.expected.genesis_hex)?,
+    };
+    let helper = config.history_helper.worker()?;
+    // Compose the same pinned recipient services used by managed Start.
+    // Nothing starts the wallet runtime or consumes its release target.
+    Ok(compose_after_genesis(
+        config, genesis, context, helper, Some(deadline),
+        None, None, None, Some(selected), None,
+    )?.services)
+}
+
 fn startup_configuration_diagnostic(stage: &'static str, error: impl std::fmt::Display) {
     // Callers pass closed error classes only. Never print configuration or paths.
     #[cfg(test)]
