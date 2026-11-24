@@ -1,6 +1,8 @@
 //! Exact native review and one-use private publication for Activity.
 use super::{
-    export_file::ExportDestination, history_export::prepare_history, receipt_proof::prepare_proof,
+    export_file::{ExportDestination, ExportReadback},
+    history_export::prepare_history,
+    receipt_proof::prepare_proof,
     *,
 };
 use crate::{
@@ -36,6 +38,25 @@ impl NativeActivityExportAction {
     pub fn authorization_preview(&self) -> &ActionPreview {
         &self.approval
     }
+
+    /// Keep the exact original for private reconciliation if the host loses
+    /// the save acknowledgement. This retains no export bytes or grant.
+    pub fn original(&self) -> Result<NativeActivityExportOriginal> {
+        let pending = self.pending.upgrade().ok_or(WalletError::RecoveryGuarded)?;
+        let pending = pending.lock().map_err(refused)?;
+        let prepared = pending
+            .as_ref()
+            .filter(|p| p.attempt_id == self.attempt_id)
+            .ok_or(WalletError::RecoveryGuarded)?;
+        Ok(NativeActivityExportOriginal {
+            attempt_id: prepared.attempt_id,
+            binding: prepared.binding,
+            source: prepared.source,
+            destination: prepared.destination.readback(),
+            sha256: prepared.sha256,
+            byte_len: prepared.bytes.len(),
+        })
+    }
 }
 
 impl Drop for NativeActivityExportAction {
@@ -70,9 +91,27 @@ pub struct NativeActivityExportSaved {
     pub byte_len: usize,
 }
 
+/// Non-serializable continuation for an already reviewed exact file attempt.
+pub struct NativeActivityExportOriginal {
+    attempt_id: Id,
+    binding: Id,
+    source: ActivitySource,
+    destination: ExportReadback,
+    sha256: Id,
+    byte_len: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeActivityExportReadback {
+    ExactFile,
+    MissingAtOriginalPath,
+    Unconfirmed,
+}
+
 pub(super) struct PreparedExport {
     attempt_id: Id,
     binding: Id,
+    source: ActivitySource,
     destination: ExportDestination,
     bytes: Zeroizing<Vec<u8>>,
     sha256: Id,
@@ -431,6 +470,7 @@ impl NativeNetwork {
             *pending = Some(PreparedExport {
                 attempt_id,
                 binding,
+                source: data.source,
                 destination,
                 bytes,
                 sha256,
@@ -460,6 +500,38 @@ impl NativeNetwork {
         window: &NativeActivityWindow,
         action: NativeActivityExportAction,
         authorization: &WireAuthorization,
+    ) -> Result<NativeActivityExportSaved> {
+        self.save_activity_export_guarded(
+            wallet,
+            session,
+            account,
+            client,
+            personal,
+            window,
+            action,
+            authorization,
+            |link| {
+                link();
+                Ok(())
+            },
+        )
+    }
+
+    /// Stage anonymously first. The host guards the single final link syscall
+    /// against workspace retirement while native owner/selection guards are
+    /// held. Post-link durability and readback run outside that host guard.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_activity_export_guarded(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        client: &RuntimeClient,
+        personal: Option<&PersonalRecords>,
+        window: &NativeActivityWindow,
+        action: NativeActivityExportAction,
+        authorization: &WireAuthorization,
+        guard_link: impl FnOnce(Box<dyn FnOnce() + '_>) -> Result<()>,
     ) -> Result<NativeActivityExportSaved> {
         let deadline = wallet
             .authority
@@ -501,12 +573,85 @@ impl NativeNetwork {
                 data.owner.selection,
             )
             .map_err(refused)?;
-            staged.publish(&prepared.destination)?;
+            staged.publish(&prepared.destination, deadline, guard_link)?;
             Ok(NativeActivityExportSaved {
                 attempt_id: prepared.attempt_id,
                 sha256: prepared.sha256,
                 byte_len: prepared.bytes.len(),
             })
         })
+    }
+
+    /// Require a fresh sensitive grant for a read of the original destination.
+    /// This preview never makes a previously approved save reusable.
+    pub fn preview_activity_export_readback(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        original: &NativeActivityExportOriginal,
+    ) -> Result<ActionPreview> {
+        self.check_activity_export_original(wallet, session, account, original)?;
+        wallet
+            .authority
+            .preview_local(
+                session,
+                LocalAction::ActivityExportReadback,
+                &original.binding,
+            )
+            .map_err(refused)
+    }
+
+    /// Read the exact original file without publishing any of its contents.
+    pub fn readback_activity_export(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        original: &NativeActivityExportOriginal,
+        authorization: &WireAuthorization,
+    ) -> Result<(NativeActivityExportSaved, NativeActivityExportReadback)> {
+        let _current = crate::protected_setup::current_read_lease(&wallet.directory)?;
+        self.check_activity_export_original(wallet, session, account, original)?;
+        wallet
+            .authority
+            .consume_local(
+                authorization,
+                LocalAction::ActivityExportReadback,
+                &original.binding,
+            )
+            .map_err(refused)?;
+        let outcome = original
+            .destination
+            .check(original.sha256, original.byte_len);
+        self.check_activity_export_original(wallet, session, account, original)?;
+        Ok((
+            NativeActivityExportSaved {
+                attempt_id: original.attempt_id,
+                sha256: original.sha256,
+                byte_len: original.byte_len,
+            },
+            outcome,
+        ))
+    }
+
+    fn check_activity_export_original(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        original: &NativeActivityExportOriginal,
+    ) -> Result<()> {
+        self.sample_current()?;
+        wallet.check_account_capability_scope()?;
+        let (account, wallet_id, context) =
+            self.selected_account_binding(wallet, session, account)?;
+        require(
+            wallet.runtime_is_finished()
+                && !self.hide_amounts()?
+                && account == original.source.account
+                && wallet_id == original.source.wallet
+                && context == original.source.context,
+        )
     }
 }

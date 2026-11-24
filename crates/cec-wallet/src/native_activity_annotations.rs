@@ -290,3 +290,19 @@ pub(super) fn prepare_activity_annotation<'a>(
         key,
     })
 }
+
+pub(super) fn prepare_activity_annotation_recovery<'a>(
+    store: &'a PersonalStore,
+    account: &'a AccountRoute,
+    key: ActivityAnnotationKey,
+) -> Result<Option<PreparedActivityAnnotation<'a>>> {
+    let source = personal_source(account);
+    key.check(&source)?;
+    Ok(store
+        .prepare_activity_recovery(&source, key.operation, key.record, || account.check())?
+        .map(|protected| PreparedActivityAnnotation {
+            protected,
+            account,
+            key,
+        }))
+}

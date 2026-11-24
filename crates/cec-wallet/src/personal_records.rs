@@ -886,6 +886,36 @@ impl PersonalSnapshot {
         });
         next.normalized()
     }
+
+    /// Recover the one ordinary mutation already authenticated in a pending
+    /// candidate. A sync, resolution, unrelated edit or altered history cannot
+    /// be selected through this path.
+    pub(crate) fn retained_successor(
+        &self,
+        candidate: &Self,
+        record: Id,
+    ) -> Result<PersonalMutation> {
+        if candidate.revisions.len() != self.revisions.len() + 1 {
+            return refused();
+        }
+        let selected_requests = self
+            .revisions
+            .iter()
+            .map(|event| event.mutation.request_id)
+            .collect::<BTreeSet<_>>();
+        let event = candidate
+            .revisions
+            .iter()
+            .find(|event| !selected_requests.contains(&event.mutation.request_id))
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if event.mutation.record_id != record {
+            return Err(WalletError::UnknownOperation);
+        }
+        if !event.resolved_heads.is_empty() || self.successor(&event.mutation)? != *candidate {
+            return refused();
+        }
+        Ok(event.mutation.clone())
+    }
     pub fn resolve(&self, resolution: &PersonalResolution) -> Result<Self> {
         let mutation = PersonalMutation {
             request_id: resolution.request_id,

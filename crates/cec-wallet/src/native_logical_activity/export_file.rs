@@ -1,11 +1,12 @@
 //! Private Linux file publication for a previously selected export destination.
 
-use crate::{Result, WalletError};
+use super::export::NativeActivityExportReadback;
+use crate::{Id, Result, WalletError};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::CString,
     fs::{File, Permissions},
-    io::{Error, ErrorKind, Write},
+    io::{self, Error, ErrorKind, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
@@ -14,6 +15,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 pub(super) struct ExportDestination {
@@ -27,6 +29,12 @@ pub(super) struct ExportDestination {
 pub(super) struct StagedExport {
     file: File,
     destination: [u8; 32],
+}
+
+pub(super) struct ExportReadback {
+    path: PathBuf,
+    identity: (u64, u64),
+    name: CString,
 }
 
 impl ExportDestination {
@@ -64,6 +72,14 @@ impl ExportDestination {
 
     pub(super) fn binding(&self) -> [u8; 32] {
         self.binding
+    }
+
+    pub(super) fn readback(&self) -> ExportReadback {
+        ExportReadback {
+            path: self.path.clone(),
+            identity: self.identity,
+            name: self.name.clone(),
+        }
     }
 
     fn validate_parent(&self) -> Result<()> {
@@ -104,32 +120,121 @@ impl ExportDestination {
     }
 }
 
+impl ExportReadback {
+    pub(super) fn check(
+        &self,
+        expected_hash: Id,
+        expected_length: usize,
+    ) -> NativeActivityExportReadback {
+        self.read(expected_hash, expected_length)
+            .unwrap_or(NativeActivityExportReadback::Unconfirmed)
+    }
+
+    fn read(
+        &self,
+        expected_hash: Id,
+        expected_length: usize,
+    ) -> Result<NativeActivityExportReadback> {
+        let directory = self.checked_parent()?;
+        let Some(entry) = open_entry(&directory, &self.name)? else {
+            self.checked_parent()?;
+            if open_entry(&directory, &self.name)?.is_some() {
+                return Err(WalletError::PersistenceUncertain);
+            }
+            return Ok(NativeActivityExportReadback::MissingAtOriginalPath);
+        };
+        let identity = private_file_identity(&entry, 1)?;
+        // Reopen the checked regular inode, never the path supplied to the
+        // picker. A path replacement cannot redirect the content read.
+        let file = File::open(format!("/proc/self/fd/{}", entry.as_raw_fd()))
+            .map_err(|_| WalletError::Io)?;
+        let before = file.metadata().map_err(|_| WalletError::Io)?;
+        let length = u64::try_from(expected_length).map_err(|_| WalletError::Limit)?;
+        if before.len() != length || private_file_identity(&file, 1)? != identity {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        let mut hash = Sha256::new();
+        let max = length.checked_add(1).ok_or(WalletError::Limit)?;
+        let count = io::copy(&mut (&file).take(max), &mut hash).map_err(|_| WalletError::Io)?;
+        let after = file.metadata().map_err(|_| WalletError::Io)?;
+        let actual_hash: Id = hash.finalize().into();
+        if count != length
+            || actual_hash != expected_hash
+            || (
+                before.mtime(),
+                before.mtime_nsec(),
+                before.ctime(),
+                before.ctime_nsec(),
+            ) != (
+                after.mtime(),
+                after.mtime_nsec(),
+                after.ctime(),
+                after.ctime_nsec(),
+            )
+        {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        let directory = self.checked_parent()?;
+        let visible =
+            open_entry(&directory, &self.name)?.ok_or(WalletError::PersistenceUncertain)?;
+        if private_file_identity(&visible, 1)? != identity {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        Ok(NativeActivityExportReadback::ExactFile)
+    }
+
+    fn checked_parent(&self) -> Result<File> {
+        let directory = open_parent(&self.path)?;
+        if private_directory_identity(&directory)? != self.identity {
+            return Err(WalletError::Permissions);
+        }
+        Ok(directory)
+    }
+}
+
 impl StagedExport {
     /// Called only inside the checked native publication boundary.
-    pub(super) fn publish(self, destination: &ExportDestination) -> Result<()> {
+    pub(super) fn publish(
+        self,
+        destination: &ExportDestination,
+        deadline: Instant,
+        guard_link: impl FnOnce(Box<dyn FnOnce() + '_>) -> Result<()>,
+    ) -> Result<()> {
         if self.destination != destination.binding {
             return Err(WalletError::Permissions);
         }
-        destination.validate_parent()?;
         let identity = private_file_identity(&self.file, 0)?;
         // The source is this process's retained anonymous descriptor. The
         // destination itself is never followed or replaced by linkat.
         let source = CString::new(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
             .map_err(|_| WalletError::Io)?;
-        let linked = unsafe {
-            libc::linkat(
-                libc::AT_FDCWD,
-                source.as_ptr(),
-                destination.directory.as_raw_fd(),
-                destination.name.as_ptr(),
-                libc::AT_SYMLINK_FOLLOW,
-            )
-        };
-        if linked != 0 {
-            return match Error::last_os_error().kind() {
-                ErrorKind::AlreadyExists => Err(WalletError::Permissions),
-                _ => Err(WalletError::Io),
+        destination.validate_parent()?;
+        let mut linked = None;
+        let guard = guard_link(Box::new(|| {
+            if Instant::now() >= deadline {
+                linked = Some(Err(WalletError::RecoveryGuarded));
+                return;
+            }
+            let result = unsafe {
+                libc::linkat(
+                    libc::AT_FDCWD,
+                    source.as_ptr(),
+                    destination.directory.as_raw_fd(),
+                    destination.name.as_ptr(),
+                    libc::AT_SYMLINK_FOLLOW,
+                )
             };
+            linked = Some(if result == 0 {
+                Ok(())
+            } else if Error::last_os_error().kind() == ErrorKind::AlreadyExists {
+                Err(WalletError::Permissions)
+            } else {
+                Err(WalletError::Io)
+            });
+        }));
+        match linked {
+            Some(result) => result?,
+            None => return guard.and(Err(WalletError::RecoveryGuarded)),
         }
         // Once linked, the original target may exist even if durability or
         // path readback fails. Keep it for reconciliation and report uncertainty.
@@ -148,7 +253,7 @@ impl StagedExport {
         {
             return Err(WalletError::PersistenceUncertain);
         }
-        Ok(())
+        guard.map_err(|_| WalletError::PersistenceUncertain)
     }
 }
 
@@ -267,6 +372,15 @@ mod tests {
         fs::DirBuilder::new().mode(0o700).create(path).unwrap();
     }
 
+    fn admit(link: Box<dyn FnOnce() + '_>) -> Result<()> {
+        link();
+        Ok(())
+    }
+
+    fn deadline() -> Instant {
+        Instant::now() + std::time::Duration::from_secs(15)
+    }
+
     #[test]
     fn private_staging_is_anonymous_and_publication_matches_exact_bytes() {
         let workspace = Workspace::new();
@@ -280,10 +394,30 @@ mod tests {
         assert_eq!(fs::read_dir(&workspace.0).unwrap().count(), 0);
         let sibling = ExportDestination::capture(&workspace.0.join("other.json")).unwrap();
         assert_ne!(destination.binding(), sibling.binding());
-        assert!(destination.stage(bytes).unwrap().publish(&sibling).is_err());
+        assert!(
+            destination
+                .stage(bytes)
+                .unwrap()
+                .publish(&sibling, deadline(), admit)
+                .is_err()
+        );
         assert_eq!(fs::read_dir(&workspace.0).unwrap().count(), 0);
         let pending = destination.stage(bytes).unwrap();
-        pending.publish(&destination).unwrap();
+        assert!(matches!(
+            pending.publish(&destination, deadline(), |_| Err(
+                WalletError::RecoveryGuarded
+            )),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        assert_eq!(fs::read_dir(&workspace.0).unwrap().count(), 0);
+        let pending = destination.stage(bytes).unwrap();
+        assert!(matches!(
+            pending.publish(&destination, Instant::now(), admit),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        assert_eq!(fs::read_dir(&workspace.0).unwrap().count(), 0);
+        let pending = destination.stage(bytes).unwrap();
+        pending.publish(&destination, deadline(), admit).unwrap();
         assert_eq!(fs::read(&path).unwrap(), bytes);
         let metadata = fs::symlink_metadata(&path).unwrap();
         assert_eq!(metadata.mode() & 0o7777, 0o600);
@@ -302,7 +436,7 @@ mod tests {
         let pending = destination.stage(b"selected bytes").unwrap();
         fs::rename(&original, &moved).unwrap();
         private_directory(&original);
-        assert!(pending.publish(&destination).is_err());
+        assert!(pending.publish(&destination, deadline(), admit).is_err());
         assert!(!path.exists());
         assert!(!moved.join("receipt.csv").exists());
         assert_eq!(fs::read_dir(&moved).unwrap().count(), 0);
@@ -312,12 +446,12 @@ mod tests {
         let occupied = original.join("existing");
         fs::write(&occupied, b"existing data").unwrap();
         fs::hard_link(&occupied, &path).unwrap();
-        assert!(pending.publish(&destination).is_err());
+        assert!(pending.publish(&destination, deadline(), admit).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"existing data");
         fs::remove_file(&path).unwrap();
         let pending = destination.stage(b"selected bytes").unwrap();
         symlink("dangling", &path).unwrap();
-        assert!(pending.publish(&destination).is_err());
+        assert!(pending.publish(&destination, deadline(), admit).is_err());
         assert_eq!(fs::read_link(&path).unwrap(), Path::new("dangling"));
 
         let alias = workspace.0.join("alias");
@@ -328,5 +462,30 @@ mod tests {
         assert!(ExportDestination::capture(Path::new("relative")).is_err());
         fs::set_permissions(&original, Permissions::from_mode(0o755)).unwrap();
         assert!(ExportDestination::capture(&original.join("other")).is_err());
+    }
+
+    #[test]
+    fn original_readback_requires_exact_bytes_and_private_path() {
+        use NativeActivityExportReadback::{ExactFile, MissingAtOriginalPath, Unconfirmed};
+
+        let workspace = Workspace::new();
+        let path = workspace.0.join("selected.json");
+        let destination = ExportDestination::capture(&path).unwrap();
+        let original = destination.readback();
+        let bytes = b"exact selected export";
+        let digest = Sha256::digest(bytes).into();
+        assert_eq!(original.check(digest, bytes.len()), MissingAtOriginalPath);
+        destination
+            .stage(bytes)
+            .unwrap()
+            .publish(&destination, deadline(), admit)
+            .unwrap();
+        assert_eq!(original.check(digest, bytes.len()), ExactFile);
+        assert_eq!(original.check([0; 32], bytes.len()), Unconfirmed);
+        assert_eq!(original.check(digest, bytes.len() - 1), Unconfirmed);
+        let alias = workspace.0.join("alias.json");
+        fs::rename(&path, &alias).unwrap();
+        symlink(&alias, &path).unwrap();
+        assert_eq!(original.check(digest, bytes.len()), Unconfirmed);
     }
 }

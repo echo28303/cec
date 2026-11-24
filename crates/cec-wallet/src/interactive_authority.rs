@@ -131,6 +131,7 @@ pub(crate) enum LocalAction {
     LocalOperatorMetadata,
     LocalAppEnrollment,
     LocalAppRevocation,
+    ActivityExportReadback,
 }
 #[derive(Clone)]
 pub(crate) struct AuthenticationStamp {

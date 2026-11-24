@@ -31,7 +31,8 @@ mod receipt_proof;
 mod repeat;
 
 pub use export::{
-    NativeActivityExportAction, NativeActivityExportPreview, NativeActivityExportSaved,
+    NativeActivityExportAction, NativeActivityExportOriginal, NativeActivityExportPreview,
+    NativeActivityExportReadback, NativeActivityExportSaved,
 };
 pub use history_export::{NativeHistoryExportFormat, NativeHistoryExportScope};
 pub use repeat::{NativeRepeatDraft, NativeRepeatDraftId, NativeRepeatError};
@@ -1865,18 +1866,7 @@ impl NativeNetwork {
     ) -> Result<DisplayValue<ActivityAnnotationMutation>> {
         let _current = crate::protected_setup::current_read_lease(&wallet.directory)?;
         let (token, _) = self.activity_cached_binding(wallet, session, account, client, window)?;
-        let annotation_key = {
-            let data = self.logical_activity.data.lock().map_err(refused)?;
-            let data = data
-                .as_ref()
-                .filter(|data| data.id == window.0)
-                .ok_or(WalletError::RecoveryGuarded)?;
-            data.rows
-                .iter()
-                .find_map(|row| row.find(*key))
-                .and_then(|row| row.annotation_key)
-                .ok_or(WalletError::UnknownOperation)?
-        };
+        let annotation_key = self.activity_annotation_key(window, key)?;
         let store = wallet.checked_activity_personal_store(session, personal)?;
         let prepared = activity_annotations::prepare_activity_annotation(
             store,
@@ -1884,7 +1874,55 @@ impl NativeNetwork {
             annotation_key,
             edit,
         )?;
-        self.publish_activity(&token, |hide| {
+        self.commit_activity_annotation(&token, window, prepared)
+    }
+
+    /// Explicit cold recovery with the exact single mutation already sealed by
+    /// the authenticated personal owner. An unrelated candidate stays pending.
+    pub fn recover_activity_annotation(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        client: &RuntimeClient,
+        personal: &PersonalRecords,
+        window: &NativeActivityWindow,
+        key: &NativeActivityKey,
+    ) -> Result<Option<DisplayValue<ActivityAnnotationMutation>>> {
+        let _current = crate::protected_setup::current_read_lease(&wallet.directory)?;
+        let (token, _) = self.activity_cached_binding(wallet, session, account, client, window)?;
+        require(!self.hide_amounts()?)?;
+        let annotation_key = self.activity_annotation_key(window, key)?;
+        let store = wallet.checked_activity_personal_store(session, personal)?;
+        activity_annotations::prepare_activity_annotation_recovery(store, account, annotation_key)?
+            .map(|prepared| self.commit_activity_annotation(&token, window, prepared))
+            .transpose()
+    }
+
+    fn activity_annotation_key(
+        &self,
+        window: &NativeActivityWindow,
+        key: &NativeActivityKey,
+    ) -> Result<ActivityAnnotationKey> {
+        let data = self.logical_activity.data.lock().map_err(refused)?;
+        let data = data
+            .as_ref()
+            .filter(|data| data.id == window.0)
+            .ok_or(WalletError::RecoveryGuarded)?;
+        data.rows
+            .iter()
+            .find_map(|row| row.find(*key))
+            .and_then(|row| row.annotation_key)
+            .ok_or(WalletError::UnknownOperation)
+    }
+
+    fn commit_activity_annotation(
+        &self,
+        token: &ViewToken,
+        window: &NativeActivityWindow,
+        prepared: activity_annotations::PreparedActivityAnnotation<'_>,
+    ) -> Result<DisplayValue<ActivityAnnotationMutation>> {
+        self.publish_activity(token, |hide| {
             let mut data = self.logical_activity.data.lock().map_err(refused)?;
             let current = data
                 .as_ref()

@@ -194,6 +194,10 @@ the protected wallet, selected view and original association after restart.
 A pending personal candidate can block the annotated read. Acquire the
 financial window with `personal = None`, then pass the authenticated
 `PersonalRecords` and the exact previous edit to the same metadata writer.
+If a separate process no longer has the edit, `recover_activity_annotation`
+can use the existing encrypted pending successor. It verifies the exact
+operation and protected account and reconstructs the mutation whose successor
+matches the saved candidate. Reacquire Activity after reconciliation.
 Removal commits a terminal metadata tombstone for that operation's annotation.
 Earlier backups or synced copies can retain the text. Independent wallets sharing
 account authority have their own personal scope. Existing same-wallet personal
@@ -353,6 +357,14 @@ length, reconcile the existing file privately, and require a fresh review for
 any subsequent save. Never overwrite the original file. Consider whether the
 local folder is shared or synced before saving. Share the file separately and
 deliberately.
+
+An interactive host can use `save_activity_export_guarded` to order the short
+native file link against workspace retirement while the stopped-owner checks
+are held. Keep its original attempt descriptor private. A fresh
+`preview_activity_export_readback` and exact sensitive approval authorize
+`readback_activity_export` for that same descriptor under the selected owner.
+The caller receives the digest, length and readback outcome. The readback
+never republishes the file.
 
 The ordinary external `send_financial --phase w21-history-export` consumer
 exercises this stopped-owner handoff. Export reuses Activity, the guarded

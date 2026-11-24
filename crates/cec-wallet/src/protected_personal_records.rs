@@ -760,6 +760,44 @@ impl PersonalStore {
         mutation: impl FnOnce(&PersonalAccount) -> PersonalMutation,
         current: impl Fn() -> Result<()>,
     ) -> Result<ActivityPersonalWrite<'_>> {
+        self.prepare_activity_change(
+            source,
+            operation,
+            record_id,
+            |account, _| Ok(Some(mutation(account))),
+            current,
+        )?
+        .ok_or(WalletError::RecoveryGuarded)
+    }
+
+    pub(crate) fn prepare_activity_recovery(
+        &self,
+        source: &ActivityPersonalSource<'_>,
+        operation: Id,
+        record_id: Id,
+        current: impl Fn() -> Result<()>,
+    ) -> Result<Option<ActivityPersonalWrite<'_>>> {
+        self.prepare_activity_change(
+            source,
+            operation,
+            record_id,
+            |_, old| {
+                self.pending()?
+                    .map(|candidate| old.retained_successor(&candidate, record_id))
+                    .transpose()
+            },
+            current,
+        )
+    }
+
+    fn prepare_activity_change(
+        &self,
+        source: &ActivityPersonalSource<'_>,
+        operation: Id,
+        record_id: Id,
+        mutation: impl FnOnce(&PersonalAccount, &PersonalSnapshot) -> Result<Option<PersonalMutation>>,
+        current: impl Fn() -> Result<()>,
+    ) -> Result<Option<ActivityPersonalWrite<'_>>> {
         if self.sync_lifecycle.is_some() || self.captured.is_some() {
             return Err(refused());
         }
@@ -779,7 +817,10 @@ impl PersonalStore {
         }) {
             return Err(refused());
         }
-        let mutation = mutation(&account);
+        let Some(mutation) = mutation(&account, &old)? else {
+            self.check(&current)?;
+            return Ok(None);
+        };
         if mutation.record_id != record_id || mutation.value.as_ref().is_some_and(|value| {
             !matches!(value, PersonalValue::Annotation { account: candidate, operation: original, .. }
                 if *candidate == account && *original == operation)
@@ -789,7 +830,7 @@ impl PersonalStore {
         let candidate = old.successor(&mutation)?;
         let revision = candidate.mutation_revision(mutation.request_id)?;
         self.check(&current)?;
-        Ok(ActivityPersonalWrite {
+        Ok(Some(ActivityPersonalWrite {
             store: self,
             lease,
             _catalog: catalog,
@@ -797,7 +838,7 @@ impl PersonalStore {
             old,
             candidate,
             revision,
-        })
+        }))
     }
     pub(crate) fn apply(
         &self,
@@ -1352,7 +1393,18 @@ mod tests {
             ProtectedSetup::open_personal_records_custody(&directory, [8; 32], credential())
                 .unwrap();
         let store = custody.open_personal_records(credential()).unwrap();
-        let first = store.mutate(&request, || Ok(())).unwrap();
+        let old = store.read(true).unwrap();
+        let candidate = store.pending().unwrap().unwrap();
+        assert!(matches!(
+            old.retained_successor(&candidate, [99; 32]),
+            Err(WalletError::UnknownOperation)
+        ));
+        assert_eq!(fs::read(directory.join(CANDIDATE)).unwrap(), pending);
+        let recovered = old
+            .retained_successor(&candidate, request.record_id)
+            .unwrap();
+        assert!(recovered == request);
+        let first = store.mutate(&recovered, || Ok(())).unwrap();
         assert_eq!(fs::read(directory.join(SELECTED)).unwrap(), pending);
         assert_eq!(first, store.mutate(&request, || Ok(())).unwrap());
         let mut deletion = PersonalMutation {

@@ -96,6 +96,11 @@ save. History is for local bookkeeping. A plain receipt is self-reported.
 A selected-output CEC-VIEW file discloses the complete opening and is verified
 with independently selected signed history. [S02 caller and file contract](W21-W27-03-BACKEND.md#s02-local-history-and-selected-receipts)
 
+An interactive file publisher can bracket the final no-clobber link with its
+workspace gate. The native custody and stopped financial selection remain
+checked through the link. Keep the exact original descriptor for fresh
+authorized readback after an uncertain acknowledgement.
+
 ## W21–W27.03 S03 service routes
 
 Open or reconcile the protected `NativeNetwork`, issue the fresh selected
