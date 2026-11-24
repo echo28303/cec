@@ -436,11 +436,10 @@ pub(super) fn s03_recipient_preflight(env: &SetupEnvironment<'_>) {
     let started = Instant::now();
     let manifest = selected_manifest(env, GuiSelection::S03);
     let enrollment: Value = load("receiving-evidence.json");
-    let recipient_root = enrollment["contact_root"].as_str().unwrap();
     let before: Value = load("validator-before.json");
     assert_eq!(monetary_counts(&env.genesis), before);
-    let ordinary = preflight_role(env, &manifest, Role::Recipient, recipient_root, false);
-    let receive_only = preflight_role(env, &manifest, Role::Onward, recipient_root, true);
+    let ordinary = preflight_role(env, &manifest, Role::Recipient, &enrollment, false);
+    let receive_only = preflight_role(env, &manifest, Role::Onward, &enrollment, true);
     let after = monetary_counts(&env.genesis);
     assert_eq!(after, before);
     println!(
@@ -448,7 +447,7 @@ pub(super) fn s03_recipient_preflight(env: &SetupEnvironment<'_>) {
         json!({
             "schema": "cec-wallet-gui-s03-recipient-provider-preflight-v1",
             "passed": true,
-            "contact_root": recipient_root,
+            "contact_root": enrollment["contact_root"],
             "bundle_id": enrollment["bundle_id"],
             "policy_commitment": enrollment["policy_commitment"],
             "funded_until": manifest["funded_until"],
@@ -465,9 +464,10 @@ fn preflight_role(
     env: &SetupEnvironment<'_>,
     manifest: &Value,
     role: Role,
-    recipient_root: &str,
+    enrollment: &Value,
     receive_only: bool,
 ) -> Value {
+    let recipient_root = enrollment["contact_root"].as_str().unwrap();
     let expected_root = (!receive_only).then_some(recipient_root);
     let (owner, client, deadline) =
         open_managed_role(env, manifest, role, receive_only, expected_root);
@@ -489,15 +489,17 @@ fn preflight_role(
 
     let mut baseline = None;
     let mut read_only_quote_refused = false;
+    let mut financial_preview_refused = false;
     if receive_only {
         // Quote is a structurally valid request with no grant, proof or
         // submission. The receiving-only actor must refuse it before planning.
+        let leg = PaymentLeg {
+            root_hex: recipient_root.to_owned(),
+            asset_hex: hex::encode(NATIVE),
+            amount: 1,
+        };
         let quote = WalletCommand::Quote {
-            legs: vec![cec_wallet::pndr_api::PaymentLeg {
-                root_hex: recipient_root.to_owned(),
-                asset_hex: hex::encode(NATIVE),
-                amount: 1,
-            }],
+            legs: vec![leg.clone()],
             memo: String::new(),
             request_id: None,
             fee: TARGET_FEE,
@@ -508,6 +510,48 @@ fn preflight_role(
             Err(ClientError::RuntimeRefused)
         ));
         read_only_quote_refused = true;
+
+        // Supply a structurally valid reserve request to the native preview
+        // gate. This test quote never reaches retention, approval or IPC.
+        use cec_wallet::pndr_api::{Quote, QuoteLeg, ServiceAllowance};
+        let context = AccountContext::from_setup(env);
+        let reserve = WalletCommand::Reserve {
+            command_id: hex::encode(&random()[..16]),
+            quote: Quote {
+                admission: None,
+                quote_id: hex::encode(random()),
+                legs: vec![QuoteLeg {
+                    payment: leg,
+                    bundle_id_hex: enrollment["bundle_id"].as_str().unwrap().to_owned(),
+                    policy_commitment_hex: enrollment["policy_commitment"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                    bundle_generation: enrollment["policy_generation"].as_u64().unwrap(),
+                }],
+                sender_bundle_id_hex: hex::encode(random()),
+                sender_policy_commitment_hex: hex::encode(random()),
+                sender_bundle_generation: 1,
+                network_hex: hex::encode(context.network),
+                config_hex: hex::encode(context.configuration),
+                profile_hex: hex::encode(context.profile),
+                genesis_hex: hex::encode(context.genesis),
+                fee: TARGET_FEE,
+                memo: String::new(),
+                request_id: None,
+                valid_until: manifest["funded_until"].as_u64().unwrap(),
+                service_allowance: ServiceAllowance::Covered,
+            },
+        };
+        assert!(reserve.valid());
+        assert!(matches!(
+            owner.wallet.preview_command(
+                &owner.session,
+                &TypedRuntimeCommand::ContactPayment { operation: reserve }
+            ),
+            Err(cec_wallet::WalletError::RecoveryGuarded)
+        ));
+        financial_preview_refused = true;
     } else {
         let selected: OrdinaryBalances = load("recipient-before.json");
         let observed = client.ordinary_balances().unwrap();
@@ -533,12 +577,11 @@ fn preflight_role(
         completion = discover_recipient(&owner, &client);
     }
     let joined = close_passive_recipient(owner, client);
-    assert_eq!(
-        completion.status,
-        ResponseStatus::Observed,
-        "{} discovery preflight refused or pending: {:?}",
+    assert!(
+        matches!(completion.status, ResponseStatus::Observed),
+        "{} discovery preflight refused or pending: {}",
         role.name(),
-        completion.error_code
+        serde_json::to_string(&completion.error_code).unwrap()
     );
     assert!(completion.error_code.is_none());
     assert!(matches!(
@@ -556,6 +599,7 @@ fn preflight_role(
         "before_discovery_native_cut": native_cut,
         "baseline_ordinary_balances": baseline,
         "read_only_quote_refused": read_only_quote_refused,
+        "financial_preview_refused": financial_preview_refused,
         "role_change_refused": receive_only,
         "discovery_initial_status": first.status,
         "discovery_initial_code": first.error_code,
