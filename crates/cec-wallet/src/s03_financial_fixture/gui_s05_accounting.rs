@@ -3,7 +3,8 @@ use super::*;
 use crate::{
     native_network::{AccountRoute, NativeNetwork},
     ordinary_balances::OrdinaryBalances,
-    pndr_api::{FeeCut, FeeFacts, IncomingActivityFacts},
+    pndr_api::{FeeCut, FeeFacts, FinancialState, IncomingActivityFacts, InitialProtection},
+    pndr_owner_backend::passive_original_at_cut,
     wallet_store::{NamNoteData, pndr_workflow_store::WorkflowIntent},
     wallet_v2::WalletV2,
 };
@@ -81,7 +82,9 @@ fn checked_owner(
     let root = Fixture::GuiS05R1.root();
     let selected = wallet.selected(session)?;
     let descriptor = env.genesis.ledger().descriptor();
-    let permit = descriptor.local_pndr_authorization().ok_or(WalletError::Network)?;
+    let permit = descriptor
+        .local_pndr_authorization()
+        .ok_or(WalletError::Network)?;
     let binding = &permit.manifest()["pndr_binding"];
     let index = match role {
         Role::Payer => 0,
@@ -95,7 +98,10 @@ fn checked_owner(
             && descriptor.dpos_s06_local()
             && binding["schema_version"].as_str() == lifecycle_binding_schema(root)
             && verify(binding).is_ok_and(|binding| {
-                binding.owners.get(index).is_some_and(|owner| owner.owner_root == selected.directory())
+                binding
+                    .owners
+                    .get(index)
+                    .is_some_and(|owner| owner.owner_root == selected.directory())
             }),
     )
 }
@@ -117,14 +123,19 @@ impl NativeWallet {
         let record = network
             .fixture_s05_batch_record(self, session, account, draft, revision)?
             .ok_or(WalletError::RecoveryGuarded)?;
-        let parts = record.parts.iter().enumerate().map(|(index, part)| {
-            Ok(serde_json::json!({
-                "original": record.child_id(index).ok_or(WalletError::RecoveryGuarded)?,
-                "request_sha256": part.request_hash.map(hex::encode),
-                "start": part.start,
-                "end": part.end,
-            }))
-        }).collect::<Result<Vec<_>>>()?;
+        let parts = record
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(index, part)| {
+                Ok(serde_json::json!({
+                    "original": record.child_id(index).ok_or(WalletError::RecoveryGuarded)?,
+                    "request_sha256": part.request_hash.map(hex::encode),
+                    "start": part.start,
+                    "end": part.end,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
         self.selected(session)?;
         Ok(serde_json::json!({
             "group": hex::encode(record.id), "draft": hex::encode(record.draft),
@@ -151,53 +162,85 @@ impl NativeWallet {
             &env.genesis,
             store.joint_head()?,
             &selected.directory().join("public-pages"),
-        ).map_err(|_| WalletError::History)?;
+        )
+        .map_err(|_| WalletError::History)?;
         let mut wallet = WalletV2::from_store(store);
         let (operations, more) = wallet.store.pndr_workflow_operation_page(None, 4)?;
         require(operations.len() == originals.len() && !more)?;
         let notes = wallet.store.nam_notes(None, 32)?;
         require(notes.len() < 32)?;
         let genesis_count = env.genesis.ledger().commitments().len() as u64;
-        let genesis_inputs = notes.iter().filter(|note| note.position < genesis_count)
+        let genesis_inputs = notes
+            .iter()
+            .filter(|note| note.position < genesis_count)
             .map(|note| {
-                require(view.commitment(note.position).map_err(|_| WalletError::History)? == note.commitment)?;
+                require(
+                    view.commitment(note.position)
+                        .map_err(|_| WalletError::History)?
+                        == note.commitment,
+                )?;
                 checked_input(note)
-            }).collect::<Result<Vec<_>>>()?;
+            })
+            .collect::<Result<Vec<_>>>()?;
         let balance = wallet.ordinary_balances(&mut view)?;
         let mut rows = Vec::with_capacity(originals.len());
+        let observed_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| WalletError::History)?
+            .as_secs();
         for original in originals {
-            let operation = operations.iter().find(|row| row.command == *original)
+            let operation = operations
+                .iter()
+                .find(|row| row.command == *original)
                 .ok_or(WalletError::History)?;
             require(matches!(&operation.intent, WorkflowIntent::Payment(_)))?;
             let command = operation.native_command;
             let quote = operation.payment_quote()?;
             require(quote.request_id.is_none() && quote.memo.is_empty())?;
             require(wallet.store.pndr_request_binding(command)?.is_none())?;
-            let outbox = wallet.store.pndr_outbox(&command)?.ok_or(WalletError::History)?;
-            let request = wallet.store.pndr_send_request(&command)?.ok_or(WalletError::History)?;
+            let outbox = wallet
+                .store
+                .pndr_outbox(&command)?
+                .ok_or(WalletError::History)?;
+            let request = wallet
+                .store
+                .pndr_send_request(&command)?
+                .ok_or(WalletError::History)?;
             let intent = wallet.store.intent_data(&command)?;
             let candidate = Candidate::decode(&outbox.bytes).map_err(|_| WalletError::Artifact)?;
             let candidate_id = candidate.identity().map_err(|_| WalletError::Artifact)?;
             require(
-                outbox.command == command && outbox.tx == candidate_id
-                    && request.command == command && request.local_command == *original
-                    && request.matches_intent(&intent)? && request.fee == quote.fee
-                    && request.legs.len() == quote.legs.len() && request.legs.len() >= 2
+                outbox.command == command
+                    && outbox.tx == candidate_id
+                    && request.command == command
+                    && request.local_command == *original
+                    && request.matches_intent(&intent)?
+                    && request.fee == quote.fee
+                    && request.legs.len() == quote.legs.len()
+                    && request.legs.len() >= 2
                     && outbox.outputs.len() == candidate.body.outputs.len()
                     && outbox.outputs.len() == request.legs.len() + request.changes.len()
                     && !candidate.proof.is_empty()
                     && wallet.store.pndr_workflow_initial_protection(&command)?
                     && wallet.store.pndr_workflow_proof_dispatched(&command)?
-                    && wallet.store.pndr_submission_acknowledgment(&command, Some(&outbox))?.is_some(),
+                    && wallet
+                        .store
+                        .pndr_submission_acknowledgment(&command, Some(&outbox))?
+                        .is_some(),
             )?;
 
             let mut inputs = Vec::with_capacity(intent.inputs.len());
             for nullifier in &intent.inputs {
-                let note = notes.iter().find(|note| note.nullifier == *nullifier)
+                let note = notes
+                    .iter()
+                    .find(|note| note.nullifier == *nullifier)
                     .ok_or(WalletError::Note)?;
                 require(
-                    view.commitment(note.position).map_err(|_| WalletError::History)? == note.commitment
-                        && view.spend(nullifier).map_err(|_| WalletError::History)? == Some(candidate_id)
+                    view.commitment(note.position)
+                        .map_err(|_| WalletError::History)?
+                        == note.commitment
+                        && view.spend(nullifier).map_err(|_| WalletError::History)?
+                            == Some(candidate_id)
                         && wallet.store.lock_data(nullifier)?.is_none(),
                 )?;
                 inputs.push(checked_input(note)?);
@@ -207,53 +250,99 @@ impl NativeWallet {
             let mut changes = BTreeSet::new();
             let mut outputs = Vec::with_capacity(outbox.outputs.len());
             for (index, output) in outbox.outputs.iter().enumerate() {
-                let payload = Payload::decode(&output.payload).map_err(|_| WalletError::Artifact)?;
+                let payload =
+                    Payload::decode(&output.payload).map_err(|_| WalletError::Artifact)?;
                 let opening = &payload.opening;
                 let commitment = opening.commitment().map_err(|_| WalletError::Artifact)?;
-                require(payload.transaction == candidate_id && usize::from(payload.output_index) == index
-                    && payload.request.is_none() && commitment == candidate.body.outputs[index])?;
+                require(
+                    payload.transaction == candidate_id
+                        && usize::from(payload.output_index) == index
+                        && payload.request.is_none()
+                        && commitment == candidate.body.outputs[index],
+                )?;
                 let recipient_root = match (output.role, output.leg) {
                     (1, Some(leg)) => {
                         let leg = usize::from(leg);
                         let approved = quote.legs.get(leg).ok_or(WalletError::Artifact)?;
                         let private = &request.legs[leg];
-                        require(legs.insert(leg)
-                            && hex::encode(opening.asset) == approved.payment.asset_hex
-                            && opening.amount == approved.payment.amount
-                            && opening.asset == private.asset && opening.amount == private.amount
-                            && opening.owner.bytes() == private.recipient.owner()?)?;
+                        require(
+                            legs.insert(leg)
+                                && hex::encode(opening.asset) == approved.payment.asset_hex
+                                && opening.amount == approved.payment.amount
+                                && opening.asset == private.asset
+                                && opening.amount == private.amount
+                                && opening.owner.bytes() == private.recipient.owner()?,
+                        )?;
                         Some(approved.payment.root_hex.clone())
                     }
                     (2, None) => {
-                        require(changes.insert((opening.asset, opening.amount))
-                            && request.changes.contains(&(opening.asset, opening.amount)))?;
-                        let note = notes.iter().find(|note| note.commitment == commitment.bytes())
+                        require(
+                            changes.insert((opening.asset, opening.amount))
+                                && request.changes.contains(&(opening.asset, opening.amount)),
+                        )?;
+                        let note = notes
+                            .iter()
+                            .find(|note| note.commitment == commitment.bytes())
                             .ok_or(WalletError::Note)?;
-                        require(note.internal && note.origin == candidate_id
-                            && note.output_index == payload.output_index
-                            && wallet.store.lock_data(&note.nullifier)?.is_none())?;
+                        require(
+                            note.internal
+                                && note.origin == candidate_id
+                                && note.output_index == payload.output_index
+                                && wallet.store.lock_data(&note.nullifier)?.is_none(),
+                        )?;
                         None
                     }
                     _ => return Err(WalletError::Artifact),
                 };
-                outputs.push(GuiS05Output { index: payload.output_index, commitment: commitment.bytes(),
-                    asset: opening.asset, atoms: opening.amount, recipient_root });
+                outputs.push(GuiS05Output {
+                    index: payload.output_index,
+                    commitment: commitment.bytes(),
+                    asset: opening.asset,
+                    atoms: opening.amount,
+                    recipient_root,
+                });
             }
             require(legs.len() == quote.legs.len() && changes.len() == request.changes.len())?;
-            let fees = wallet.pndr_fee_facts(&mut view, &env.genesis.crypto(), operation)?;
-            require(fees.valid_for_original(&operation.fee_original()?)
-                && fees.context.cut == balance.cut && fees.collected.is_some()
-                && fees.locked_funding.is_none() && fees.released_uncollected.is_none()
-                && fees.transaction_id_hex.as_deref() == Some(&hex::encode(candidate_id)))?;
+            let observation =
+                passive_original_at_cut(&mut wallet, &mut view, operation, observed_at)?;
+            require(
+                observation.activity.financial == FinancialState::VerifiedFinal
+                    && observation.activity.initial_protection == InitialProtection::Established
+                    && observation.proof_dispatched
+                    && observation.submitted
+                    && observation.activity.transaction_id_hex.as_deref()
+                        == Some(&hex::encode(candidate_id)),
+            )?;
+            let fees = observation.fees.ok_or(WalletError::History)?;
+            require(
+                fees.valid_for_original(&operation.fee_original()?)
+                    && fees.context.cut == balance.cut
+                    && fees.collected.is_some()
+                    && fees.locked_funding.is_none()
+                    && fees.released_uncollected.is_none()
+                    && fees.transaction_id_hex.as_deref() == Some(&hex::encode(candidate_id)),
+            )?;
             rows.push(GuiS05OriginalAccounting {
-                fees, candidate: candidate_id, candidate_sha256: Sha256::digest(&outbox.bytes).into(),
-                proof_sha256: Sha256::digest(&candidate.proof).into(), inputs, outputs,
+                fees,
+                candidate: candidate_id,
+                candidate_sha256: Sha256::digest(&outbox.bytes).into(),
+                proof_sha256: Sha256::digest(&candidate.proof).into(),
+                inputs,
+                outputs,
             });
         }
         let remaining_locks = wallet.store.inspection_locks()?.len();
-        require(matches!(wallet.store.check_native_writable(), Err(WalletError::PersistenceUncertain)))?;
+        require(matches!(
+            wallet.store.check_native_writable(),
+            Err(WalletError::PersistenceUncertain)
+        ))?;
         self.selected(session)?;
-        Ok(GuiS05Accounting { balances: balance, genesis_inputs, originals: rows, remaining_locks })
+        Ok(GuiS05Accounting {
+            balances: balance,
+            genesis_inputs,
+            originals: rows,
+            remaining_locks,
+        })
     }
 
     /// Read imported NAM note associations under the actual recipient's
@@ -272,8 +361,11 @@ impl NativeWallet {
         let _lease = selected.setup_lease()?;
         let store = selected.open_guarded_financial_store()?;
         let mut view = VerifiedIncremental::restore(
-            &env.genesis, store.joint_head()?, &selected.directory().join("public-pages"),
-        ).map_err(|_| WalletError::History)?;
+            &env.genesis,
+            store.joint_head()?,
+            &selected.directory().join("public-pages"),
+        )
+        .map_err(|_| WalletError::History)?;
         let mut wallet = WalletV2::from_store(store);
         let notes = wallet.store.nam_notes(None, 32)?;
         require(notes.len() < 32)?;
@@ -283,34 +375,69 @@ impl NativeWallet {
             outputs.push(checked_incoming_note(note, &mut view)?);
         }
         let balances = wallet.ordinary_balances(&mut view)?;
-        let activity = candidates.iter().map(|candidate| {
-            wallet.pndr_incoming_activity(&mut view, *candidate, None)
-        }).collect::<Result<Vec<_>>>()?;
-        require(matches!(wallet.store.check_native_writable(), Err(WalletError::PersistenceUncertain)))?;
+        let activity = candidates
+            .iter()
+            .map(|candidate| wallet.pndr_incoming_activity(&mut view, *candidate, None))
+            .collect::<Result<Vec<_>>>()?;
+        require(matches!(
+            wallet.store.check_native_writable(),
+            Err(WalletError::PersistenceUncertain)
+        ))?;
         self.selected(session)?;
         let height = view.height();
         let observed = FeeCut {
             height,
             state_hash_hex: hex::encode(view.state_hash()),
             block_hash_hex: Some(hex::encode(
-                view.native_block_hash_at(height).map_err(|_| WalletError::History)?,
+                view.native_block_hash_at(height)
+                    .map_err(|_| WalletError::History)?,
             )),
         };
-        Ok(GuiS05Incoming { observed, balances, outputs, activity })
+        Ok(GuiS05Incoming {
+            observed,
+            balances,
+            outputs,
+            activity,
+        })
     }
 }
 
 fn checked_input(note: &NamNoteData) -> Result<GuiS05Input> {
     let opening = note.opening()?;
-    Ok(GuiS05Input { nullifier: note.nullifier, commitment: note.commitment, origin: note.origin,
-        position: note.position, asset: opening.asset, atoms: opening.amount })
+    Ok(GuiS05Input {
+        nullifier: note.nullifier,
+        commitment: note.commitment,
+        origin: note.origin,
+        position: note.position,
+        asset: opening.asset,
+        atoms: opening.amount,
+    })
 }
 
-fn checked_incoming_note(note: &NamNoteData, view: &mut VerifiedIncremental) -> Result<GuiS05OwnedOutput> {
+fn checked_incoming_note(
+    note: &NamNoteData,
+    view: &mut VerifiedIncremental,
+) -> Result<GuiS05OwnedOutput> {
     let opening = note.opening()?;
-    require(!note.internal && (opening.asset == NATIVE || opening.asset == [1; 32])
-        && view.commitment(note.position).map_err(|_| WalletError::History)? == note.commitment)?;
-    let spent = view.spend(&note.nullifier).map_err(|_| WalletError::History)?.is_some();
-    Ok(GuiS05OwnedOutput { candidate: note.origin, index: note.output_index, commitment: note.commitment,
-        position: note.position, asset: opening.asset, atoms: opening.amount, spent })
+    require(
+        !note.internal
+            && (opening.asset == NATIVE || opening.asset == [1; 32])
+            && view
+                .commitment(note.position)
+                .map_err(|_| WalletError::History)?
+                == note.commitment,
+    )?;
+    let spent = view
+        .spend(&note.nullifier)
+        .map_err(|_| WalletError::History)?
+        .is_some();
+    Ok(GuiS05OwnedOutput {
+        candidate: note.origin,
+        index: note.output_index,
+        commitment: note.commitment,
+        position: note.position,
+        asset: opening.asset,
+        atoms: opening.amount,
+        spent,
+    })
 }

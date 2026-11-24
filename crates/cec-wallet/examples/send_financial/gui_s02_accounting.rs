@@ -22,11 +22,16 @@ use cec_wallet::{
     s03_financial_fixture::{GuiS02Accounting, GuiS04RecipientCorrelation},
 };
 
+#[path = "gui_s05_accounting.rs"]
+mod gui_s05_accounting;
+pub(super) use gui_s05_accounting::{s05_accounting, s05_recipient_preflight};
+
 #[derive(Clone, Copy)]
 enum GuiSelection {
     S02,
     S03,
     S04,
+    S05,
 }
 
 fn selected_live_manifest(env: &SetupEnvironment<'_>) -> Value {
@@ -38,6 +43,7 @@ fn selected_manifest(env: &SetupEnvironment<'_>, selection: GuiSelection) -> Val
         GuiSelection::S02 => ("CEC_S02", "gui-s02-selection-", "cec-tauri-s02-live-v1"),
         GuiSelection::S03 => ("CEC_S03", "gui-s03-selection-", "cec-tauri-s03-live-r1-v1"),
         GuiSelection::S04 => ("CEC_S04", "gui-s04-selection-", "cec-tauri-s04-live-r1-v1"),
+        GuiSelection::S05 => ("CEC_S05", "gui-s05-selection-", "cec-tauri-s05-live-r1-v1"),
     };
     assert_eq!(
         PathBuf::from(std::env::var_os(format!("{env_prefix}_FIXTURE_STAGE")).unwrap()),
@@ -310,8 +316,7 @@ fn open_managed_role(
             (Instant::now() + Duration::from_secs(120)).min(deadline),
         )
         .unwrap();
-    if matches!(role, Role::Onward) {
-        assert!(receive_only);
+    if matches!(role, Role::Onward) && receive_only {
         let mut wrong_role: OwnerRuntimeConfig =
             serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
         wrong_role.receive_only = false;
@@ -577,16 +582,54 @@ fn preflight_role(
         ));
         financial_preview_refused = true;
     } else {
-        let selected: OrdinaryBalances = load("recipient-before.json");
+        let (baseline_file, atoms) = match role {
+            Role::Recipient => ("recipient-before.json", 30),
+            Role::Onward if fixture() == Fixture::GuiS05R1 => ("onward-before.json", 0),
+            _ => panic!("unexpected ordinary recipient role"),
+        };
+        let selected: OrdinaryBalances = load(baseline_file);
         let observed = client.ordinary_balances().unwrap();
         assert!(selected.valid() && observed.valid());
         assert_eq!(observed.wallet_id, selected.wallet_id);
         assert_eq!(observed.cut.verified_height, status.verified_height);
-        assert_eq!(activity_fixture::cec_funding(&observed), (30, 0, 30));
-        assert_eq!(observed.coverage.enumerated_notes, 1);
+        assert_eq!(activity_fixture::cec_funding(&observed), (atoms, 0, atoms));
+        assert_eq!(observed.coverage.enumerated_notes, u64::from(atoms != 0));
         assert_eq!(observed.assets, selected.assets);
-        assert_eq!(observed.assets.len(), 1);
+        assert_eq!(observed.assets.len(), usize::from(atoms != 0));
         assert_eq!(activity_page(&owner, &client).0["rows"], json!([]));
+        if fixture() == Fixture::GuiS05R1 {
+            let receiving = owner
+                .wallet
+                .acquire_receiving(&owner.session, &owner.network, &owner.account)
+                .unwrap();
+            receiving
+                .publish(
+                    &owner.network,
+                    &owner.wallet,
+                    &owner.session,
+                    &owner.account,
+                    |view, bytes| {
+                        assert_eq!(hex::encode(view.contact_root), enrollment["contact_root"]);
+                        assert_eq!(hex::encode(view.destination), enrollment["destination"]);
+                        assert_eq!(view.generation, Some(1));
+                        assert_eq!(view.delivery_generation, Some(1));
+                        assert!(
+                            view.original_protection_retained
+                                && view.observed_at < view.valid_until.unwrap()
+                        );
+                        assert_eq!(
+                            hex::encode(view.bundle_id.unwrap()),
+                            enrollment["bundle_id"]
+                        );
+                        let envelope = encode_complete_receiving(bytes.unwrap()).unwrap();
+                        assert_eq!(
+                            hex::encode(Sha256::digest(envelope)),
+                            enrollment["package_sha256"]
+                        );
+                    },
+                )
+                .unwrap();
+        }
         baseline = Some(observed);
     }
 
@@ -1250,6 +1293,7 @@ fn run_selected(
                 settlement,
                 s04.as_ref().map(|input| input.creations),
             ),
+            GuiSelection::S05 => unreachable!("S05 uses batch accounting"),
         }
     });
     let fixed_request = s04.map(|input| {
@@ -1311,6 +1355,7 @@ fn run_selected(
             GuiSelection::S02 => "cec-wallet-gui-s02-accounting-v1",
             GuiSelection::S03 => "cec-wallet-gui-s03-accounting-v1",
             GuiSelection::S04 => "cec-wallet-gui-s04-accounting-v1",
+            GuiSelection::S05 => unreachable!("S05 uses batch accounting"),
         },
         "original_id":original, "request_sha256":request_sha256,
         "quote_id":quote.quote_id, "quote_valid_until":quote.valid_until,

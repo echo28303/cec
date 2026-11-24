@@ -676,6 +676,19 @@ impl NativeNetwork {
             .cloned())
     }
 
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn fixture_s05_batch_record(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        draft: Id,
+        revision: Id,
+    ) -> Result<Option<BatchRecord>> {
+        account.check_wallet(wallet, session)?;
+        self.batch_record(account.digest()?, draft, revision)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn review_batch_part(
         &self,

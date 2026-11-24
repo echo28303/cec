@@ -1,0 +1,661 @@
+//! Independent accounting of the stopped ordinary GUI batch originals with a
+//! single full signed replay. The live validator APIs supply counters only.
+use super::*;
+use cec_abci::observer::BlockEvidence;
+use cec_wallet::pndr_api::FeeCut;
+use serde::Deserialize;
+use std::collections::BTreeSet;
+
+const TOKEN: Id = [1; 32];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopSelection {
+    schema: String,
+    atomic: DesktopGroup,
+    split: DesktopGroup,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopGroup {
+    draft: String,
+    revision: String,
+    group: String,
+    parts: Vec<DesktopOriginal>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopOriginal {
+    original: String,
+    request_sha256: String,
+}
+
+#[derive(Deserialize, Ord, PartialOrd, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct FundingEntry {
+    asset: String,
+    atoms: String,
+    nullifier: String,
+}
+
+pub(in super::super) fn s05_recipient_preflight(env: &SetupEnvironment<'_>) {
+    let started = Instant::now();
+    let manifest = selected_manifest(env, GuiSelection::S05);
+    let q: Value = load("receiving-evidence.json");
+    let r: Value = load("receiving-evidence-r.json");
+    assert_ne!(q["contact_root"], r["contact_root"]);
+    assert_ne!(q["bundle_id"], r["bundle_id"]);
+    let before: Value = load("validator-before.json");
+    assert_eq!(monetary_counts(&env.genesis), before);
+    let q_providers = preflight_role(env, &manifest, Role::Recipient, &q, false);
+    let r_providers = preflight_role(env, &manifest, Role::Onward, &r, false);
+    let after = monetary_counts(&env.genesis);
+    assert_eq!(after, before);
+    println!(
+        "{}",
+        json!({
+            "schema": "cec-wallet-gui-s05-recipient-provider-preflight-v1", "passed": true,
+            "funded_until": manifest["funded_until"], "q": q_providers, "r": r_providers,
+            "validator_counts_before": before, "validator_counts_after": after,
+            "elapsed_seconds": started.elapsed().as_secs_f64(),
+        })
+    );
+}
+
+fn canonical_id(text: &str) -> Id {
+    let id = cec_api::id(text).unwrap();
+    assert_eq!(hex::encode(id), text);
+    id
+}
+
+fn canonical_original(text: &str) -> [u8; 16] {
+    let id: [u8; 16] = hex::decode(text).unwrap().try_into().unwrap();
+    assert_eq!(hex::encode(id), text);
+    assert_ne!(id, [0; 16]);
+    id
+}
+
+fn authenticate_group(
+    env: &SetupEnvironment<'_>,
+    owner: &Owner,
+    group: &DesktopGroup,
+    split: bool,
+) -> Value {
+    let record = owner
+        .wallet
+        .fixture_s05_accounting_group(
+            &owner.session,
+            env,
+            &owner.network,
+            &owner.account,
+            canonical_id(&group.draft),
+            canonical_id(&group.revision),
+        )
+        .unwrap();
+    assert_eq!(record["group"], group.group);
+    assert_eq!(record["rows"], 4);
+    assert_eq!(record["precision"], json!([0, 2, 0, 2]));
+    let actual = record["parts"].as_array().unwrap();
+    let assignment: &[(usize, usize)] = if split { &[(0, 2), (2, 4)] } else { &[(0, 4)] };
+    assert_eq!(actual.len(), assignment.len());
+    assert_eq!(actual.len(), group.parts.len());
+    for ((row, selected), (start, end)) in actual.iter().zip(&group.parts).zip(assignment) {
+        assert_eq!(row["original"], selected.original);
+        assert_eq!(row["request_sha256"], selected.request_sha256);
+        assert_eq!(row["start"], *start);
+        assert_eq!(row["end"], *end);
+    }
+    record
+}
+
+fn checked_cut<'a>(replay: &'a VerifiedReplay, cut: &FeeCut) -> &'a BlockEvidence {
+    let signed = &replay.blocks()[usize::try_from(cut.height - 1).unwrap()];
+    assert_eq!(signed.height, cut.height);
+    assert_eq!(hex::encode(signed.state_hash), cut.state_hash_hex);
+    assert_eq!(Some(hex::encode(signed.block_hash)), cut.block_hash_hex);
+    signed
+}
+
+fn check_balance(actual: &OrdinaryBalances, expected: &BTreeMap<Id, u128>) {
+    assert!(actual.valid());
+    assert_eq!(
+        actual.assets.len(),
+        expected.values().filter(|amount| **amount > 0).count()
+    );
+    for row in &actual.assets {
+        let held = expected[&row.asset];
+        assert!(held > 0);
+        assert_eq!(row.precision, Some(if row.asset == NATIVE { 0 } else { 2 }));
+        assert_eq!(row.ordinary_held.atomic().0, held);
+        assert_eq!(row.available_at_cut.atomic().0, held);
+        assert_eq!(row.reserved_inputs.atomic().0, 0);
+    }
+}
+
+fn atomic_totals(totals: &BTreeMap<Id, u128>) -> Value {
+    json!(
+        totals
+            .iter()
+            .map(|(asset, atoms)| (hex::encode(asset), atoms.to_string()))
+            .collect::<BTreeMap<_, _>>()
+    )
+}
+
+pub(in super::super) fn s05_accounting(env: &SetupEnvironment<'_>, evidence: &Path, digest: &str) {
+    let started = Instant::now();
+    let manifest = selected_manifest(env, GuiSelection::S05);
+    let selection: DesktopSelection =
+        serde_json::from_value(checked_gui_evidence(evidence, digest)).unwrap();
+    assert_eq!(
+        selection.schema,
+        "cec-wallet-gui-s05-accounting-selection-v1"
+    );
+    assert_ne!(selection.atomic.group, selection.split.group);
+    let q: Value = load("receiving-evidence.json");
+    let r: Value = load("receiving-evidence-r.json");
+    let q_root = q["contact_root"].as_str().unwrap();
+    let r_root = r["contact_root"].as_str().unwrap();
+    assert_ne!(q_root, r_root);
+
+    let validator_baseline: Value = load("validator-before.json");
+    let validator_start = monetary_counts(&env.genesis);
+    check_admission_delta(&validator_baseline, &validator_start);
+    check_owner_files(&manifest, "p");
+    let mut payer = open_retained_owner(env);
+    let atomic = authenticate_group(env, &payer, &selection.atomic, false);
+    let split = authenticate_group(env, &payer, &selection.split, true);
+    let parts = [
+        &selection.atomic.parts[0],
+        &selection.split.parts[0],
+        &selection.split.parts[1],
+    ];
+    let originals = parts.map(|part| canonical_original(&part.original));
+    let payer_status = payer
+        .wallet
+        .fixture_guarded_gui_s05_accounting(&payer.session, env, &originals)
+        .unwrap();
+    assert_eq!(payer_status.remaining_locks, 0);
+    let socket = payer.request.directory.join("actor.sock");
+    assert!(!socket.exists());
+    let state = payer.request.directory.join("runtime-client");
+    let client = Arc::new(
+        payer
+            .wallet
+            .runtime_client(&payer.session, &socket, &state)
+            .unwrap(),
+    );
+    let durable = check_original_routes(
+        &payer,
+        &client,
+        &state,
+        parts,
+        &payer_status.originals,
+        [&q, &r],
+    );
+    assert_eq!(client.financial_dispatch_counts(), (0, 0));
+    drop(client);
+    assert!(payer.wallet.close().unwrap().is_none());
+
+    let candidates: [Id; 3] = std::array::from_fn(|index| payer_status.originals[index].candidate);
+    let recipients = [Role::Recipient, Role::Onward].map(|role| {
+        check_owner_files(&manifest, role.name());
+        let mut owner = open_retained_role(env, role);
+        assert!(!owner.request.directory.join("actor.sock").exists());
+        let evidence = owner
+            .wallet
+            .fixture_guarded_gui_s05_incoming(&owner.session, env, role, &candidates)
+            .unwrap();
+        assert!(owner.wallet.close().unwrap().is_none());
+        evidence
+    });
+
+    let height = recipients
+        .iter()
+        .map(|recipient| recipient.observed.height)
+        .chain([payer_status.balances.cut.verified_height])
+        .max()
+        .unwrap();
+    let replay = VerifiedReplay::replay(
+        &env.genesis,
+        env.history_helper,
+        env.engine_genesis,
+        env.history_blocks,
+        height,
+    )
+    .unwrap();
+    let following = replay
+        .verify_follow_on_until(
+            &env.genesis,
+            env.history_helper,
+            env.engine_genesis,
+            env.history_blocks,
+            Instant::now() + Duration::from_secs(180),
+        )
+        .unwrap();
+    assert_eq!(following.height, height + 1);
+    let signed = check_conservation(env, &replay, &following, &payer_status, [q_root, r_root]);
+    let recipient_reports = [q_root, r_root]
+        .into_iter()
+        .zip(recipients)
+        .zip(["recipient-before.json", "onward-before.json"])
+        .map(|((contact, recipient), baseline)| {
+            check_recipient(
+                &replay,
+                contact,
+                recipient,
+                baseline,
+                &payer_status.originals,
+            )
+        })
+        .collect::<Vec<_>>();
+    let validator_end = monetary_counts(&env.genesis);
+    assert_eq!(validator_start, validator_end);
+    println!(
+        "{}",
+        json!({
+            "schema": "cec-wallet-gui-s05-accounting-v1", "selection_sha256": digest,
+            "atomic_group": atomic, "split_group": split, "durable_originals": durable,
+            "signed_accounting": signed, "recipients": recipient_reports,
+            "validator_counts_before": validator_baseline, "validator_counts_after": validator_end,
+            "ordinary_admission_delta": 3, "verifier_financial_dispatch_counts": [0, 0],
+            "elapsed_seconds": started.elapsed().as_secs_f64(),
+        })
+    );
+}
+
+fn check_admission_delta(before: &Value, after: &Value) {
+    let before = before.as_array().unwrap();
+    let after = after.as_array().unwrap();
+    assert_eq!(before.len(), after.len());
+    let mut admissions = 0;
+    for (old, new) in before.iter().zip(after) {
+        assert_eq!(old["fee_market"], new["fee_market"]);
+        admissions += new["ordinary"]
+            .as_u64()
+            .unwrap()
+            .checked_sub(old["ordinary"].as_u64().unwrap())
+            .unwrap();
+    }
+    assert_eq!(admissions, 3);
+}
+
+fn check_original_routes(
+    payer: &Owner,
+    client: &Arc<RuntimeClient>,
+    state: &Path,
+    parts: [&DesktopOriginal; 3],
+    originals: &[cec_wallet::s03_financial_fixture::GuiS05OriginalAccounting],
+    recipients: [&Value; 2],
+) -> Vec<Value> {
+    let mut attempted = BTreeSet::new();
+    for entry in fs::read_dir(state).unwrap() {
+        let path = entry.unwrap().path();
+        if !path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .ends_with(".request.json")
+        {
+            continue;
+        }
+        let retained = client.load_retained_file(&path).unwrap();
+        let money = matches!(
+            retained.command(),
+            TypedRuntimeCommand::ContactPayment {
+                operation: WalletCommand::Confirm { .. }
+                    | WalletCommand::Reserve { .. }
+                    | WalletCommand::Contribute { .. },
+            }
+        );
+        let id = retained.local_request_id();
+        if money {
+            assert!(state.join(format!("{id}.delivery.lock")).is_file());
+            assert!(attempted.insert(id.to_owned()));
+        }
+    }
+    assert_eq!(
+        attempted,
+        parts.iter().map(|part| part.original.clone()).collect()
+    );
+
+    parts.iter().zip(originals).map(|(part, stored)| {
+        let route = payer.network.open_original_with_client(&payer.wallet, &payer.session, &payer.account, client, &part.original).unwrap();
+        assert_eq!(route.local_request_id(), part.original);
+        assert_eq!(route.request_sha256_hex(), part.request_sha256);
+        assert_eq!(stored.fees.command_id, part.original);
+        assert_eq!(stored.fees.original_request_sha256_hex, part.request_sha256);
+        let retained = route.load_original().unwrap();
+        let TypedRuntimeCommand::ContactPayment { operation: WalletCommand::Confirm { command_id, quote } } = retained.command() else {
+            panic!("desktop-selected child is not a retained Confirm");
+        };
+        assert_eq!(command_id, &part.original);
+        assert_eq!(quote.fee, TARGET_FEE);
+        assert_eq!(quote.fee, stored.fees.approved_fee);
+        assert!(quote.request_id.is_none() && quote.memo.is_empty());
+        for leg in &quote.legs {
+            let selected = recipients.iter().find(|recipient| recipient["contact_root"] == leg.payment.root_hex).unwrap();
+            assert_eq!(selected["bundle_id"], leg.bundle_id_hex);
+            assert_eq!(selected["policy_commitment"], leg.policy_commitment_hex);
+            assert_eq!(selected["policy_generation"], leg.bundle_generation);
+        }
+        let response = route.recorded_response_with_client(client).unwrap().unwrap();
+        assert!(matches!(response.status, ResponseStatus::Accepted | ResponseStatus::Unknown));
+        assert_eq!(route.delivery_evidence().unwrap(), OriginalDeliveryEvidence::AttemptReceipt);
+        json!({
+            "original_id": part.original, "request_sha256": part.request_sha256,
+            "historical_transport": response.status, "historical_transport_code": response.error_code,
+            "quote_id": quote.quote_id, "policy_bound_legs": quote.legs,
+            "protected_request_sha256": hex::encode(sha(&client.request_file(&retained).unwrap())),
+            "protected_receipt_sha256": hex::encode(sha(&client.receipt_file(&retained).unwrap())),
+            "delivery_lock_sha256": hex::encode(sha(&state.join(format!("{}.delivery.lock", part.original)))),
+            "initial_protection": "established", "proof_dispatch_record": 1, "submission_acknowledged": true,
+        })
+    }).collect()
+}
+
+fn check_conservation(
+    env: &SetupEnvironment<'_>,
+    replay: &VerifiedReplay,
+    following: &BlockEvidence,
+    payer: &cec_wallet::s03_financial_fixture::GuiS05Accounting,
+    [q, r]: [&str; 2],
+) -> Value {
+    let ledger = replay.ledger();
+    assert_eq!(ledger.committed_payments().len(), 3);
+    assert!(ledger.registry().tokens() == env.genesis.ledger().registry().tokens());
+    assert_eq!(ledger.registry().tokens()[&TOKEN].precision, 2);
+    let mut preflight: Vec<FundingEntry> = load("sender-batch-funding.json");
+    preflight.sort();
+    let mut authenticated = payer
+        .genesis_inputs
+        .iter()
+        .map(|note| FundingEntry {
+            asset: hex::encode(note.asset),
+            atoms: note.atoms.to_string(),
+            nullifier: hex::encode(note.nullifier),
+        })
+        .collect::<Vec<_>>();
+    authenticated.sort();
+    assert!(authenticated == preflight);
+    assert_eq!(authenticated.len(), 6);
+    let before: OrdinaryBalances = load("sender-before.json");
+    let mut available_notes = BTreeMap::new();
+    let mut held = BTreeMap::new();
+    for note in &payer.genesis_inputs {
+        assert_eq!(
+            env.genesis.ledger().commitments()[note.position as usize],
+            note.commitment
+        );
+        assert!(
+            available_notes
+                .insert(
+                    note.position,
+                    (note.commitment, note.asset, note.atoms, None)
+                )
+                .is_none()
+        );
+        *held.entry(note.asset).or_insert(0) += u128::from(note.atoms);
+    }
+    check_balance(&before, &held);
+    assert_eq!(before.wallet_id, payer.balances.wallet_id);
+    assert_eq!(held, BTreeMap::from([(NATIVE, 32), (TOKEN, 85)]));
+    let expected = [
+        vec![
+            (q, NATIVE, 4),
+            (q, TOKEN, 10),
+            (r, NATIVE, 3),
+            (r, TOKEN, 12),
+        ],
+        vec![(q, NATIVE, 10), (q, TOKEN, 30)],
+        vec![(r, NATIVE, 11), (r, TOKEN, 31)],
+    ];
+    let mut spent = BTreeSet::new();
+    let mut fees_by_height = BTreeMap::new();
+    let mut principal_total = BTreeMap::new();
+    let mut rows = Vec::new();
+    let mut previous_height = before.cut.verified_height;
+    let mut new_change_notes = 0;
+    for ((signed, original), legs) in ledger
+        .committed_payments()
+        .iter()
+        .zip(&payer.originals)
+        .zip(expected)
+    {
+        let committed = signed.payment();
+        let fee = original.fees.collected.as_ref().unwrap();
+        let height = fee.checkpoint.height;
+        assert!(height > previous_height);
+        previous_height = height;
+        let inclusion = checked_cut(replay, &fee.checkpoint);
+        let successor = replay.blocks().get(height as usize).unwrap_or(following);
+        assert_eq!(successor.height, height + 1);
+        assert_eq!(signed.height(), height);
+        assert_eq!(committed.tx_id(), &original.candidate);
+        assert_eq!(ledger.applied().get(committed.tx_id()).unwrap().0, height);
+        assert_eq!(committed.fee(), fee.fee);
+        assert_eq!(fee.fee, TARGET_FEE);
+        assert_eq!(
+            original.candidate_sha256,
+            <Id>::from(Sha256::digest(committed.bytes()))
+        );
+        let decoded = Candidate::decode(committed.bytes()).unwrap();
+        assert_eq!(decoded.identity().unwrap(), original.candidate);
+        assert!(matches!(decoded.body.kind, Kind::Transfer));
+        assert!(matches!(
+            decoded.body.admission,
+            AdmissionPolicy::HistoricalNam2
+        ));
+        assert_eq!(
+            original.proof_sha256,
+            <Id>::from(Sha256::digest(&decoded.proof))
+        );
+        assert!(
+            committed
+                .nullifiers()
+                .iter()
+                .copied()
+                .eq(original.inputs.iter().map(|input| input.nullifier))
+        );
+
+        let mut input_atoms = BTreeMap::new();
+        let mut out_atoms = BTreeMap::from([(NATIVE, u128::from(fee.fee))]);
+        let mut recipient_rows = Vec::new();
+        let mut input_lineage = Vec::new();
+        for input in &original.inputs {
+            assert!(spent.insert(input.nullifier));
+            assert_eq!(
+                ledger.spends().get(&input.nullifier),
+                Some(committed.tx_id())
+            );
+            assert_eq!(
+                ledger.commitments()[input.position as usize],
+                input.commitment
+            );
+            let previous = available_notes.remove(&input.position).unwrap();
+            assert_eq!(
+                (previous.0, previous.1, previous.2),
+                (input.commitment, input.asset, input.atoms)
+            );
+            if let Some(origin) = previous.3 {
+                assert_eq!(input.origin, origin);
+            }
+            input_lineage
+                .push(json!({"note": input, "from_transaction": previous.3.map(hex::encode)}));
+            *input_atoms.entry(input.asset).or_insert(0) += u128::from(input.atoms);
+        }
+        assert_eq!(committed.commitments().len(), original.outputs.len());
+        for output in &original.outputs {
+            let index = usize::from(output.index);
+            let position = signed.first_position() + index as u64;
+            assert_eq!(committed.commitments()[index], output.commitment);
+            assert_eq!(ledger.commitments()[position as usize], output.commitment);
+            *out_atoms.entry(output.asset).or_insert(0) += u128::from(output.atoms);
+            if let Some(root) = output.recipient_root.as_deref() {
+                recipient_rows.push((root, output.asset, output.atoms));
+                *principal_total.entry(output.asset).or_insert(0) += u128::from(output.atoms);
+                *held.get_mut(&output.asset).unwrap() -= u128::from(output.atoms);
+            } else {
+                assert!(
+                    available_notes
+                        .insert(
+                            position,
+                            (
+                                output.commitment,
+                                output.asset,
+                                output.atoms,
+                                Some(original.candidate)
+                            )
+                        )
+                        .is_none()
+                );
+                new_change_notes += 1;
+            }
+        }
+        recipient_rows.sort();
+        let mut expected_legs = legs;
+        expected_legs.sort();
+        assert_eq!(recipient_rows, expected_legs);
+        assert_eq!(input_atoms, out_atoms);
+        *held.get_mut(&NATIVE).unwrap() -= u128::from(fee.fee);
+        *fees_by_height.entry(height).or_insert(0) += fee.fee;
+        rows.push(json!({
+            "original": original, "inputs_with_lineage": input_lineage,
+            "first_output_position": signed.first_position(), "settlement_signed_time": inclusion.consensus_time,
+            "signed_successor_height": successor.height, "signed_successor_hash": hex::encode(successor.block_hash),
+            "post_settlement_held_atoms_from_replay": atomic_totals(&held),
+        }));
+    }
+    for note in &payer.genesis_inputs {
+        assert_eq!(
+            ledger.spends().contains_key(&note.nullifier),
+            spent.contains(&note.nullifier)
+        );
+    }
+    let mut remaining = BTreeMap::new();
+    for (_, asset, atoms, _) in available_notes.values() {
+        *remaining.entry(*asset).or_insert(0) += u128::from(*atoms);
+    }
+    assert_eq!(held, remaining);
+    check_balance(&payer.balances, &held);
+    assert_eq!(
+        payer.balances.coverage.spent_notes,
+        before.coverage.spent_notes + spent.len() as u64
+    );
+    assert_eq!(
+        payer.balances.coverage.enumerated_notes,
+        before.coverage.enumerated_notes + new_change_notes
+    );
+    let observation = &payer.originals[0].fees.observation;
+    assert_eq!(payer.balances.cut.verified_height, observation.height);
+    checked_cut(replay, observation);
+    let staking = ledger.staking().unwrap();
+    let summary = fees_by_height
+        .iter()
+        .map(|(height, amount)| {
+            let funded = staking.funding_record(*height).unwrap();
+            assert_eq!(funded.fee_atoms, *amount);
+            json!({"height": height, "fee_atoms": amount, "subsidy_atoms": funded.reward_atoms})
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(fees_by_height.values().copied().sum::<u64>(), 3);
+    assert_eq!(staking.funded_fee_atoms(), 3);
+    assert_eq!(ledger.collected_fees(), 0);
+    assert_eq!(principal_total, BTreeMap::from([(NATIVE, 28), (TOKEN, 83)]));
+    assert_eq!(held, BTreeMap::from([(NATIVE, 1), (TOKEN, 2)]));
+    json!({
+        "children": rows, "aggregate_principal_atoms": atomic_totals(&principal_total), "aggregate_fee_cec_atoms": "3",
+        "sender_before": before, "sender_after": payer.balances, "sender_reservation_locks_after": payer.remaining_locks,
+        "fee_collection_and_separate_staking_subsidy": summary, "residual_fee_holdings_atoms": "0",
+        "distinct_consumed_nullifiers": spent.len(), "signed_replay_height": ledger.height(),
+        "signed_replay_successor_height": following.height, "signed_replay_successor_hash": hex::encode(following.block_hash),
+    })
+}
+
+fn check_recipient(
+    replay: &VerifiedReplay,
+    contact: &str,
+    owned: cec_wallet::s03_financial_fixture::GuiS05Incoming,
+    baseline_file: &str,
+    originals: &[cec_wallet::s03_financial_fixture::GuiS05OriginalAccounting],
+) -> Value {
+    checked_cut(replay, &owned.observed);
+    assert_eq!(owned.observed.height, owned.balances.cut.verified_height);
+    let before: OrdinaryBalances = load(baseline_file);
+    assert!(before.valid());
+    assert_eq!(before.wallet_id, owned.balances.wallet_id);
+    let mut expected_held = before
+        .assets
+        .iter()
+        .map(|row| (row.asset, row.ordinary_held.atomic().0))
+        .collect::<BTreeMap<_, _>>();
+    let mut matched = BTreeSet::new();
+    let mut exact = Vec::new();
+    assert_eq!(owned.activity.len(), originals.len());
+    for (original, activity) in originals.iter().zip(&owned.activity) {
+        assert!(activity.observation == owned.observed);
+        assert_eq!(activity.transaction_id_hex, hex::encode(original.candidate));
+        assert_eq!(activity.context.wallet_id, owned.balances.wallet_id);
+        let cut = &owned.balances.cut;
+        assert_eq!(activity.context.selection.network, cut.network);
+        assert_eq!(activity.context.selection.config, cut.config);
+        assert_eq!(activity.context.selection.profile, cut.profile);
+        assert_eq!(activity.context.selection.genesis, cut.genesis);
+        let signed = replay
+            .ledger()
+            .committed_payments()
+            .iter()
+            .find(|payment| payment.payment().tx_id() == &original.candidate)
+            .unwrap();
+        let expected = original
+            .outputs
+            .iter()
+            .filter(|output| output.recipient_root.as_deref() == Some(contact));
+        assert_eq!(activity.outputs.len(), expected.clone().count());
+        for output in expected {
+            let index = output.index;
+            let receipt = activity
+                .outputs
+                .iter()
+                .find(|row| row.output_index == index)
+                .unwrap();
+            assert_eq!(receipt.received_height, signed.height());
+            assert_eq!(receipt.asset, output.asset);
+            assert_eq!(receipt.amount.atomic().0, u128::from(output.atoms));
+            let note = owned
+                .outputs
+                .iter()
+                .find(|note| note.candidate == original.candidate && note.index == index)
+                .unwrap();
+            assert_eq!(note.position, signed.first_position() + u64::from(index));
+            assert_eq!(note.commitment, output.commitment);
+            assert_eq!(
+                note.commitment,
+                replay.ledger().commitments()[note.position as usize]
+            );
+            assert_eq!(note.asset, output.asset);
+            assert_eq!(note.atoms, output.atoms);
+            assert!(!note.spent && matched.insert(note.commitment));
+            *expected_held.entry(note.asset).or_insert(0) += u128::from(note.atoms);
+            exact.push(json!({"signed_height": signed.height(), "owned_note": note}));
+        }
+    }
+    assert_eq!(matched.len(), 4);
+    assert_eq!(owned.outputs.len(), matched.len());
+    check_balance(&owned.balances, &expected_held);
+    assert_eq!(
+        owned.balances.coverage.enumerated_notes,
+        before.coverage.enumerated_notes + matched.len() as u64
+    );
+    assert_eq!(
+        owned.balances.coverage.spent_notes,
+        before.coverage.spent_notes
+    );
+    json!({
+        "contact_root": contact, "signed_cut": owned.observed, "matched_receipts": exact,
+        "baseline": before, "own_local_balance_cut": owned.balances,
+        "cold_recipient_activity": owned.activity, "runtime_started": false,
+    })
+}
