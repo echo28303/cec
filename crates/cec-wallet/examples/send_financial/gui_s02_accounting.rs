@@ -518,7 +518,7 @@ pub(super) fn audit_attempt(env: &SetupEnvironment<'_>, original: &str, request_
     let delivery = route.delivery_evidence().unwrap();
     let disposition = sender
         .wallet
-        .fixture_guarded_original_disposition(&sender.session, Fixture::GuiS02, Role::Payer, id)
+        .fixture_guarded_original_disposition(&sender.session, fixture(), Role::Payer, id)
         .unwrap();
     let reservation_count = sender
         .wallet
