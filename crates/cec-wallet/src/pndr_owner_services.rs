@@ -8508,6 +8508,11 @@ impl PndrOwnerServices {
                 self.read_record(&output, bound)
             }
         )?;
+        // The fresh R3 coordinator uploads and checks Q's encrypted recovery
+        // key in both catalogs before publishing provider readiness.
+        let require_enrolled_key = transport.is_some()
+            && self.config.endpoint_root.parent()
+                == Some(Path::new(cec_core::pndr_dpos_s06_binding::GUI_S02_R3_ROOT));
         drop(transport);
         let copies = stage!("DECODE_OBJECTS", decode_discovery(&raw, pair.capacity))?;
         if copies[0].len() != copies[1].len()
@@ -8521,6 +8526,9 @@ impl PndrOwnerServices {
             return Err(WalletError::RecoveryGuarded);
         }
         if copies[0].is_empty() {
+            if require_enrolled_key {
+                return stage!("KEY_MEMBERSHIP", Err(WalletError::RecoveryGuarded));
+            }
             check_discovery_deadline(deadline)?;
             return Ok(None);
         }
