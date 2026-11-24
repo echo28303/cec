@@ -8498,7 +8498,14 @@ impl PndrOwnerServices {
             stage!("ENDPOINT_AUTHORITY", self.verify_endpoint_authority())?;
             S28Local::MAX_INVENTORY_BYTES
         };
-        let raw = stage!("OBJECTS", self.read_record(&output, bound))?;
+        let raw = stage!(
+            "OBJECTS",
+            if let Some(transport) = &transport {
+                private_directory(&transport.0).and_then(|()| read(&output, bound))
+            } else {
+                self.read_record(&output, bound)
+            }
+        )?;
         drop(transport);
         let copies = stage!("DECODE_OBJECTS", decode_discovery(&raw, pair.capacity))?;
         if copies[0].len() != copies[1].len()
