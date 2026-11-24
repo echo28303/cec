@@ -41,22 +41,28 @@ pub const GUI_S04_R1_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S04_R1_ROOT;
 pub const GUI_S04_R1_BINDING_SCHEMA: &str = "cec-wallet-gui-s04-requests-r1-binding-v1";
 pub const GUI_S04_SERVICE_SECONDS: u64 = 3_600;
 pub const GUI_S04_REQUEST_ABI: &str = "pndr-fixed-request-stdio-v1";
-pub const GUI_PAYMENT_BINDINGS: [(&str, &str); 5] = [
+pub const GUI_S05_R1_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S05_R1_ROOT;
+pub const GUI_S05_R1_BINDING_SCHEMA: &str = "cec-wallet-gui-s05-batch-r1-binding-v1";
+pub const GUI_S05_SERVICE_SECONDS: u64 = 7_200;
+pub const GUI_PAYMENT_BINDINGS: [(&str, &str); 6] = [
     (GUI_S02_ROOT, GUI_S02_BINDING_SCHEMA),
     (GUI_S02_R2_ROOT, GUI_S02_R2_BINDING_SCHEMA),
     (GUI_S02_R3_ROOT, GUI_S02_R3_BINDING_SCHEMA),
     (GUI_S03_R1_ROOT, GUI_S03_R1_BINDING_SCHEMA),
     (GUI_S04_R1_ROOT, GUI_S04_R1_BINDING_SCHEMA),
+    (GUI_S05_R1_ROOT, GUI_S05_R1_BINDING_SCHEMA),
 ];
 
-fn gui_runtime_roles() -> Value {
-    serde_json::json!({"p": "ordinary", "q": "ordinary", "r": "receive_only"})
+fn gui_runtime_roles(root: &str) -> Value {
+    let onward = if root == GUI_S05_R1_ROOT { "ordinary" } else { "receive_only" };
+    serde_json::json!({"p": "ordinary", "q": "ordinary", "r": onward})
 }
 
 pub fn gui_runtime_role_root(schema: &Value) -> Option<&'static std::path::Path> {
     Some(std::path::Path::new(match schema.as_str()? {
         GUI_S03_R1_BINDING_SCHEMA => GUI_S03_R1_ROOT,
         GUI_S04_R1_BINDING_SCHEMA => GUI_S04_R1_ROOT,
+        GUI_S05_R1_BINDING_SCHEMA => GUI_S05_R1_ROOT,
         _ => return None,
     }))
 }
@@ -274,13 +280,18 @@ pub fn verify(value: &Value) -> Result<Binding> {
             .find(|allowed| restored == serde_json::json!(std::path::Path::new(allowed).join("restored/bob")))
             .ok_or(Error::InvalidAuthorization)?;
         if gui_runtime_role_root(&value["schema_version"]).is_some()
-            && fields.remove("runtime_roles") != Some(gui_runtime_roles())
+            && fields.remove("runtime_roles") != Some(gui_runtime_roles(selected_root))
         {
             return Err(Error::InvalidAuthorization);
         }
         if selected_root == GUI_S04_R1_ROOT {
             let signer = fields.remove("request_signer").ok_or(Error::InvalidAuthorization)?;
             gui_s04_signer(&signer)?;
+        }
+        if selected_root == GUI_S05_R1_ROOT
+            && fields.remove("service_seconds") != Some(serde_json::json!(GUI_S05_SERVICE_SECONDS))
+        {
+            return Err(Error::InvalidAuthorization);
         }
         let root = std::path::Path::new(selected_root);
         let owners = fields
@@ -401,8 +412,9 @@ mod tests {
             }
             if gui_runtime_role_root(&selected["schema_version"]).is_some() {
                 assert!(verify(&selected).is_err());
-                selected["runtime_roles"] = gui_runtime_roles();
-                for (role, mode) in [("p", "receive_only"), ("q", "receive_only"), ("r", "ordinary")] {
+                selected["runtime_roles"] = gui_runtime_roles(root);
+                let wrong_onward = if root == GUI_S05_R1_ROOT { "receive_only" } else { "ordinary" };
+                for (role, mode) in [("p", "receive_only"), ("q", "receive_only"), ("r", wrong_onward)] {
                     let mut wrong_role = selected.clone();
                     wrong_role["runtime_roles"][role] = json!(mode);
                     assert!(verify(&wrong_role).is_err());
@@ -421,6 +433,13 @@ mod tests {
                     wrong_signer["request_signer"][name] = value;
                     assert!(verify(&wrong_signer).is_err());
                 }
+            }
+            if schema == GUI_S05_R1_BINDING_SCHEMA {
+                assert!(verify(&selected).is_err());
+                selected["service_seconds"] = json!(GUI_S05_SERVICE_SECONDS);
+                let mut altered = selected.clone();
+                altered["service_seconds"] = json!(GUI_S05_SERVICE_SECONDS + 1);
+                assert!(verify(&altered).is_err());
             }
             assert!(verify(&selected).is_ok());
             if schema == MANAGED_BALANCE_BINDING_SCHEMA {

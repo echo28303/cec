@@ -129,6 +129,8 @@ def make_plan(lab, selected, build=None, artifacts=None, retained_r1=False, *,
         plan["dpos_s06_binding"]["request_signer"] = request_signer
     if runtime_roles is not None:
         plan["dpos_s06_binding"]["runtime_roles"] = runtime_roles
+    if binding_schema == "cec-wallet-gui-s05-batch-r1-binding-v1":
+        plan["dpos_s06_binding"]["service_seconds"] = FUNDED_SECONDS
     plan["consensus_limits"].update(max_transaction_bytes=67000, max_frame_bytes=131072,
                                     max_checkpoint_bytes=1048576, max_checkpoint_transactions=64)
     plan["local"].update(checkpoint_interval_ms=BLOCK_INTERVAL_MS,

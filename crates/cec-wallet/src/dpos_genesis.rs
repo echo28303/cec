@@ -1518,6 +1518,26 @@ mod p3 {
                     }),
                 );
             }
+            if root == Path::new(cec_core::pndr_dpos_s06_binding::GUI_S05_R1_ROOT) {
+                // Keep the DPoS partition and token supply conservation. Give the
+                // payer exact small notes for the fitting and capacity cases.
+                allocations.retain(|row| row.asset == NATIVE);
+                for row in &mut allocations {
+                    row.amount = match row.ordinal {
+                        5 => 146_000_000_000_000 - 62,
+                        6 => 9,
+                        8 => 11,
+                        9 => 12,
+                        _ => row.amount,
+                    };
+                }
+                allocations.extend([
+                    ([1; 32], 0, 24, owners[0]),
+                    ([1; 32], 1, 30, owners[0]),
+                    ([1; 32], 2, 31, owners[0]),
+                    ([2; 32], 0, 1800, reserve),
+                ].map(|(asset, ordinal, amount, owner)| Allocation { asset, ordinal, amount, owner }));
+            }
             allocations.sort_by_key(|a| (a.asset, a.ordinal));
             return Ok(allocations);
         }
@@ -1837,10 +1857,10 @@ mod p3 {
                     vec![
                         TokenRecord {
                             asset: [1; 32],
-                            precision: 0,
+                            precision: if root == Path::new(cec_core::pndr_dpos_s06_binding::GUI_S05_R1_ROOT) { 2 } else { 0 },
                             issuer: admission,
                             policy: SupplyPolicy::LifetimeCap(2000),
-                            lifetime_issued: 1400,
+                            lifetime_issued: if root == Path::new(cec_core::pndr_dpos_s06_binding::GUI_S05_R1_ROOT) { 85 } else { 1400 },
                             burned: 0,
                             authority_nonce: 0,
                         },

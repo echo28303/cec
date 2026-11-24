@@ -478,6 +478,7 @@ fn configuration(context: AccountContext) -> NetworkConfiguration {
             }
             Fixture::GuiS03R1 => "Disposable S03 incoming payment network",
             Fixture::GuiS04R1 => "Disposable S04 signed request network",
+            Fixture::GuiS05R1 => "Disposable S05 batch payment network",
             _ => "S03 isolated signed monetary fixture",
         }
         .into(),
@@ -549,6 +550,7 @@ fn main() {
         Fixture::GuiS02R3,
         Fixture::GuiS03R1,
         Fixture::GuiS04R1,
+        Fixture::GuiS05R1,
         Fixture::W21ProtectionRepair,
     ]
     .into_iter()
@@ -970,7 +972,7 @@ fn runtime_config_with_settings(
         .wallet
         .fixture_signed_policies(&owner.session, fixture(), role)
         .unwrap();
-    let receive_only = if matches!(fixture(), Fixture::GuiS03R1 | Fixture::GuiS04R1) {
+    let receive_only = if matches!(fixture(), Fixture::GuiS03R1 | Fixture::GuiS04R1 | Fixture::GuiS05R1) {
         let permit = env
             .genesis
             .ledger()

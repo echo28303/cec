@@ -25,55 +25,63 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(required_until.checked_sub(now()).unwrap());
 
-    let recipient = &owners[1];
-    let details = recipient
-        .wallet
-        .acquire_receiving(&recipient.session, &recipient.network, &recipient.account)
-        .unwrap();
-    details
-        .publish(
-            &recipient.network,
-            &recipient.wallet,
-            &recipient.session,
-            &recipient.account,
-            |view, bytes| {
-                assert!(view.original_protection_retained);
-                let bytes = bytes.unwrap();
-                let policy = ReceivingPackage::verify(
-                    bytes,
-                    cec_crypto::pndr_contacts::ContactPublicKey::parse(view.contact_root).unwrap(),
-                    &payment_input_context(recipient),
-                    view.destination,
-                    view.observed_at,
-                )
-                .unwrap();
-                let envelope = encode_complete_receiving(bytes).unwrap();
-                let mut evidence = json!({
-                        "contact_root": hex::encode(view.contact_root),
-                        "destination": hex::encode(view.destination),
-                        "delivery_generation": view.delivery_generation.unwrap(),
-                        "policy_generation": view.generation.unwrap(),
-                        "bundle_id": hex::encode(view.bundle_id.unwrap()),
-                        "policy_commitment": hex::encode(policy.policy_commitment()),
-                        "issued_at": view.issued_at.unwrap(),
-                        "valid_until": view.valid_until.unwrap(),
-                        "package_sha256": hex::encode(Sha256::digest(envelope)),
-                });
-                if fixture() == Fixture::GuiS04R1 {
-                    let contact_root = |index, role| {
-                        let owner: &Owner = &owners[index];
-                        let policies = owner.wallet
-                            .fixture_signed_policies(&owner.session, fixture(), role)
-                            .unwrap();
-                        hex::encode(&policies[0][11..43])
-                    };
-                    evidence["payer_contact_root"] = json!(contact_root(0, Role::Payer));
-                    evidence["wrong_payer_contact_root"] = json!(contact_root(2, Role::Onward));
-                }
-                save("receiving-evidence.json", &evidence);
-            },
-        )
-        .unwrap();
+    let s05 = fixture() == Fixture::GuiS05R1;
+    let receiving = |recipient: &Owner, filename: &str| {
+        let details = recipient
+            .wallet
+            .acquire_receiving(&recipient.session, &recipient.network, &recipient.account)
+            .unwrap();
+        details
+            .publish(
+                &recipient.network,
+                &recipient.wallet,
+                &recipient.session,
+                &recipient.account,
+                |view, bytes| {
+                    assert!(view.original_protection_retained);
+                    let bytes = bytes.unwrap();
+                    let policy = ReceivingPackage::verify(
+                        bytes,
+                        cec_crypto::pndr_contacts::ContactPublicKey::parse(view.contact_root)
+                            .unwrap(),
+                        &payment_input_context(recipient),
+                        view.destination,
+                        view.observed_at,
+                    )
+                    .unwrap();
+                    let envelope = encode_complete_receiving(bytes).unwrap();
+                    let mut evidence = json!({
+                            "contact_root": hex::encode(view.contact_root),
+                            "destination": hex::encode(view.destination),
+                            "delivery_generation": view.delivery_generation.unwrap(),
+                            "policy_generation": view.generation.unwrap(),
+                            "bundle_id": hex::encode(view.bundle_id.unwrap()),
+                            "policy_commitment": hex::encode(policy.policy_commitment()),
+                            "issued_at": view.issued_at.unwrap(),
+                            "valid_until": view.valid_until.unwrap(),
+                            "package_sha256": hex::encode(Sha256::digest(envelope)),
+                    });
+                    if fixture() == Fixture::GuiS04R1 {
+                        let contact_root = |index, role| {
+                            let owner: &Owner = &owners[index];
+                            let policies = owner
+                                .wallet
+                                .fixture_signed_policies(&owner.session, fixture(), role)
+                                .unwrap();
+                            hex::encode(&policies[0][11..43])
+                        };
+                        evidence["payer_contact_root"] = json!(contact_root(0, Role::Payer));
+                        evidence["wrong_payer_contact_root"] = json!(contact_root(2, Role::Onward));
+                    }
+                    save(filename, &evidence);
+                },
+            )
+            .unwrap();
+    };
+    receiving(&owners[1], "receiving-evidence.json");
+    if s05 {
+        receiving(&owners[2], "receiving-evidence-r.json");
+    }
 
     save(
         "wallet-start-anchor-request.json",
@@ -84,7 +92,10 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
             .ok()
             .and_then(|raw| serde_json::from_slice(&raw).ok())
     });
-    let incoming_selection = matches!(fixture(), Fixture::GuiS03R1 | Fixture::GuiS04R1);
+    let incoming_selection = matches!(
+        fixture(),
+        Fixture::GuiS03R1 | Fixture::GuiS04R1 | Fixture::GuiS05R1
+    );
     for (index, mut owner) in owners.into_iter().enumerate() {
         if index > 1 && !incoming_selection {
             owner.wallet.close().unwrap();
@@ -98,9 +109,12 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
             config.receive_only = true;
         }
         if fixture() == Fixture::GuiS04R1 && role == Role::Recipient {
-            config.requests = Some(owner.wallet
-                .fixture_s04_request_signer(&owner.session, env, workers)
-                .unwrap());
+            config.requests = Some(
+                owner
+                    .wallet
+                    .fixture_s04_request_signer(&owner.session, env, workers)
+                    .unwrap(),
+            );
         }
         save(&format!("{}-runtime.json", role.name()), &config);
         if incoming_selection || !config.receive_only {
@@ -111,7 +125,44 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
             continue;
         }
         let socket = config.socket.clone();
-        if role == Role::Payer {
+        if s05 && role == Role::Payer {
+            let funding = owner
+                .wallet
+                .fixture_gui_s05_funding(
+                    &owner.session,
+                    &owner.request,
+                    env,
+                    &config.services,
+                    deadline,
+                )
+                .unwrap();
+            let token = [1; 32];
+            assert_eq!(
+                funding
+                    .iter()
+                    .map(|(asset, amount, _)| (*asset, *amount))
+                    .collect::<Vec<_>>(),
+                [
+                    (NATIVE, 9),
+                    (NATIVE, 11),
+                    (NATIVE, 12),
+                    (token, 24),
+                    (token, 30),
+                    (token, 31)
+                ]
+            );
+            save("sender-batch-funding.json", &funding.iter().map(|(asset, amount, nullifier)|
+                json!({"asset":hex::encode(asset),"atoms":amount.to_string(),"nullifier":hex::encode(nullifier)})
+            ).collect::<Vec<_>>());
+            save(
+                "batch-inputs.json",
+                &json!({
+                    "token":hex::encode(token), "fee":"1",
+                    "atomic":[{"cec":"4","token":"0.10"},{"cec":"3","token":"0.12"}],
+                    "split":[{"cec":"10","token":"0.30"},{"cec":"11","token":"0.31"}],
+                }),
+            );
+        } else if role == Role::Payer {
             let funding = owner
                 .wallet
                 .fixture_fee_funding(
@@ -148,7 +199,31 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
         sync(&owner, &client, env);
         let balances = client.ordinary_balances().unwrap();
         assert_eq!(client.financial_dispatch_counts(), (0, 0));
-        if role == Role::Payer {
+        if s05 {
+            assert!(balances.valid());
+            let amounts = balances
+                .assets
+                .iter()
+                .map(|balance| {
+                    (
+                        balance.asset,
+                        balance.precision,
+                        balance.available_at_cut.atomic().0,
+                        balance.reserved_inputs.atomic().0,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let (before_file, expected): (&str, &[(Id, Option<u8>, u128, u128)]) = match role {
+                Role::Payer => (
+                    "sender-before.json",
+                    &[(NATIVE, Some(0), 32, 0), ([1; 32], Some(2), 85, 0)],
+                ),
+                Role::Recipient => ("recipient-before.json", &[(NATIVE, Some(0), 30, 0)]),
+                Role::Onward => ("onward-before.json", &[]),
+            };
+            assert_eq!(amounts, expected);
+            save(before_file, &balances);
+        } else if role == Role::Payer {
             assert_eq!(activity_fixture::cec_funding(&balances), (1070, 0, 1070));
             save("sender-before.json", &balances);
         } else {

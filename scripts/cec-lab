@@ -63,6 +63,11 @@ GUI_S04_NATIVE = GUI_S03_NATIVE.parents[2] / "gui-s04/r1/native"
 GUI_S04_BINDING = "cec-wallet-gui-s04-requests-r1-binding-v1"
 GUI_S04_NAMESPACE = (ROOT == GUI_S04_NATIVE.parents[3]
                      and os.environ.get("CEC_LAB_GUI_S04_NATIVE") == str(GUI_S04_NATIVE))
+GUI_S05_NATIVE = GUI_S03_NATIVE.parents[2] / "gui-s05/r1/native"
+GUI_S05_BINDING = "cec-wallet-gui-s05-batch-r1-binding-v1"
+GUI_S05_RUNTIME_ROLES = {"p": "ordinary", "q": "ordinary", "r": "ordinary"}
+GUI_S05_NAMESPACE = (ROOT == GUI_S05_NATIVE.parents[3]
+                     and os.environ.get("CEC_LAB_GUI_S05_NATIVE") == str(GUI_S05_NATIVE))
 
 W21_SWAP_NATIVE = Path("/media/echo/WD4TB1/privacy_coin/cec/.local/w21-swap/s09-v1/native")
 W21_SWAP_TOPIC = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/w21-w27-foundation/cec")
@@ -73,7 +78,7 @@ def w21_swap_worktree_run(path: Path) -> bool:
 
 
 def support_directory() -> Path:
-    if GUI_S03_NAMESPACE or GUI_S04_NAMESPACE:
+    if GUI_S03_NAMESPACE or GUI_S04_NAMESPACE or GUI_S05_NAMESPACE:
         # The isolated GUI launch binds the selected public policy file and
         # records the source checkout before entering the namespace.
         return ROOT.parent / "cec-support"
@@ -4057,7 +4062,7 @@ def dpos_s06_run_path(path):
                           Path("/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s02/r1/native"),
                           Path("/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s02/r2/native"),
                           Path("/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s02/r3/native"),
-                          GUI_S03_NATIVE, GUI_S04_NATIVE,
+                          GUI_S03_NATIVE, GUI_S04_NATIVE, GUI_S05_NATIVE,
                           wallet_w03_s08 / "r1/native",
                           wallet_w03_s07 / "r1/native", wallet_w03_s07 / "r2/native",
                           wallet_w03_s05 / "r1/native", wallet_w03_s05 / "r2/native",
@@ -4182,6 +4187,11 @@ def require_gui_plan(run: Path, plan: dict) -> None:
                 and type(binding) is dict and binding.get("schema_version") == GUI_S03_BINDING
                 and binding.get("runtime_roles") == GUI_S03_RUNTIME_ROLES,
                 "GUI_S03_EXACT_PLAN_AND_NAMESPACE")
+    if run == GUI_S05_NATIVE or isinstance(binding, dict) and binding.get("schema_version") == GUI_S05_BINDING:
+        require(run == GUI_S05_NATIVE and GUI_S05_NAMESPACE and type(plan.get("dpos_s06")) is dict
+                and type(binding) is dict and binding.get("schema_version") == GUI_S05_BINDING
+                and binding.get("runtime_roles") == GUI_S05_RUNTIME_ROLES
+                and binding.get("service_seconds") == 7200, "GUI_S05_EXACT_PLAN_AND_NAMESPACE")
 
 
 def _finish_initialization_tail(run, plan, generated, native_roster, nodes, binaries, commands,
@@ -4290,7 +4300,8 @@ def _finish_initialization_tail(run, plan, generated, native_roster, nodes, bina
     if initialization_correction is not None:
         immutable.append("initialization-correction.json")
         immutable.extend(row["file"] for row in initialization_correction["retained_native_templates"].values())
-    if (GUI_S03_NAMESPACE and run == GUI_S03_NATIVE) or (GUI_S04_NAMESPACE and run == GUI_S04_NATIVE):
+    if ((GUI_S03_NAMESPACE and run == GUI_S03_NATIVE) or (GUI_S04_NAMESPACE and run == GUI_S04_NATIVE)
+            or (GUI_S05_NAMESPACE and run == GUI_S05_NATIVE)):
         # The supervisor commits and seals source provenance on the host.
         # The fixture namespace has no access to the source repository's Git DB.
         binding = read_json(run / "artifact-build.json")

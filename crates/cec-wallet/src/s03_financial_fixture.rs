@@ -25,6 +25,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod gui_s05_accounting;
+pub use gui_s05_accounting::{GuiS05Accounting, GuiS05OriginalAccounting};
+
 pub const ROOT: &str = cec_core::pndr_s28_grant::WALLET_W16_W20_S03_ROOT;
 /// Exact isolated selections that share the ordinary protected setup paths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +57,7 @@ pub enum Fixture {
     GuiS02R3,
     GuiS03R1,
     GuiS04R1,
+    GuiS05R1,
     W21ProtectionRepair,
 }
 impl Fixture {
@@ -86,6 +90,7 @@ impl Fixture {
             Self::GuiS02R3 => cec_core::pndr_dpos_s06_binding::GUI_S02_R3_ROOT,
             Self::GuiS03R1 => cec_core::pndr_dpos_s06_binding::GUI_S03_R1_ROOT,
             Self::GuiS04R1 => cec_core::pndr_dpos_s06_binding::GUI_S04_R1_ROOT,
+            Self::GuiS05R1 => cec_core::pndr_dpos_s06_binding::GUI_S05_R1_ROOT,
             Self::W21ProtectionRepair => cec_core::pndr_s28_grant::WALLET_W21_W27_S04_ROOT,
         })
     }
@@ -105,6 +110,7 @@ impl Fixture {
             Self::GuiS02R3 => Some("cec-wallet-gui-s02-direct-r3-selection-v1"),
             Self::GuiS03R1 => Some("cec-wallet-gui-s03-incoming-r1-selection-v1"),
             Self::GuiS04R1 => Some("cec-wallet-gui-s04-requests-r1-selection-v1"),
+            Self::GuiS05R1 => Some("cec-wallet-gui-s05-batch-r1-selection-v1"),
             _ => None,
         }
     }
@@ -114,6 +120,7 @@ impl Fixture {
             Self::GuiS02 | Self::GuiS02R2 => Some(1_800),
             Self::GuiS02R3 | Self::GuiS03R1 => Some(3_600),
             Self::GuiS04R1 => Some(cec_core::pndr_dpos_s06_binding::GUI_S04_SERVICE_SECONDS),
+            Self::GuiS05R1 => Some(cec_core::pndr_dpos_s06_binding::GUI_S05_SERVICE_SECONDS),
             _ => None,
         }
     }
@@ -969,6 +976,41 @@ impl NativeWallet {
             require(funding.insert(opening.amount, note.nullifier).is_none())?;
         }
         require(funding.len() == 3)?;
+        Ok(funding)
+    }
+
+    /// Disposable S05 payer input evidence. Each note passes the owning
+    /// ordinary eligibility checks at the authenticated current cut.
+    pub fn fixture_gui_s05_funding(
+        &self,
+        session: &Session,
+        request: &crate::pndr_owner_setup::CreateWallet,
+        env: &SetupEnvironment<'_>,
+        settings: &ServiceSettings,
+        deadline: Instant,
+    ) -> Result<Vec<(Id, u64, Id)>> {
+        use cec_core::pndr_dpos_s06_binding::{GUI_S05_R1_BINDING_SCHEMA, verify};
+        let selected = self.selected(session)?;
+        let descriptor = env.genesis.ledger().descriptor();
+        require(descriptor.dpos_s06_local() && descriptor.network_admission_allowed())?;
+        let permit = descriptor.local_pndr_authorization().ok_or(WalletError::Request)?;
+        let binding = &permit.manifest()["pndr_binding"];
+        require(binding["schema_version"] == GUI_S05_R1_BINDING_SCHEMA)?;
+        let binding = verify(binding).map_err(|_| WalletError::Request)?;
+        let payer = binding.owners.first().ok_or(WalletError::Request)?;
+        require(payer.owner_root == selected.directory() && payer.owner_key == selected.public_owner()?)?;
+        let mut current = selected.open_current(request, env, settings, deadline)?;
+        let mut checked = current.wallet.pndr_ordinary_validation(&mut current.view)?;
+        let mut funding = Vec::new();
+        for note in current.wallet.store.nam_notes(None, 32)? {
+            let opening = note.opening()?;
+            require(current.wallet.store.lock_data(&note.nullifier)?.is_none())?;
+            let association = current.wallet.store.pndr_association(&note.nullifier)?
+                .ok_or(WalletError::Note)?;
+            current.wallet.pndr_eligible_note_at_cut(&mut current.view, &note, &association, &mut checked)?;
+            funding.push((opening.asset, opening.amount, note.nullifier));
+        }
+        funding.sort_unstable();
         Ok(funding)
     }
 
