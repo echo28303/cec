@@ -251,6 +251,25 @@ pub struct S06GuardedFeeReadback {
     pub originals: Vec<S06GuardedFeeOriginalEvidence>,
 }
 
+#[doc(hidden)]
+pub struct GuiS02Accounting {
+    pub fees: crate::pndr_api::FeeFacts,
+    pub balances: crate::ordinary_balances::OrdinaryBalances,
+    pub candidate: Id,
+    pub candidate_sha256: Id,
+    pub proof_sha256: Id,
+    pub inputs: Vec<Id>,
+    pub outputs: Vec<GuiS02AccountingOutput>,
+}
+
+#[doc(hidden)]
+pub struct GuiS02AccountingOutput {
+    pub index: u16,
+    pub commitment: Id,
+    pub atoms: u64,
+    pub change: bool,
+}
+
 pub struct S07HistoricalFeePresentation<'a> {
     pub network: &'a crate::native_network::NativeNetwork,
     pub account: &'a crate::native_network::AccountRoute,
@@ -1013,6 +1032,152 @@ impl NativeWallet {
             }),
         })
     }
+    /// Read one settled S02 disposable payment from the authenticated stopped
+    /// store. Only accounting facts leave this method, never payload openings,
+    /// frames, proof bytes or a live owner handle.
+    #[doc(hidden)]
+    pub fn fixture_guarded_gui_s02_accounting(
+        &self,
+        session: &Session,
+        env: &SetupEnvironment<'_>,
+        original: [u8; 16],
+    ) -> Result<GuiS02Accounting> {
+        use cec_nam::{note::NATIVE, operation::Candidate, private::Payload};
+
+        let root = Fixture::GuiS02.root();
+        let selected = self.selected(session)?;
+        let owner_root = root.join("custody/p/account");
+        let descriptor = env.genesis.ledger().descriptor();
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        let binding = &permit.manifest()["pndr_binding"];
+        require(
+            original != [0; 16]
+                && self.runtime_is_finished()
+                && descriptor.dpos_s06_local()
+                && selected.directory() == owner_root
+                && env.history_blocks == root.join("history")
+                && binding["schema_version"].as_str()
+                    == cec_core::pndr_dpos_s06_binding::lifecycle_binding_schema(root)
+                && cec_core::pndr_dpos_s06_binding::verify(binding).is_ok_and(|binding| {
+                    binding
+                        .owners
+                        .first()
+                        .is_some_and(|owner| owner.owner_root == selected.directory())
+                }),
+        )?;
+        let _lease = selected.setup_lease()?;
+        let store = selected.open_guarded_financial_store()?;
+        let mut view = cec_abci::incremental::VerifiedIncremental::restore(
+            &env.genesis,
+            store.joint_head()?,
+            &owner_root.join("public-pages"),
+        )
+        .map_err(|_| WalletError::History)?;
+        let mut wallet = crate::wallet_v2::WalletV2::from_store(store);
+        let (operations, more) = wallet.store.pndr_workflow_operation_page(None, 2)?;
+        require(operations.len() == 1 && !more)?;
+        let operation = &operations[0];
+        require(
+            operation.command == original
+                && matches!(
+                    &operation.intent,
+                    crate::wallet_store::pndr_workflow_store::WorkflowIntent::Payment(_)
+                ),
+        )?;
+        let command = operation.native_command;
+        let quote = operation.payment_quote()?;
+        let [recipient] = quote.legs.as_slice() else {
+            return Err(WalletError::Artifact);
+        };
+        let outbox = wallet.store.pndr_outbox(&command)?.ok_or(WalletError::History)?;
+        let request = wallet.store.pndr_send_request(&command)?.ok_or(WalletError::History)?;
+        let intent = wallet.store.intent_data(&command)?;
+        let candidate = Candidate::decode(&outbox.bytes).map_err(|_| WalletError::Artifact)?;
+        let candidate_id = candidate.identity().map_err(|_| WalletError::Artifact)?;
+        require(
+            outbox.command == command
+                && outbox.tx == candidate_id
+                && request.command == command
+                && request.matches_intent(&intent)?
+                && request.fee == quote.fee
+                && outbox.outputs.len() == 2
+                && candidate.body.outputs.len() == 2
+                && !candidate.proof.is_empty()
+                && wallet.store.pndr_workflow_initial_protection(&command)?
+                && wallet.store.pndr_workflow_proof_dispatched(&command)?
+                && wallet.store.receipt(&candidate_id)?.is_some(),
+        )?;
+
+        let notes = wallet.store.nam_notes(None, 32)?;
+        let mut outputs = Vec::with_capacity(2);
+        for (index, output) in outbox.outputs.iter().enumerate() {
+            let payload = Payload::decode(&output.payload).map_err(|_| WalletError::Artifact)?;
+            let commitment = payload.opening.commitment().map_err(|_| WalletError::Artifact)?;
+            require(
+                payload.transaction == candidate_id
+                    && usize::from(payload.output_index) == index
+                    && payload.opening.asset == NATIVE
+                    && commitment == candidate.body.outputs[index],
+            )?;
+            let change = match (output.role, output.leg) {
+                (1, Some(0)) => {
+                    require(payload.opening.amount == recipient.payment.amount)?;
+                    false
+                }
+                (2, None) => {
+                    require(request.changes.as_slice() == [(NATIVE, payload.opening.amount)])?;
+                    // Join the sender's imported internal change note to the
+                    // output and prove this transaction no longer restricts it.
+                    let note = notes
+                        .iter()
+                        .find(|note| note.commitment == commitment.bytes())
+                        .ok_or(WalletError::Note)?;
+                    require(
+                        note.internal
+                            && note.origin == candidate_id
+                            && note.output_index == payload.output_index
+                            && wallet.store.lock_data(&note.nullifier)?.is_none()
+                            && view.spend(&note.nullifier).map_err(|_| WalletError::History)?.is_none(),
+                    )?;
+                    true
+                }
+                _ => return Err(WalletError::Artifact),
+            };
+            outputs.push(GuiS02AccountingOutput {
+                index: payload.output_index,
+                commitment: commitment.bytes(),
+                atoms: payload.opening.amount,
+                change,
+            });
+        }
+        require(outputs.iter().filter(|output| output.change).count() == 1)?;
+        let fees = wallet.pndr_fee_facts(&mut view, &env.genesis.crypto(), operation)?;
+        let balances = wallet.ordinary_balances(&mut view)?;
+        require(
+            fees.valid_for_original(&operation.fee_original()?)
+                && fees.context.cut == balances.cut
+                && fees.collected.is_some()
+                && fees.locked_funding.is_none()
+                && fees.transaction_id_hex.as_deref() == Some(&hex::encode(candidate_id))
+                && matches!(
+                    wallet.store.check_native_writable(),
+                    Err(WalletError::PersistenceUncertain)
+                ),
+        )?;
+        self.selected(session)?;
+        Ok(GuiS02Accounting {
+            fees,
+            balances,
+            candidate: candidate_id,
+            candidate_sha256: Sha256::digest(&outbox.bytes).into(),
+            proof_sha256: Sha256::digest(&candidate.proof).into(),
+            inputs: intent.inputs.clone(),
+            outputs,
+        })
+    }
+
     /// Reopen the exact already selected S06 financial cut in guarded mode.
     /// The caller compares this cut with independently replayed signed history.
     /// This method has no actor, provider, release, or reconciliation path.

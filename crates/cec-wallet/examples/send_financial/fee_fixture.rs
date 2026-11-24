@@ -9,6 +9,8 @@ mod capacity_fixture;
 mod direct_send;
 #[path = "integrated_managed.rs"]
 mod integrated_managed;
+#[path = "gui_s02_accounting.rs"]
+mod gui_s02_accounting;
 #[path = "gui_s02_setup.rs"]
 mod gui_s02_setup;
 use cec_abci::{cli::NamProfileFiles, client_trust::GuardMode};
@@ -1847,8 +1849,17 @@ pub(super) fn run(workers: &Workers) {
     }
     let setup: Value = serde_json::from_slice(&fs::read(&selection).unwrap()).unwrap();
     if fixture() == Fixture::GuiS02 {
-        assert_eq!(phase, ["--phase", "gui-s02-setup"]);
-        return gui_s02_setup::run(&env, workers, &authorization);
+        match phase.as_slice() {
+            [flag, name] if flag == "--phase" && name == "gui-s02-setup" => {
+                return gui_s02_setup::run(&env, workers, &authorization);
+            }
+            [flag, name, original, request_sha256]
+                if flag == "--phase" && name == "gui-s02-accounting" =>
+            {
+                return gui_s02_accounting::run(&env, original, request_sha256);
+            }
+            _ => panic!("expected S02 setup or exact original accounting"),
+        }
     }
     let managed_schema = match fixture() {
         Fixture::W21ManagedBalance => Some("cec-wallet-w21-w27-s16-managed-balance-selection-v1"),

@@ -9344,11 +9344,12 @@ fn receive_only_command(command: &TypedRuntimeCommand, abort_trade: Option<Id>) 
     matches!(
         command,
         TypedRuntimeCommand::Status
+            | TypedRuntimeCommand::OrdinaryBalances
             | TypedRuntimeCommand::Sync
             | TypedRuntimeCommand::Stop
             | TypedRuntimeCommand::ReceivedSpendability { .. }
             | TypedRuntimeCommand::ContactPayment {
-                operation: Command::Discover { .. }
+                operation: Command::Discover { .. } | Command::IncomingActivity { .. }
             }
     )
 }
@@ -9424,10 +9425,14 @@ fn receiving_actor_refuses_original_continuation_and_financial_commands() {
     ));
     for command in [
         TypedRuntimeCommand::Status,
+        TypedRuntimeCommand::OrdinaryBalances,
         TypedRuntimeCommand::Sync,
         TypedRuntimeCommand::Stop,
         TypedRuntimeCommand::ReceivedSpendability {
             tx_id_hex: "11".repeat(32),
+        },
+        TypedRuntimeCommand::ContactPayment {
+            operation: Command::IncomingActivity { tx_id_hex: "11".repeat(32) },
         },
         TypedRuntimeCommand::ContactPayment {
             operation: Command::Discover { limit: 1 },
