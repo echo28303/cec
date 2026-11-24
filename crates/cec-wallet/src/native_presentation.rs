@@ -77,6 +77,10 @@ pub struct BalanceEvidence {
     pub coverage: OrdinaryCoverage,
     pub freshness: BalanceFreshness,
     pub latest_acquisition: BalanceAcquisition,
+    /// This ordinary balance matched independent live trust, the protected
+    /// owner checkpoint and a coherent private scan at this publication.
+    /// It confers no payment authority and says nothing about discovery.
+    pub current_at_publication: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -280,6 +284,7 @@ pub struct WalletsAssets {
     pub context: SelectedContext,
     pub networks: Vec<PresentationNetworkChoice>,
     pub read_unavailable: Option<ReadUnavailable>,
+    pub balance_evidence: Option<BalanceEvidence>,
     pub assets: Option<NativeAssetDisplay>,
     pub detail: Option<AssetDetail>,
     pub management: &'static [ManagementEntry],
@@ -313,6 +318,15 @@ enum BalancePublicationLease {
     Retained {
         _head: cec_abci::joint_head::StoppedSelectionLease,
     },
+}
+
+impl BalancePublicationLease {
+    fn reader(&self) -> BalanceReader {
+        match self {
+            Self::Managed { .. } => BalanceReader::ManagedOwner,
+            Self::Retained { .. } => BalanceReader::StoppedOwner,
+        }
+    }
 }
 
 struct Selection {
@@ -496,9 +510,9 @@ impl PresentationOwner {
         let selection = self.selection(token)?;
         let display = selection.asset_display(network)?;
         let present =
-            |context: SelectedContext, activity, verified_attention: VerifiedAttention| {
+            |context: SelectedContext, activity, verified_attention: VerifiedAttention, reader| {
                 let optional_next_action = HomeSuggestion::for_attention(&verified_attention);
-                let available = selection.balances(display.as_ref());
+                let available = selection.balances(display.as_ref(), reader);
                 let payments = PaymentRoutes {
                     send: selection.capabilities.send_review,
                     receive: match selection.capabilities.role {
@@ -526,11 +540,12 @@ impl PresentationOwner {
                 activity,
                 |page, attention| {
                     selection.check_binding(network, wallet, account)?;
-                    let _owner = selection.lease_balance_source(wallet, display.as_ref(), false)?;
+                    let owner = selection.lease_balance_source(wallet, display.as_ref(), false)?;
                     Ok(present(
                         selection.context(network, account),
                         RecentActivity::Available(page),
                         attention,
+                        owner.as_ref().map(BalancePublicationLease::reader),
                     ))
                 },
             ),
@@ -541,7 +556,7 @@ impl PresentationOwner {
                 account,
                 display.as_ref(),
                 false,
-                |context| {
+                |context, reader| {
                     let reason = match context.role {
                         CapabilityRole::MethodsOnly => {
                             RecentActivityUnavailable::UnsupportedAccountRole
@@ -554,6 +569,7 @@ impl PresentationOwner {
                         context,
                         RecentActivity::Unavailable(reason),
                         VerifiedAttention::unavailable(),
+                        reader,
                     )
                 },
             ),
@@ -578,7 +594,7 @@ impl PresentationOwner {
             account,
             display.as_ref(),
             true,
-            |context| {
+            |context, reader| {
                 let detail = display
                     .as_ref()
                     .and_then(|display| display.snapshot.as_ref())
@@ -611,6 +627,7 @@ impl PresentationOwner {
                         .as_ref()
                         .is_none_or(|display| display.snapshot.is_none())
                         .then(|| selection.unavailable_reason()),
+                    balance_evidence: selection.balance_evidence(display.as_ref(), reader),
                     assets: display.clone(),
                     detail,
                     management: &MANAGEMENT,
@@ -665,40 +682,53 @@ impl Selection {
         }
     }
 
-    fn balances(&self, display: Option<&NativeAssetDisplay>) -> BalanceRead {
-        if let (Some(snapshot), Some(source)) = (
+    fn balance_evidence(
+        &self,
+        display: Option<&NativeAssetDisplay>,
+        reader: Option<BalanceReader>,
+    ) -> Option<BalanceEvidence> {
+        let snapshot = display?.snapshot.as_ref()?;
+        let balances = &snapshot.balances;
+        let cut = balances.cut.as_ref()?;
+        let coverage = balances.coverage.as_ref()?;
+        let checkpoint = snapshot.owner_checkpoint.as_ref()?;
+        let reader = reader?;
+        Some(BalanceEvidence {
+            reader,
+            cut: cut.clone(),
+            checkpoint: checkpoint.clone(),
+            coverage: coverage.clone(),
+            freshness: balances.freshness,
+            latest_acquisition: balances.latest_acquisition,
+            current_at_publication: reader == BalanceReader::ManagedOwner
+                && balances.latest_acquisition == BalanceAcquisition::Succeeded
+                && cut.private_scan_height == cut.verified_height
+                && coverage.scan_coherent
+                && coverage.local_enumeration_complete,
+        })
+    }
+
+    fn balances(
+        &self,
+        display: Option<&NativeAssetDisplay>,
+        reader: Option<BalanceReader>,
+    ) -> BalanceRead {
+        match (
+            self.balance_evidence(display, reader),
             display.and_then(|display| display.snapshot.as_ref()),
-            &self.source,
         ) {
-            let balances = &snapshot.balances;
-            if let (Some(cut), Some(coverage), Some(checkpoint)) = (
-                &balances.cut,
-                &balances.coverage,
-                &snapshot.owner_checkpoint,
-            ) {
-                return BalanceRead::LastVerifiedAtCut {
-                    evidence: BalanceEvidence {
-                        reader: match source {
-                            AssetSource::Managed { .. } => BalanceReader::ManagedOwner,
-                            AssetSource::Retained => BalanceReader::StoppedOwner,
-                        },
-                        cut: cut.clone(),
-                        checkpoint: checkpoint.clone(),
-                        coverage: coverage.clone(),
-                        freshness: balances.freshness,
-                        latest_acquisition: balances.latest_acquisition,
-                    },
-                    available: snapshot
-                        .rows
-                        .iter()
-                        .filter(|row| row.asset == [0; 32] || row.held)
-                        .map(available_asset)
-                        .collect(),
-                };
-            }
-        }
-        BalanceRead::Unavailable {
-            reason: self.unavailable_reason(),
+            (Some(evidence), Some(snapshot)) => BalanceRead::LastVerifiedAtCut {
+                evidence,
+                available: snapshot
+                    .rows
+                    .iter()
+                    .filter(|row| row.asset == [0; 32] || row.held)
+                    .map(available_asset)
+                    .collect(),
+            },
+            _ => BalanceRead::Unavailable {
+                reason: self.unavailable_reason(),
+            },
         }
     }
 
@@ -724,13 +754,16 @@ impl Selection {
         account: &AccountRoute,
         display: Option<&NativeAssetDisplay>,
         include_asset_activity: bool,
-        publish: impl FnOnce(SelectedContext) -> T,
+        publish: impl FnOnce(SelectedContext, Option<BalanceReader>) -> T,
     ) -> Result<T> {
         with_presentation_scope(network, wallet, session, account, &self.network, |grants| {
             require(grants == self.grants)?;
             self.check_binding(network, wallet, account)?;
-            let _owner = self.lease_balance_source(wallet, display, include_asset_activity)?;
-            Ok(publish(self.context(network, account)))
+            let owner = self.lease_balance_source(wallet, display, include_asset_activity)?;
+            Ok(publish(
+                self.context(network, account),
+                owner.as_ref().map(BalancePublicationLease::reader),
+            ))
         })
     }
 

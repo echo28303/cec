@@ -283,6 +283,8 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
     assert_eq!(evidence.reader, BalanceReader::ManagedOwner);
     assert_eq!(evidence.latest_acquisition, BalanceAcquisition::Succeeded);
     assert_eq!(evidence.freshness, BalanceFreshness::LastVerifiedAtCut);
+    assert!(evidence.current_at_publication);
+    assert_eq!(assets.balance_evidence.as_ref(), Some(evidence));
     assert_eq!(&evidence.cut, cut);
     assert_eq!(evidence.coverage, private.coverage);
     assert_eq!(home.context, assets.context);

@@ -298,6 +298,8 @@ fn assert_positive(home: &Home, assets: &WalletsAssets, hide: bool, cut: &Ordina
     };
     assert_eq!(evidence.reader, BalanceReader::StoppedOwner);
     assert_eq!(evidence.freshness, BalanceFreshness::LastVerifiedAtCut);
+    assert!(!evidence.current_at_publication);
+    assert_eq!(assets.balance_evidence.as_ref(), Some(evidence));
     assert_eq!(&evidence.cut, cut);
     assert!(evidence.coverage.local_enumeration_complete && evidence.coverage.scan_coherent);
     assert_eq!(available.len(), HELD.len());
