@@ -477,17 +477,36 @@ impl NativeChainTrust {
         nam_context: Id,
         checkpoint: &crate::pndr_api::FeeCut,
     ) -> Result<()> {
+        if !self.presentation_balance_cut_is_current(cut, nam_context, checkpoint)? {
+            return Err(NativeTrustError::Snapshot);
+        }
+        Ok(())
+    }
+
+    /// Distinguish an older managed checkpoint from a conflicting or ahead cut.
+    /// A false result carries no spending or current publication authority.
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    pub(crate) fn presentation_balance_cut_is_current(
+        &self,
+        cut: &crate::ordinary_balances::OrdinaryBalanceCut,
+        nam_context: Id,
+        checkpoint: &crate::pndr_api::FeeCut,
+    ) -> Result<bool> {
         self.check_ordinary_context(cut)?;
         if nam_context != self.genesis.ledger().descriptor().nam_context().identity()
             || checkpoint.height != cut.verified_height
         {
             return Err(NativeTrustError::Snapshot);
         }
-        let mut live = self.live.try_lock().map_err(|_| NativeTrustError::Required)?;
-        if Self::match_current_payment_cut(&mut live, checkpoint, true)? != Some(true) {
-            return Err(NativeTrustError::Snapshot);
+        let mut live = self
+            .live
+            .try_lock()
+            .map_err(|_| NativeTrustError::Required)?;
+        match Self::match_current_payment_cut(&mut live, checkpoint, true)? {
+            Some(true) => Ok(true),
+            None => Ok(false),
+            Some(false) => Err(NativeTrustError::Snapshot),
         }
-        Ok(())
     }
 
     #[cfg(feature = "pndr-send-candidate")]

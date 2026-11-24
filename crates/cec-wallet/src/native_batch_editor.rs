@@ -1081,13 +1081,21 @@ impl PreparedBatchDraftEdit {
 impl ManagedBatchSource {
     fn check_cut(&self, wallet: &NativeWallet) -> Result<()> {
         require(wallet.authority.chain_epoch().map_err(refused)? == self.chain_epoch)?;
-        wallet
+        let current = wallet
             .authority
             .chain_trust()
             .map_err(refused)?
             .ok_or(WalletError::RecoveryGuarded)?
-            .check_presentation_balance_cut(&self.asset_cut, self.nam_context, &self.checkpoint)
-            .map_err(refused)
+            .presentation_balance_cut_is_current(
+                &self.asset_cut,
+                self.nam_context,
+                &self.checkpoint,
+            )
+            .map_err(refused)?;
+        if !current {
+            return Err(WalletError::NotSynchronized);
+        }
+        Ok(())
     }
 
     fn lease(&self) -> Result<File> {
