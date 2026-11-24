@@ -533,6 +533,14 @@ qualification limits. The normal protected owner signing/IPC/native proposal and
 independent cold-reopen path passed at bounded local scope. No QR/resolver, GUI,
 automatic transport or payment is added. Its S08 stop boundary is historical. S09 adds incoming proposal import and original-command lookup through the same encrypted owner; no receiver Paid writer is implemented. The historical S09 stop before S10 is preserved in its reports; the selected S10 caller is described below.
 
+### Linux GUI S04 fixed-request caller
+
+For the S04 protected issuer, preview and approve the exact `CreateFixedRequest` with its reviewed receiving bundle ID, CEC amount, payer rule, requester memo and expiry. The purpose-bound permit selects the portable worker and service term. `FixedRequestHistory` pages the issuer's protected originals. Join the creation command to the actor's observation and check the original terms before offering export or an eligible same-command retry. A retained result can supply its original signature to `encode_complete_fixed_request` along with the verified receiving history.
+
+For a managed payer, `begin_managed_share_intake` derives the payer from the selected protected enrollment while the managed actor owns the financial store. The caller supplies the independently intended recipient, destination and delivery generation. Publish the verified proposal before asking to save. `prepare_fixed_request_draft` and `save_fixed_request_draft` preserve the complete envelope, payer and expected recipient metadata under the working revision. Duplicate intake preserves its private note. A fresh authenticated opening can recognize an exact interrupted request save or discard.
+
+First-use recipient acceptance and import of the signed request precede payment Review. The payer's protected original is bound to its account, issuer and signed request identity across revisions. Check its stored content and exact command on reopen. The recipient can independently verify a request-bound note using the protected imported output and issued original. This read-only check grants no fulfillment-status write. [Desktop caller and verification](https://github.com/echo28303/cec-tauri/blob/codex/tauri-gui-s04/docs/DEVELOPMENT.md#signed-payment-requests-on-the-s04-fixture)
+
 ### W11–W15 S07 receiving caller
 
 Use `NativeWallet::acquire_receiving_read_only(session, current, network, account)`
