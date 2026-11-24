@@ -554,6 +554,9 @@ impl NativeWallet {
         let store = custody.open_personal_records(current)?;
         let generation = custody.generation();
         if generation != self.configuration_generation {
+            if let Some(selected) = self.selected.as_mut() {
+                custody.refresh_selected_service_policy(selected)?;
+            }
             self.authority
                 .commit_configuration_transition(
                     transition,

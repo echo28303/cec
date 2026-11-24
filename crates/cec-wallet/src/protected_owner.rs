@@ -1867,6 +1867,26 @@ impl ProtectedSetup {
             restored: None,
         })
     }
+    /// Reacquire the service-policy reader after a local metadata anchor
+    /// advances CURRENT. The persisted selected payment owner must be the
+    /// same original. This does not start an actor or change service policy.
+    pub(crate) fn refresh_selected_service_policy(&self, owner: &mut SelectedOwner) -> Result<()> {
+        if owner.restored.is_some() {
+            return Ok(());
+        }
+        let data = self.load()?;
+        let material = data.material.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        if owner.vault_id != self.id
+            || owner.directory != self.directory.join("account")
+            || owner.association != material.association
+            || owner.request_digest != material.request_digest
+            || material.original.as_deref() != Some(owner.original.0.as_slice())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        owner.service_policy = self.service_policy_reader(&data)?;
+        Ok(())
+    }
     /// Commit independent operational keys and the actual original backend
     /// credential before any dependent delivery factors or authority records.
     pub(crate) fn enroll(
