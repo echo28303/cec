@@ -363,18 +363,45 @@ pub fn verify_complete_receiving(
     destination: Id,
     trusted_now: u64,
 ) -> ShareResult<VerifiedShareProposal> {
-    let (purpose, receiving, _) = decode_complete(bytes)?;
-    if purpose != SharePurpose::Receiving {
-        return Err(ShareError::UnsupportedPurpose);
-    }
-    let receiving =
-        ReceivingPackage::verify(receiving, recipient, delivery, destination, trusted_now)
-            .map_err(|_| ShareError::Authentication)?;
+    let receiving = authenticate_retained_complete_receiving(
+        bytes,
+        recipient,
+        delivery,
+        destination,
+        trusted_now,
+    )?;
+    receiving
+        .checked_policy()
+        .contact_valid_at(trusted_now)
+        .map_err(|_| ShareError::Authentication)?;
     Ok(VerifiedShareProposal {
         content: VerifiedContent::Receiving(receiving),
         encoded: bytes.to_vec(),
         verified_at: trusted_now,
     })
+}
+
+/// Authenticate a saved receiving envelope for historical display. Spending
+/// callers separately enforce validity for any leg they intend to approve.
+pub(crate) fn authenticate_retained_complete_receiving(
+    bytes: &[u8],
+    recipient: ContactPublicKey,
+    delivery: &Context,
+    destination: Id,
+    trusted_now: u64,
+) -> ShareResult<ReceivingPackage> {
+    let (purpose, receiving, _) = decode_complete(bytes)?;
+    if purpose != SharePurpose::Receiving {
+        return Err(ShareError::UnsupportedPurpose);
+    }
+    ReceivingPackage::authenticate_retained(
+        receiving,
+        recipient,
+        delivery,
+        destination,
+        trusted_now,
+    )
+    .map_err(|_| ShareError::Authentication)
 }
 /// One explicitly selected local source supplies one bounded complete response.
 /// This adapter performs no I/O, redirects, retries or credential forwarding.

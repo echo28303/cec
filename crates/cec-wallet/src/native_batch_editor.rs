@@ -8,6 +8,7 @@ use crate::{
         parse_import,
     },
     native_session::{PersonalRecords, RecipientTrust},
+    native_share::VerifiedShareProposal,
     personal_records::PersonalAccount,
     pndr_api::memo_valid,
     pndr_send_contact::CheckedReceivingPolicy,
@@ -16,7 +17,7 @@ use crate::{
 use cec_abci::genesis::ApplicationGenesis;
 use cec_ledger::NetworkDescriptor;
 use cec_nam::{amount::Atomic, note::NATIVE, registry::Registry};
-use std::{collections::BTreeMap, fs::File, io, os::unix::fs::FileExt};
+use std::{cell::Cell, collections::BTreeMap, fs::File, io, os::unix::fs::FileExt};
 use zeroize::Zeroizing;
 
 /// Local editor/preview row allowance. The separate 64 KiB encoded draft
@@ -143,8 +144,10 @@ enum PreviewOrigin<'a> {
 pub struct BatchPreview<'a> {
     editor: Id,
     account: Id,
+    displayed: Cell<bool>,
     data: BatchPreviewData,
     fields: Option<DraftFields>,
+    receiving_inputs: Option<Vec<ReceivingDraftInput>>,
     valid_until: Option<u64>,
     import: Option<Id>,
     proposal_digest: Id,
@@ -166,6 +169,26 @@ pub struct BatchEditor<'a> {
 }
 
 type Rows = Vec<(Option<usize>, BatchRowInput)>;
+type EditorRecipientResult = std::result::Result<EditorRecipient, BatchRowError>;
+
+struct EditorRecipient {
+    policy: CheckedReceivingPolicy,
+    original: Option<(Vec<u8>, ReceivingDraftInput)>,
+}
+
+impl EditorRecipient {
+    fn exact_bytes(&self) -> &[u8] {
+        self.original
+            .as_ref()
+            .map_or_else(|| self.policy.signed_bundle(), |(bytes, _)| bytes)
+    }
+}
+
+struct ResolvedBatch {
+    summary: BatchSummary,
+    fields: DraftFields,
+    receiving_inputs: Option<Vec<ReceivingDraftInput>>,
+}
 
 fn exact_id(text: &str) -> Option<Id> {
     if text.len() != 64
@@ -515,312 +538,360 @@ impl BatchEditor<'_> {
         origin: PreviewOrigin<'a>,
     ) -> Result<BatchPreview<'a>> {
         self.check_reader(network, reader)?;
-        if rows.len() > MAX_BATCH_ROWS || terms.private_note.len() > 4096 {
-            return Err(WalletError::Limit);
-        }
-        require(memo_valid(&terms.memo))?;
         let existing = self.existing(network)?;
         // A fixed, possibly payer-restricted request stays on its S01 route.
         if existing.is_some_and(|draft| draft.fields.request_id.is_some()) {
             return Err(WalletError::Request);
         }
         let time = reader.request_now()?;
-        let mut policies: BTreeMap<Id, std::result::Result<CheckedReceivingPolicy, BatchRowError>> =
-            BTreeMap::new();
-        let mut counts = BTreeMap::new();
-        for (_, row) in &rows {
-            if let (Some(root), Some(asset)) =
-                (exact_id(&row.recipient_root), exact_id(&row.asset_id))
-            {
-                *counts.entry((root, asset)).or_insert(0) += 1;
-            }
-        }
-        let mut resolved = Vec::with_capacity(rows.len());
-        let mut views = Vec::with_capacity(rows.len());
-        for (source_row, input) in rows {
-            let mut errors = Vec::new();
-            let root = exact_recipient(&input.recipient_root);
-            let asset = exact_id(&input.asset_id);
-            let policy = if let Some(root) = root {
-                if let std::collections::btree_map::Entry::Vacant(entry) = policies.entry(root) {
-                    let outcome = match reader.batch_receiving(root, time) {
-                        Ok(policy) => {
-                            let changed = existing.is_some_and(|prior| {
-                                prior.fields.rows.iter().any(|row| {
-                                    row.payment.root_hex == input.recipient_root
-                                        && row.input != policy.signed_bundle()
-                                })
-                            });
-                            if changed {
-                                Err(BatchRowError::ReceivingSelectionChanged)
-                            } else {
-                                Ok(policy)
-                            }
-                        }
-                        Err(WalletError::ContactExpired) => {
-                            Err(BatchRowError::RecipientPolicyExpired)
-                        }
-                        Err(WalletError::ContactConflicted) => {
-                            Err(BatchRowError::RecipientPolicyConflicted)
-                        }
-                        Err(WalletError::ContactUnavailable) => {
-                            Err(BatchRowError::RecipientPolicyUnavailable)
-                        }
-                        Err(WalletError::RecoveryGuarded | WalletError::Request) => {
-                            Err(BatchRowError::RecipientUnaccepted)
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    entry.insert(outcome);
-                }
-                match &policies[&root] {
-                    Ok(policy) => Some(policy),
-                    Err(error) => {
-                        errors.push(*error);
-                        None
-                    }
-                }
-            } else {
-                errors.push(BatchRowError::InvalidRecipientId);
-                None
-            };
-            let denomination = match asset {
-                Some(asset) => match self.denomination(asset) {
-                    Ok(value) => Some(value),
-                    Err(_) => {
-                        errors.push(BatchRowError::AssetUnavailable);
-                        None
-                    }
-                },
-                None => {
-                    errors.push(BatchRowError::InvalidAssetId);
-                    None
-                }
-            };
-            let amount = if input.amount.is_empty() {
-                errors.push(BatchRowError::AmountRequired);
-                None
-            } else if denomination.is_none() {
-                // Without authenticated precision validate only what can be
-                // decided independently. No atoms from this probe are kept.
-                if Precision::new(cec_nam::supply::MAX_PRECISION)
-                    .and_then(|precision| precision.parse_note(&input.amount))
-                    .is_err_and(|error| !matches!(error, crate::native_amounts::AmountError::Range))
-                    || input.amount.bytes().all(|b| matches!(b, b'0' | b'.'))
-                {
-                    errors.push(BatchRowError::InvalidAmount);
-                }
-                None
-            } else {
-                denomination.as_ref().and_then(|denomination| {
-                    denomination
-                        .parse_note(&input.amount)
-                        .map_err(|_| {
-                            errors.push(BatchRowError::InvalidAmount);
-                        })
-                        .ok()
-                })
-            };
-            if root.zip(asset).is_some_and(|key| counts[&key] > 1) {
-                errors.push(BatchRowError::DuplicateRecipientAsset);
-            }
-            if let (Some(policy), Some(denomination), Some(amount)) = (policy, denomination, amount)
-            {
-                resolved.push((policy.root(), denomination, amount));
-            }
-            views.push(BatchRowView {
-                source_row,
-                input,
-                errors,
-            });
-        }
-        let (summary, fields) =
-            if !resolved.is_empty() && views.iter().all(|row| row.errors.is_empty()) {
-                let (summary, rows) = self.summarize(&resolved, &policies, terms.selected_fee)?;
-                let fields = DraftFields {
-                    rows,
-                    memo: terms.memo.clone(),
-                    private_note: terms.private_note.clone(),
-                    request_id: None,
-                    fee: terms.selected_fee.unwrap_or_default(),
-                };
-                (Some(summary), Some(fields))
-            } else {
-                (None, None)
-            };
-        let added_audience = match (existing, &summary) {
-            (Some(draft), Some(summary))
-                if !draft.fields.memo.is_empty() && !terms.memo.is_empty() =>
-            {
-                summary
-                    .recipients
-                    .iter()
-                    .filter_map(|r| {
-                        (!draft
-                            .fields
-                            .rows
-                            .iter()
-                            .any(|row| exact_id(&row.payment.root_hex) == Some(r.root)))
-                        .then_some(r.root)
-                    })
-                    .collect()
-            }
-            _ => Vec::new(),
-        };
-        let fits_draft_storage = match &fields {
-            Some(fields) => encode(fields)?.len() <= MAX_DRAFT_BYTES,
-            None => false,
-        };
-        let valid_until = policies
-            .values()
-            .filter_map(|p| p.as_ref().ok())
-            .map(|p| p.valid_until())
-            .min();
-        let exact_input: Vec<_> = views
-            .iter()
-            .map(|row| {
-                (
-                    row.source_row,
-                    &row.input.recipient_root,
-                    &row.input.asset_id,
-                    &row.input.amount,
-                )
-            })
-            .collect();
-        let proposal_digest = hash(&encode(&exact_input)?);
-        let data = BatchPreviewData {
-            rows: views,
+        let mut preview = preview_rows(
+            existing,
+            rows,
             terms,
-            summary,
-            added_audience,
-            fits_draft_storage,
-            existing: existing.map(|d| BatchDraftRevision {
-                id: d.id,
-                revision: d.revision,
-            }),
-        };
-        let (import, template) = match origin {
-            PreviewOrigin::Editor => (None, None),
-            PreviewOrigin::Import(digest) => (Some(digest), None),
-            PreviewOrigin::Template(source) => (
-                None,
-                Some(TemplateSource {
-                    records: source.records,
-                    id: source.id,
-                    revision: source.revision,
-                }),
-            ),
-        };
+            |asset| self.denomination(asset).map(|value| value.precision()),
+            |root| {
+                let policy = match reader.batch_receiving(root, time) {
+                    Ok(policy) => policy,
+                    Err(WalletError::ContactExpired) => {
+                        return Ok(Err(BatchRowError::RecipientPolicyExpired));
+                    }
+                    Err(WalletError::ContactConflicted) => {
+                        return Ok(Err(BatchRowError::RecipientPolicyConflicted));
+                    }
+                    Err(WalletError::ContactUnavailable) => {
+                        return Ok(Err(BatchRowError::RecipientPolicyUnavailable));
+                    }
+                    Err(WalletError::RecoveryGuarded | WalletError::Request) => {
+                        return Ok(Err(BatchRowError::RecipientUnaccepted));
+                    }
+                    Err(error) => return Err(error),
+                };
+                if existing.is_some_and(|prior| {
+                    prior.fields.rows.iter().any(|row| {
+                        row.payment.root_hex == hex::encode(root)
+                            && row.input != policy.signed_bundle()
+                    })
+                }) {
+                    return Ok(Err(BatchRowError::ReceivingSelectionChanged));
+                }
+                Ok(Ok(EditorRecipient {
+                    policy,
+                    original: None,
+                }))
+            },
+            Some(&self.descriptor),
+            self.id,
+            self.account_digest,
+        )?;
+        match origin {
+            PreviewOrigin::Editor => (),
+            PreviewOrigin::Import(digest) => preview.import = Some(digest),
+            PreviewOrigin::Template(source) => preview.template = Some(source),
+        }
         self.check_reader(network, reader)?;
         self.publish_current(network, || {
-            check_expiry(reader, valid_until)?;
-            Ok(BatchPreview {
-                editor: self.id,
-                account: self.account_digest,
-                data,
-                fields,
-                valid_until,
-                import,
-                proposal_digest,
-                template,
-            })
+            check_expiry(reader, preview.valid_until)?;
+            Ok(preview)
         })?
     }
+}
 
-    fn summarize(
-        &self,
-        resolved: &[(Id, Denomination, u64)],
-        policies: &BTreeMap<Id, std::result::Result<CheckedReceivingPolicy, BatchRowError>>,
-        fee: Option<u64>,
-    ) -> Result<(BatchSummary, Vec<DraftRow>)> {
-        let mut groups = BTreeMap::new();
-        let mut totals = BTreeMap::new();
-        for (root, denomination, amount) in resolved {
-            let policy = policies[root].as_ref().map_err(refused)?;
-            let (group, rows) = groups.entry(*root).or_insert_with(|| {
-                (
-                    BatchRecipientView {
-                        root: *root,
-                        destination: policy.destination(),
-                        bundle: policy.bundle_id(),
-                        policy: policy.policy_commitment(),
-                        legs: Vec::new(),
-                    },
-                    Vec::new(),
-                )
-            });
-            let asset = denomination.asset();
-            group.legs.push(BatchLegView {
-                asset,
-                amount: denomination.project(atoms(u128::from(*amount))),
-            });
-            rows.push(DraftRow {
-                input: policy.signed_bundle().to_vec(),
-                payment: PaymentLeg {
-                    root_hex: hex::encode(root),
-                    asset_hex: hex::encode(asset),
-                    amount: *amount,
-                },
-            });
-            let (_, total) = totals.entry(asset).or_insert((denomination, 0u128));
-            *total = total
-                .checked_add(u128::from(*amount))
-                .ok_or(WalletError::Arithmetic)?;
-        }
-        let principal = totals.get(&NATIVE).map_or(0, |(_, amount)| *amount);
-        let cec_funding = fee
-            .map(|fee| {
-                principal
-                    .checked_add(u128::from(fee))
-                    .map(atoms)
-                    .ok_or(WalletError::Arithmetic)
-            })
-            .transpose()?;
-        let input_bound = cec_nam::note::INPUTS;
-        let output_bound = cec_nam::note::OUTPUTS;
-        let minimum_assets =
-            totals.len() + usize::from(fee.is_some_and(|fee| fee > 0) && principal == 0);
-        let capacity = if resolved.len() > output_bound {
-            BatchCapacity::ExceedsOutputBound
-        } else if minimum_assets > input_bound {
-            BatchCapacity::ExceedsInputAssetBound
-        } else if !cec_ledger::fee_market::conservative_transfer_resources(&self.descriptor)
-            .is_ok_and(|bound| {
-                self.descriptor
-                    .resource_policy()
-                    .check_capacity(bound)
-                    .is_ok()
-            })
-        {
-            BatchCapacity::ResourceBoundUnestablished
-        } else {
-            BatchCapacity::RequiresInputPlanning
-        };
-        let (recipients, grouped_rows): (Vec<_>, Vec<_>) = groups.into_values().unzip();
-        Ok((
-            BatchSummary {
-                recipient_count: recipients.len(),
-                leg_count: resolved.len(),
-                recipients,
-                asset_totals: totals
-                    .into_iter()
-                    .map(|(asset, (d, amount))| BatchAssetTotal {
-                        asset,
-                        amount: d.project(atoms(amount)),
-                    })
-                    .collect(),
-                cec_principal: atoms(principal),
-                selected_fee: fee.map(|fee| atoms(u128::from(fee))),
-                cec_funding,
-                transaction_count: None,
-                capacity,
-                proof_input_bound: input_bound,
-                proof_output_bound: output_bound,
-            },
-            grouped_rows.into_iter().flatten().collect(),
-        ))
+#[allow(clippy::too_many_arguments)]
+fn preview_rows<'a>(
+    existing: Option<&Draft>,
+    rows: Rows,
+    terms: BatchTerms,
+    denomination: impl Fn(Id) -> Result<Precision>,
+    mut recipient: impl FnMut(Id) -> Result<EditorRecipientResult>,
+    descriptor: Option<&NetworkDescriptor>,
+    editor: Id,
+    account: Id,
+) -> Result<BatchPreview<'a>> {
+    if rows.len() > MAX_BATCH_ROWS || terms.private_note.len() > 4096 {
+        return Err(WalletError::Limit);
     }
+    require(memo_valid(&terms.memo))?;
+    let mut policies = BTreeMap::new();
+    let mut counts = BTreeMap::new();
+    for (_, row) in &rows {
+        if let (Some(root), Some(asset)) = (exact_id(&row.recipient_root), exact_id(&row.asset_id))
+        {
+            *counts.entry((root, asset)).or_insert(0) += 1;
+        }
+    }
+    let mut resolved = Vec::with_capacity(rows.len());
+    let mut views = Vec::with_capacity(rows.len());
+    for (source_row, input) in rows {
+        let mut errors = Vec::new();
+        let root = exact_recipient(&input.recipient_root);
+        let asset = exact_id(&input.asset_id);
+        let policy = if let Some(root) = root {
+            if let std::collections::btree_map::Entry::Vacant(entry) = policies.entry(root) {
+                let outcome = recipient(root)?;
+                entry.insert(outcome);
+            }
+            match &policies[&root] {
+                Ok(policy) => Some(policy),
+                Err(error) => {
+                    errors.push(*error);
+                    None
+                }
+            }
+        } else {
+            errors.push(BatchRowError::InvalidRecipientId);
+            None
+        };
+        let denomination = match asset {
+            Some(asset) => match denomination(asset) {
+                Ok(value) => Some(value),
+                Err(_) => {
+                    errors.push(BatchRowError::AssetUnavailable);
+                    None
+                }
+            },
+            None => {
+                errors.push(BatchRowError::InvalidAssetId);
+                None
+            }
+        };
+        let amount = if input.amount.is_empty() {
+            errors.push(BatchRowError::AmountRequired);
+            None
+        } else if denomination.is_none() {
+            // Without authenticated precision validate only what can be
+            // decided independently. No atoms from this probe are kept.
+            if Precision::new(cec_nam::supply::MAX_PRECISION)
+                .and_then(|precision| precision.parse_note(&input.amount))
+                .is_err_and(|error| !matches!(error, crate::native_amounts::AmountError::Range))
+                || input.amount.bytes().all(|b| matches!(b, b'0' | b'.'))
+            {
+                errors.push(BatchRowError::InvalidAmount);
+            }
+            None
+        } else {
+            denomination.as_ref().and_then(|denomination| {
+                denomination
+                    .parse_note(&input.amount)
+                    .map_err(|_| {
+                        errors.push(BatchRowError::InvalidAmount);
+                    })
+                    .ok()
+            })
+        };
+        if root.zip(asset).is_some_and(|key| counts[&key] > 1) {
+            errors.push(BatchRowError::DuplicateRecipientAsset);
+        }
+        if let (Some(policy), Some(asset), Some(precision), Some(amount)) =
+            (policy, asset, denomination, amount)
+        {
+            resolved.push((policy.policy.root(), asset, precision, amount));
+        }
+        views.push(BatchRowView {
+            source_row,
+            input,
+            errors,
+        });
+    }
+    let (summary, fields, receiving_inputs) =
+        if !resolved.is_empty() && views.iter().all(|row| row.errors.is_empty()) {
+            let valid = summarize(&resolved, &policies, &terms, descriptor)?;
+            (
+                Some(valid.summary),
+                Some(valid.fields),
+                valid.receiving_inputs,
+            )
+        } else {
+            (None, None, None)
+        };
+    let added_audience = match (existing, &summary) {
+        (Some(draft), Some(summary)) if !draft.fields.memo.is_empty() && !terms.memo.is_empty() => {
+            summary
+                .recipients
+                .iter()
+                .filter_map(|r| {
+                    (!draft
+                        .fields
+                        .rows
+                        .iter()
+                        .any(|row| exact_id(&row.payment.root_hex) == Some(r.root)))
+                    .then_some(r.root)
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    let fits_draft_storage = match &fields {
+        Some(fields) => batch_draft_storage_fits(fields, receiving_inputs.as_deref())?,
+        None => false,
+    };
+    let valid_until = policies
+        .values()
+        .filter_map(|p| p.as_ref().ok())
+        .map(|p| p.policy.valid_until())
+        .min();
+    let exact_input: Vec<_> = views
+        .iter()
+        .map(|row| {
+            (
+                row.source_row,
+                &row.input.recipient_root,
+                &row.input.asset_id,
+                &row.input.amount,
+            )
+        })
+        .collect();
+    let proposal_digest = hash(&encode(&exact_input)?);
+    let data = BatchPreviewData {
+        rows: views,
+        terms,
+        summary,
+        added_audience,
+        fits_draft_storage,
+        existing: existing.map(|d| BatchDraftRevision {
+            id: d.id,
+            revision: d.revision,
+        }),
+    };
+    Ok(BatchPreview {
+        editor,
+        account,
+        displayed: Cell::new(false),
+        data,
+        fields,
+        receiving_inputs,
+        valid_until,
+        import: None,
+        proposal_digest,
+        template: None,
+    })
+}
 
+pub(super) fn batch_draft_storage_fits(
+    fields: &DraftFields,
+    receiving_inputs: Option<&[ReceivingDraftInput]>,
+) -> Result<bool> {
+    let length = if let Some(inputs) = receiving_inputs.filter(|inputs| inputs.len() > 1) {
+        encode(&(fields, inputs))?.len()
+    } else {
+        encode(fields)?.len()
+    };
+    Ok(length <= MAX_DRAFT_BYTES)
+}
+
+fn summarize(
+    resolved: &[(Id, Id, Precision, u64)],
+    policies: &BTreeMap<Id, EditorRecipientResult>,
+    terms: &BatchTerms,
+    descriptor: Option<&NetworkDescriptor>,
+) -> Result<ResolvedBatch> {
+    let fee = terms.selected_fee;
+    let mut groups = BTreeMap::new();
+    let mut totals = BTreeMap::new();
+    let mut ordered_rows = Vec::new();
+    let mut receiving_inputs = Vec::new();
+    for (root, asset, precision, amount) in resolved {
+        let recipient = policies[root].as_ref().map_err(refused)?;
+        let policy = &recipient.policy;
+        let (group, rows) = groups.entry(*root).or_insert_with(|| {
+            (
+                BatchRecipientView {
+                    root: *root,
+                    destination: policy.destination(),
+                    bundle: policy.bundle_id(),
+                    policy: policy.policy_commitment(),
+                    legs: Vec::new(),
+                },
+                Vec::new(),
+            )
+        });
+        group.legs.push(BatchLegView {
+            asset: *asset,
+            amount: precision.project(*asset, atoms(u128::from(*amount))),
+        });
+        let row = DraftRow {
+            input: recipient.exact_bytes().to_vec(),
+            payment: PaymentLeg {
+                root_hex: hex::encode(root),
+                asset_hex: hex::encode(asset),
+                amount: *amount,
+            },
+        };
+        if let Some((_, expected)) = recipient.original.as_ref() {
+            ordered_rows.push(row);
+            receiving_inputs.push(*expected);
+        } else {
+            rows.push(row);
+        }
+        let (_, total) = totals.entry(*asset).or_insert((*precision, 0u128));
+        *total = total
+            .checked_add(u128::from(*amount))
+            .ok_or(WalletError::Arithmetic)?;
+    }
+    let principal = totals.get(&NATIVE).map_or(0, |(_, amount)| *amount);
+    let cec_funding = fee
+        .map(|fee| {
+            principal
+                .checked_add(u128::from(fee))
+                .map(atoms)
+                .ok_or(WalletError::Arithmetic)
+        })
+        .transpose()?;
+    let input_bound = cec_nam::note::INPUTS;
+    let output_bound = cec_nam::note::OUTPUTS;
+    let minimum_assets =
+        totals.len() + usize::from(fee.is_some_and(|fee| fee > 0) && principal == 0);
+    let capacity = if resolved.len() > output_bound {
+        BatchCapacity::ExceedsOutputBound
+    } else if minimum_assets > input_bound {
+        BatchCapacity::ExceedsInputAssetBound
+    } else if !descriptor.is_some_and(|descriptor| {
+        cec_ledger::fee_market::conservative_transfer_resources(descriptor)
+            .is_ok_and(|bound| descriptor.resource_policy().check_capacity(bound).is_ok())
+    }) {
+        BatchCapacity::ResourceBoundUnestablished
+    } else {
+        BatchCapacity::RequiresInputPlanning
+    };
+    let (recipients, grouped_rows): (Vec<_>, Vec<_>) = groups.into_values().unzip();
+    let receiving_inputs = (!receiving_inputs.is_empty()).then_some(receiving_inputs);
+    let rows = if receiving_inputs.is_some() {
+        require(ordered_rows.len() == resolved.len())?;
+        ordered_rows
+    } else {
+        grouped_rows.into_iter().flatten().collect()
+    };
+    Ok(ResolvedBatch {
+        summary: BatchSummary {
+            recipient_count: recipients.len(),
+            leg_count: resolved.len(),
+            recipients,
+            asset_totals: totals
+                .into_iter()
+                .map(|(asset, (d, amount))| BatchAssetTotal {
+                    asset,
+                    amount: d.project(asset, atoms(amount)),
+                })
+                .collect(),
+            cec_principal: atoms(principal),
+            selected_fee: fee.map(|fee| atoms(u128::from(fee))),
+            cec_funding,
+            transaction_count: None,
+            capacity,
+            proof_input_bound: input_bound,
+            proof_output_bound: output_bound,
+        },
+        fields: DraftFields {
+            rows,
+            memo: terms.memo.clone(),
+            private_note: terms.private_note.clone(),
+            request_id: None,
+            fee: terms.selected_fee.unwrap_or_default(),
+        },
+        receiving_inputs,
+    })
+}
+
+impl BatchEditor<'_> {
     /// The callback renders/copies DATA only; it cannot call any native owner.
     pub fn publish<T>(
         &self,
@@ -924,23 +995,7 @@ impl BatchEditor<'_> {
         if !preview.data.added_audience.is_empty() && !accepted {
             return Err(WalletError::Request);
         }
-        let (id, parent, revision) = match (choice, preview.data.existing) {
-            (ShareDraftChoice::Create { revision }, None) => (
-                hash(&[b"CEC-S10-DRAFT-v1\0".as_slice(), &self.account_digest].concat()),
-                None,
-                revision,
-            ),
-            (
-                ShareDraftChoice::Replace {
-                    id,
-                    parent,
-                    revision,
-                },
-                Some(existing),
-            ) if id == existing.id && parent == existing.revision => (id, Some(parent), revision),
-            _ => return Err(WalletError::RecoveryGuarded),
-        };
-        require(id != [0; 32] && revision != [0; 32] && parent != Some(revision))?;
+        let (id, parent, revision) = draft_revision(preview, choice, self.account_digest)?;
         let fields = preview.fields.clone().ok_or(WalletError::Request)?;
         if !preview.data.fits_draft_storage {
             return Err(WalletError::Limit);
@@ -956,6 +1011,7 @@ impl BatchEditor<'_> {
             fixed_request_input: None,
             batch: Some(BatchDraft {
                 fee_selected: preview.data.terms.selected_fee.is_some(),
+                receiving_inputs: None,
             }),
         };
         let template = preview.template.as_ref().map(|t| (t.id, t.revision));
@@ -969,6 +1025,661 @@ impl BatchEditor<'_> {
         ))?);
         Ok((next, intent))
     }
+}
+
+/// An asset denomination read from the current managed wallet's registry cut.
+#[derive(Clone, Copy)]
+pub struct BatchEditorAsset {
+    pub asset: Id,
+    pub precision: u8,
+    pub held: bool,
+}
+
+#[derive(Clone)]
+struct ManagedBatchSource {
+    runtime: Id,
+    keyring: PathBuf,
+    head: Id,
+    chain_epoch: u64,
+    asset_cut: crate::ordinary_balances::OrdinaryBalanceCut,
+    nam_context: Id,
+    checkpoint: crate::pndr_api::FeeCut,
+}
+
+/// The ordinary managed owner supplies the accepted policies and registry.
+/// This editor does not acquire a second wallet writer or request a quote.
+pub struct ManagedBatchEditor<'a> {
+    wallet: &'a NativeWallet,
+    account: &'a AccountRoute,
+    client: &'a RuntimeClient,
+    token: ViewToken,
+    account_digest: Id,
+    id: Id,
+    generation: u64,
+    source: ManagedBatchSource,
+    assets: Vec<BatchEditorAsset>,
+}
+
+/// An opaque local draft CAS. No consumer can forge the saved package or
+/// transfer this prepared mutation to a different selection or editor.
+pub struct PreparedBatchDraftEdit {
+    token: ViewToken,
+    generation: u64,
+    source: ManagedBatchSource,
+    receipt: DraftMutation,
+    next: Draft,
+    valid_until: u64,
+    added_audience: bool,
+}
+
+impl PreparedBatchDraftEdit {
+    pub fn receipt(&self) -> DraftMutation {
+        self.receipt
+    }
+}
+
+impl ManagedBatchSource {
+    fn check_cut(&self, wallet: &NativeWallet) -> Result<()> {
+        require(wallet.authority.chain_epoch().map_err(refused)? == self.chain_epoch)?;
+        wallet
+            .authority
+            .chain_trust()
+            .map_err(refused)?
+            .ok_or(WalletError::RecoveryGuarded)?
+            .check_presentation_balance_cut(&self.asset_cut, self.nam_context, &self.checkpoint)
+            .map_err(refused)
+    }
+
+    fn lease(&self) -> Result<File> {
+        cec_abci::joint_head::lease_retained_publication(&self.keyring, self.head).map_err(refused)
+    }
+}
+
+impl NativeNetwork {
+    pub fn begin_managed_batch_editor<'a>(
+        &mut self,
+        wallet: &'a NativeWallet,
+        session: &Session,
+        account: &'a AccountRoute,
+        client: &'a RuntimeClient,
+    ) -> Result<ManagedBatchEditor<'a>> {
+        let (token, account_digest, wallet_id, context) =
+            self.ordinary_balance_binding(wallet, session, account)?;
+        self.draft_scope(&token, account)?;
+        require(!self.state.hide_amounts)?;
+        let existing = self.managed_batch_existing(account)?;
+        let mut followed: Vec<_> = existing
+            .into_iter()
+            .flat_map(|draft| &draft.fields.rows)
+            .filter_map(|row| exact_id(&row.payment.asset_hex))
+            .filter(|asset| *asset != NATIVE)
+            .collect();
+        followed.sort_unstable();
+        followed.dedup();
+        let selection = crate::assets::AssetReadSelection {
+            followed,
+            detail: None,
+            issuer_request: None,
+        };
+        wallet.check_managed_client(session, client)?;
+        wallet.current_chain_observation(session).map_err(refused)?;
+        let keyring = wallet.selected(session)?.financial_keyring();
+        let head = cec_abci::joint_head::retained_selection_identity(&keyring).map_err(refused)?;
+        let chain_epoch = wallet.authority.chain_epoch().map_err(refused)?;
+        let assets = client.assets(selection.clone()).map_err(refused)?;
+        let cut = &assets.balances.cut;
+        require(
+            assets.valid_for(&selection)
+                && assets.balances.wallet_id == wallet_id
+                && cut.network == context.network
+                && cut.config == context.configuration
+                && cut.profile == context.profile
+                && cut.genesis == context.genesis,
+        )?;
+        wallet.check_managed_client(session, client)?;
+        let source = ManagedBatchSource {
+            runtime: client.managed_identity().map_err(refused)?,
+            keyring,
+            head,
+            chain_epoch,
+            asset_cut: assets.balances.cut,
+            nam_context: assets.nam_context,
+            checkpoint: assets
+                .owner_checkpoint
+                .ok_or(WalletError::RecoveryGuarded)?,
+        };
+        source.check_cut(wallet)?;
+        let assets = assets
+            .rows
+            .into_iter()
+            .filter_map(|row| {
+                Some(BatchEditorAsset {
+                    asset: row.asset,
+                    precision: row.facts.precision()?,
+                    held: row.held,
+                })
+            })
+            .collect();
+        self.publish_selected(&token, || source.lease().map(drop))??;
+        self.batch_generation = self
+            .batch_generation
+            .checked_add(1)
+            .ok_or(WalletError::Limit)?;
+        Ok(ManagedBatchEditor {
+            wallet,
+            account,
+            client,
+            token,
+            account_digest,
+            id: random()?,
+            generation: self.batch_generation,
+            source,
+            assets,
+        })
+    }
+
+    fn managed_batch_existing(&self, account: &AccountRoute) -> Result<Option<&Draft>> {
+        let draft = self
+            .state
+            .drafts
+            .iter()
+            .find(|draft| draft.account.same_source(&account.identity));
+        if let Some(draft) = draft {
+            require(
+                draft.account == account.identity
+                    && is_managed_editor_draft(draft)
+                    && !self
+                        .state
+                        .app_drafts
+                        .iter()
+                        .any(|receipt| receipt.id == draft.id),
+            )?;
+        }
+        Ok(draft)
+    }
+
+    /// Recover protected expectations even when a saved policy expired.
+    /// The host must keep the returned DATA inside the native workspace guard.
+    pub fn managed_batch_recipient_inputs(
+        &self,
+        token: &ViewToken,
+        account: &AccountRoute,
+        draft: &DraftView,
+    ) -> Result<Vec<ReceivingDraftInput>> {
+        self.draft_scope(token, account)?;
+        self.publish_selected(token, || {
+            let current = self
+                .managed_batch_existing(account)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            require(
+                matches!(draft.format, DraftFormat::ManagedBatch)
+                    && current.id == draft.id
+                    && current.revision == draft.revision
+                    && current.fields == draft.fields,
+            )?;
+            Ok(current
+                .batch_receiving_inputs()
+                .ok_or(WalletError::RecoveryGuarded)?
+                .to_vec())
+        })?
+    }
+
+    /// Build exact borrowed inputs for the financial route, including
+    /// independently captured destination and delivery generation per leg.
+    pub fn managed_batch_inputs<'d>(
+        &self,
+        token: &ViewToken,
+        account: &AccountRoute,
+        draft: &'d DraftView,
+    ) -> Result<Vec<SignedInput<'d>>> {
+        self.managed_batch_recipient_inputs(token, account, draft)?
+            .iter()
+            .zip(&draft.fields.rows)
+            .map(|(expected, row)| {
+                input::ReceivingEnvelopeInput::new(
+                    &row.input,
+                    &row.payment.root_hex,
+                    account.context(),
+                    expected.destination,
+                    expected.delivery_generation,
+                )
+                .map(SignedInput::ReceivingEnvelope)
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_managed_batch_draft(
+        &mut self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        client: &RuntimeClient,
+        prepared: PreparedBatchDraftEdit,
+        accept_added_audience: bool,
+        permit_write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let PreparedBatchDraftEdit {
+            token,
+            generation,
+            source,
+            receipt,
+            next,
+            valid_until,
+            added_audience,
+        } = prepared;
+        self.draft_scope(&token, account)?;
+        require(
+            account.digest()? == receipt.source
+                && next.account == account.identity
+                && !self.state.hide_amounts
+                && generation == self.batch_generation
+                && (!added_audience || accept_added_audience),
+        )?;
+        wallet.check_managed_client(session, client)?;
+        require(client.managed_identity().map_err(refused)? == source.runtime)?;
+        source.check_cut(wallet)?;
+        let existing = self.managed_batch_existing(account)?;
+        require(managed_draft_successor(existing, &next))?;
+        let handoff = existing
+            .map(|old| send_handoff::ReceivingSendRoute::for_draft(account, old))
+            .transpose()?
+            .flatten();
+        if let Some(route) = &handoff {
+            route.require_absent()?;
+        }
+        let mut state = self.state.clone();
+        if let Some(old) = existing {
+            if old.batch.is_some() {
+                self.require_batch_unhanded(account, old.id, old.revision)?;
+            }
+            let index = state
+                .drafts
+                .iter()
+                .position(|entry| entry.id == old.id)
+                .ok_or(WalletError::RecoveryGuarded)?;
+            state.drafts[index] = next;
+        } else {
+            require(!state.app_drafts.iter().any(|receipt| receipt.id == next.id))?;
+            state.drafts.push(next);
+        }
+        self.commit_checked_draft(
+            receipt.operation,
+            receipt.intent,
+            state,
+            || {
+                permit_write()?;
+                require(wallet.authority.chain_epoch().map_err(refused)? == source.chain_epoch)?;
+                let lease = source.lease()?;
+                check_managed_batch_expiry(valid_until)?;
+                Ok(lease)
+            },
+            handoff,
+            None,
+        )
+    }
+
+    pub(super) fn managed_batch_draft_intent(next: &Draft) -> Result<Id> {
+        Ok(hash(&encode(&("managed-batch-draft-edit-v1", next))?))
+    }
+}
+
+impl ManagedBatchEditor<'_> {
+    pub fn assets(&self) -> &[BatchEditorAsset] {
+        &self.assets
+    }
+
+    pub fn precision(&self, asset: Id) -> Result<u8> {
+        self.assets
+            .iter()
+            .find(|row| row.asset == asset)
+            .map(|row| row.precision)
+            .ok_or(WalletError::Request)
+    }
+
+    fn check(&self, network: &NativeNetwork) -> Result<()> {
+        network.draft_scope(&self.token, self.account)?;
+        self.client.check_live().map_err(refused)?;
+        require(
+            !network.state.hide_amounts
+                && network.batch_generation == self.generation
+                && self.wallet.authority.chain_epoch().map_err(refused)? == self.source.chain_epoch,
+        )
+    }
+
+    pub fn reopen(&self, network: &NativeNetwork) -> Result<Option<BatchPreview<'static>>> {
+        self.check(network)?;
+        let Some(draft) = network.managed_batch_existing(self.account)? else {
+            return Ok(None);
+        };
+        let rows: Vec<_> = draft
+            .fields
+            .rows
+            .iter()
+            .map(|row| {
+                let atoms = atoms(u128::from(row.payment.amount));
+                let amount = exact_id(&row.payment.asset_hex)
+                    .and_then(|asset| self.precision(asset).ok())
+                    .and_then(|precision| Precision::new(precision).ok())
+                    .map_or_else(
+                        || atoms.to_string(),
+                        |precision| precision.format(atoms).copy,
+                    );
+                BatchRowInput {
+                    recipient_root: row.payment.root_hex.clone(),
+                    asset_id: row.payment.asset_hex.clone(),
+                    amount,
+                }
+            })
+            .collect();
+        self.preview(
+            network,
+            &rows,
+            BatchTerms {
+                memo: draft.fields.memo.clone(),
+                private_note: draft.fields.private_note.clone(),
+                selected_fee: draft.selected_fee(),
+            },
+            &[],
+        )
+        .map(Some)
+    }
+
+    pub fn preview(
+        &self,
+        network: &NativeNetwork,
+        rows: &[BatchRowInput],
+        terms: BatchTerms,
+        recipients: &[&VerifiedShareProposal],
+    ) -> Result<BatchPreview<'static>> {
+        self.check(network)?;
+        let existing = network.managed_batch_existing(self.account)?;
+        let rows = editable_rows(rows)?;
+        require(recipients.len() <= MAX_BATCH_ROWS)?;
+        let now = managed_batch_now()?;
+        let mut offered = BTreeMap::new();
+        for proposal in recipients {
+            let root = proposal.receiving().root();
+            if rows
+                .iter()
+                .any(|(_, row)| exact_id(&row.recipient_root) == Some(root))
+            {
+                require(offered.insert(root, *proposal).is_none())?;
+            }
+        }
+        let preview = preview_rows(
+            existing,
+            rows,
+            terms,
+            |asset| Precision::new(self.precision(asset)?).map_err(refused),
+            |root| {
+                let retained;
+                let proposal = if let Some(proposal) = offered.get(&root) {
+                    *proposal
+                } else if let Some((row, expected)) = saved_recipient(existing, root) {
+                    let signed =
+                        SignedInput::ReceivingEnvelope(input::ReceivingEnvelopeInput::new(
+                            &row.input,
+                            &row.payment.root_hex,
+                            self.account.context(),
+                            expected.destination,
+                            expected.delivery_generation,
+                        )?);
+                    retained = match signed.verify_receiving_envelope(now) {
+                        Ok(proposal) => proposal,
+                        Err(_) => return Ok(Err(BatchRowError::RecipientPolicyUnavailable)),
+                    };
+                    &retained
+                } else {
+                    return Ok(Err(BatchRowError::RecipientUnaccepted));
+                };
+                self.resolve_recipient(proposal, now)
+            },
+            None,
+            self.id,
+            self.account_digest,
+        )?;
+        self.check(network)?;
+        network.publish_selected(&self.token, || {
+            let _lease = self.source.lease()?;
+            Ok(preview)
+        })?
+    }
+
+    fn resolve_recipient(
+        &self,
+        proposal: &VerifiedShareProposal,
+        now: u64,
+    ) -> Result<EditorRecipientResult> {
+        use crate::pndr_api::{ContactAcceptanceState, Response};
+        let receiving = proposal.receiving();
+        let context = receiving.context();
+        let account = self.account.context();
+        if proposal.fixed_request().is_some()
+            || receiving.generation() != 1
+            || context.network() != account.network
+            || context.config() != account.configuration
+            || context.profile() != account.profile
+            || context.genesis() != account.genesis
+        {
+            return Ok(Err(BatchRowError::RecipientPolicyUnavailable));
+        }
+        if proposal.ensure_current(now).is_err() {
+            return Ok(Err(BatchRowError::RecipientPolicyExpired));
+        }
+        let root_hex = hex::encode(receiving.root());
+        let response = self.client.contact_payment(Command::PreviewContact {
+            label: format!("Recipient {root_hex}"),
+            root_hex: root_hex.clone(),
+            history_b64: receiving
+                .records()
+                .iter()
+                .map(|record| cec_api::encode(record))
+                .collect(),
+        });
+        let Ok(Response::ContactPreview { review, acceptance }) = response else {
+            return Ok(Err(BatchRowError::RecipientPolicyUnavailable));
+        };
+        if review.root_hex != root_hex
+            || review.network_hex != hex::encode(account.network)
+            || review.config_hex != hex::encode(account.configuration)
+            || review.profile_hex != hex::encode(account.profile)
+            || review.genesis_hex != hex::encode(account.genesis)
+            || review.destination_hex != hex::encode(receiving.destination())
+            || review.bundle_id_hex != hex::encode(receiving.bundle_id())
+            || review.bundle_generation != receiving.generation()
+            || review.policy_commitment_hex != hex::encode(receiving.policy_commitment())
+            || review.delivery_generation != receiving.delivery_generation()
+            || review.issued_at != receiving.issued_at()
+            || review.valid_until != receiving.valid_until()
+            || review.history_id_hex
+                != hex::encode(crate::pndr_send_contact::contact_history_id(
+                    receiving.records(),
+                )?)
+        {
+            return Ok(Err(BatchRowError::ReceivingSelectionChanged));
+        }
+        if acceptance != ContactAcceptanceState::CurrentAccepted {
+            return Ok(Err(BatchRowError::RecipientUnaccepted));
+        }
+        Ok(Ok(EditorRecipient {
+            policy: receiving.checked_policy().clone(),
+            original: Some((
+                proposal.bytes().to_vec(),
+                ReceivingDraftInput {
+                    destination: receiving.destination(),
+                    delivery_generation: receiving.delivery_generation(),
+                },
+            )),
+        }))
+    }
+
+    pub fn publish<T>(
+        &self,
+        network: &NativeNetwork,
+        preview: &BatchPreview<'_>,
+        publish: impl FnOnce(&BatchPreviewData) -> T,
+    ) -> Result<T> {
+        self.check(network)?;
+        require(preview.editor == self.id)?;
+        network.publish_selected(&self.token, || {
+            let _lease = self.source.lease()?;
+            if let Some(until) = preview.valid_until {
+                check_managed_batch_expiry(until)?;
+            }
+            let result = publish(&preview.data);
+            preview.displayed.set(true);
+            Ok(result)
+        })?
+    }
+
+    pub fn prepare_save(
+        &self,
+        network: &NativeNetwork,
+        preview: &BatchPreview<'_>,
+        choice: ShareDraftChoice,
+    ) -> Result<PreparedBatchDraftEdit> {
+        self.check(network)?;
+        require(
+            preview.editor == self.id
+                && preview.account == self.account_digest
+                && preview.displayed.get(),
+        )?;
+        require(preview.data.fits_draft_storage)?;
+        let (id, parent, revision) = draft_revision(preview, choice, self.account_digest)?;
+        let fields = preview.fields.clone().ok_or(WalletError::Request)?;
+        let mut inputs = preview
+            .receiving_inputs
+            .clone()
+            .ok_or(WalletError::Request)?;
+        let (receiving_input, batch) = if inputs.len() == 1 {
+            require(preview.data.terms.selected_fee.is_none())?;
+            (inputs.pop(), None)
+        } else {
+            require(inputs.len() == fields.rows.len() && inputs.len() > 1)?;
+            (
+                None,
+                Some(BatchDraft {
+                    fee_selected: preview.data.terms.selected_fee.is_some(),
+                    receiving_inputs: Some(inputs),
+                }),
+            )
+        };
+        let next = Draft {
+            id,
+            revision,
+            parent,
+            account: self.account.identity.clone(),
+            fields,
+            batch,
+            repeat_payment: false,
+            receiving_input,
+            fixed_request_input: None,
+        };
+        let existing = network.managed_batch_existing(self.account)?;
+        require(managed_draft_successor(existing, &next))?;
+        let valid_until = preview.valid_until.ok_or(WalletError::Request)?;
+        check_managed_batch_expiry(valid_until)?;
+        let intent = NativeNetwork::managed_batch_draft_intent(&next)?;
+        Ok(PreparedBatchDraftEdit {
+            token: self.token.clone(),
+            generation: self.generation,
+            source: self.source.clone(),
+            receipt: DraftMutation {
+                operation: revision,
+                source: self.account_digest,
+                intent,
+            },
+            next,
+            valid_until,
+            added_audience: !preview.data.added_audience.is_empty(),
+        })
+    }
+}
+
+fn saved_recipient(existing: Option<&Draft>, root: Id) -> Option<(&DraftRow, ReceivingDraftInput)> {
+    let draft = existing?;
+    let root = hex::encode(root);
+    let index = draft
+        .fields
+        .rows
+        .iter()
+        .position(|row| row.payment.root_hex == root)?;
+    let input = draft
+        .receiving_input
+        .or_else(|| draft.batch_receiving_inputs()?.get(index).copied())?;
+    Some((&draft.fields.rows[index], input))
+}
+
+fn is_managed_editor_draft(draft: &Draft) -> bool {
+    draft.receiving_input.is_some() || draft.batch_receiving_inputs().is_some()
+}
+
+pub(super) fn managed_draft_successor(old: Option<&Draft>, next: &Draft) -> bool {
+    if !is_managed_editor_draft(next) {
+        return false;
+    }
+    match old {
+        None => next.parent.is_none() && next.batch_receiving_inputs().is_some(),
+        Some(old) => {
+            if !is_managed_editor_draft(old)
+                || old.id != next.id
+                || next.parent != Some(old.revision)
+                || old.account != next.account
+            {
+                return false;
+            }
+            match (old.receiving_input, next.batch_receiving_inputs()) {
+                (Some(first), Some(inputs)) => {
+                    inputs.first() == Some(&first)
+                        && old.fields.rows.first() == next.fields.rows.first()
+                        && old.fields.private_note == next.fields.private_note
+                        && (old.fields.memo == next.fields.memo || next.fields.memo.is_empty())
+                }
+                (Some(_), None) => false,
+                _ => true,
+            }
+        }
+    }
+}
+
+fn managed_batch_now() -> Result<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|time| time.as_secs())
+        .map_err(refused)
+}
+
+fn check_managed_batch_expiry(until: u64) -> Result<()> {
+    if managed_batch_now()? >= until {
+        return Err(WalletError::ContactExpired);
+    }
+    Ok(())
+}
+
+fn draft_revision(
+    preview: &BatchPreview<'_>,
+    choice: ShareDraftChoice,
+    account: Id,
+) -> Result<(Id, Option<Id>, Id)> {
+    let (id, parent, revision) = match (choice, preview.data.existing) {
+        (ShareDraftChoice::Create { revision }, None) => (
+            hash(&[b"CEC-S10-DRAFT-v1\0".as_slice(), &account].concat()),
+            None,
+            revision,
+        ),
+        (
+            ShareDraftChoice::Replace {
+                id,
+                parent,
+                revision,
+            },
+            Some(existing),
+        ) if id == existing.id && parent == existing.revision => (id, Some(parent), revision),
+        _ => return Err(WalletError::RecoveryGuarded),
+    };
+    require(id != [0; 32] && revision != [0; 32] && parent != Some(revision))?;
+    Ok((id, parent, revision))
 }
 
 fn editable_rows(rows: &[BatchRowInput]) -> Result<Rows> {

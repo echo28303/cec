@@ -433,6 +433,36 @@ independent of the proof shape. Working draft discard and the ordinary
 one-row S03 planning/review entry points retain their existing ownership.
 Multi-row drafts use the [S05 financial handoff](#s05--managed-batch-execution-and-guided-splits).
 
+### Managed Send editor
+
+A live host uses `begin_managed_batch_editor` with the existing selected
+managed client. The actor's authenticated Assets observation supplies CEC and
+held token denominations. The editor can also resolve the original asset of a
+saved leg when it is no longer held. The protected owner checks the exact
+accepted receiving history for each distinct recipient. This entry path
+accepts complete generation-1 receiving packages and retains the original
+envelopes with their independently checked destination and delivery generation.
+It uses the same bounded row validation and exact totals as the local editor,
+and keeps the caller's complete leg order in the saved revision.
+
+Publish the native preview before preparing the exact `Create` or `Replace`.
+The opaque prepared edit binds the recipient policies, asset observation,
+source account, draft parent and selector generation. The saved editor limit
+includes the envelopes, private text and receiving expectations. A stale
+owner head, changed lifecycle or privacy, expired policy, incompatible draft
+or fixed batch prevents a new write. Expansion retains the first leg and
+private note of the exact ordinary draft and requires absence of its exact
+single original under the protected CAS. Reducing an unapproved managed
+batch to one leg produces an ordinary receiving draft and returns fee choice
+to its normal Review. Fixed signed requests, Repeat and external-app drafts
+keep their own routes.
+
+Record the prepared operation receipt before submitting a guarded write.
+An authenticated reopen can finish publication of that exact pending
+draft-only candidate and query its receipt independently of any later head.
+The same protected snapshot blocks generic discard once a batch is fixed.
+The financial owner retains batch and child history after terminal disposition.
+
 ### Deliberate local CSV and TSV
 
 The trusted picker supplies an already opened regular local file to
@@ -496,6 +526,13 @@ existing review and original ID. `NativeDraftPaymentPlan::Batch` returns the
 opaque `NativeBatchPlan` for a multi-row draft. Batch legs carry fixed amounts.
 Signed fixed requests and Max use the ordinary single-Send route.
 
+For a managed complete receiving draft, `managed_batch_inputs` borrows the
+unchanged `CECSHARE` envelopes from the exact working revision. Planning checks
+each against the protected metadata and independently configured account
+context. This lane selects generation-1 signed receiving bundles and requires
+the editor's ordinary recipient message to be empty. The live planner still
+establishes current accepted policy, funding and service eligibility.
+
 ### Plan and choose the disposition
 
 `publish_batch_plan` revalidates the owner cut and publishes a
@@ -550,6 +587,12 @@ new plan and summary. Each child settles independently.
    `NativeApprovedSend`. Consume its `deliver_once` handle for the one
    permitted dispatch attempt.
 
+   Hosts with a revocable workspace use `approve_batch_part_guarded`. The
+   callback checks the current workspace immediately before native consent
+   and protected retention. Check workspace admission again before consuming
+   the release handle. Retirement before release leaves admitted retention
+   discoverable through the ordinary Activity owner.
+
 A fixed, never-approved part can use current fee and accepted receiving
 terms with the same stable child and assigned legs. Reopen the protected
 selection, supply current signed receiving inputs for the remaining legs, and
@@ -559,6 +602,11 @@ draft revision. If fixed membership is no longer feasible,
 `BatchPartReviewFailure::Unavailable` supplies the current reason and the
 unaltered assignment for the partial group. An approved or possibly retained child keeps
 its exact request and cannot acquire a replacement.
+
+For a managed complete receiving draft, resuming uses the protected exact
+envelopes and leaves the fixed assignment guarded if a remaining recipient's
+policy or signed input is no longer current. Earlier signed rows may be read
+historically without renewing their eligibility.
 
 ### Observe protected originals
 
@@ -571,6 +619,12 @@ custody credential. Use that ID with `open_saved` to reconcile the candidate. An
 request or route after association remains uncertain. Load existing records
 through their authenticated owner and preserve the association.
 
+The ordinary fresh-account opening path, `open_saved_recover_draft`, also
+recognizes an interrupted fix or association against the exact unchanged batch
+revision. It authenticates the independently selected account and full network
+context before adopting the existing protected candidate. It does not retain
+or dispatch a child from an association alone.
+
 `observe_batch` opens the protected group for the original source and draft
 revision, including when the working draft is absent. It uses the original
 route, exact request hash, and retained full Confirm to validate each child's
@@ -582,13 +636,28 @@ attempted Unknown, pending, conclusively refused, retired and verified. A
 refused Query leaves the attempted original unresolved. A recorded pre-forward
 refusal can establish that the one attempt did not reach its actor.
 
-Mark the group complete only when every assigned part has owner-verified finality and
-established initial protection. Keep that sender evidence distinct from
-recipient retrieval and spendability. After reauthenticating the same custody
+Use `working_draft_batch` as the exact local handoff guard even when the
+Activity roster is incomplete. A fixed group appears in logical Activity even
+before the first child has an associated request. `activity_batch_membership`
+resolves the owning draft identity from an authenticated group selection.
+
+Mark the group complete when every assigned part has current owner-verified
+signed confirmation, established initial protection, and collected fees at the
+same authenticated observation. Recipient retrieval and spendability remain
+independent evidence. After reauthenticating the same custody
 in a new process, reopen the original managed owner against its signed history
 and query the same originals. The observation path performs zero approval,
 Confirm, Continue, proof, reservation or submission operations. A later
 verified observation leaves the historical Unknown receipt intact.
+
+Explicit Finish captures `batch_finish_receipt` for the exact group, working
+revision and ordered retained request hashes. `finish_confirmed_batch_draft`
+reobserves those originals, requires complete finality and fee evidence, and
+removes only the matching editor revision under the final workspace guard and
+protected CAS. The group and children remain available through Activity. A
+lost response can be reconciled by the normal fresh-account open or exact
+receipt query. Replaying a completed Finish acknowledges the original without
+removing a successor draft.
 
 The implementation reuses the ordinary selector, native consent, original
 retention and one payment lane. The protected group stores disposition,

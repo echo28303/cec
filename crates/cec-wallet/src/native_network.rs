@@ -345,6 +345,7 @@ pub enum DraftFormat {
     Repeat,
     Request,
     Batch,
+    ManagedBatch,
     Other,
 }
 
@@ -364,8 +365,12 @@ impl Draft {
             })
     }
 
+    fn batch_receiving_inputs(&self) -> Option<&[ReceivingDraftInput]> {
+        self.batch.as_ref()?.receiving_inputs.as_deref()
+    }
+
     fn selected_fee(&self) -> Option<u64> {
-        self.batch.map_or_else(
+        self.batch.as_ref().map_or_else(
             // Old zero-fee DATA did not distinguish an explicit zero from
             // an unset field. Keep the bytes and leave that selection unknown.
             || (self.fields.fee != 0).then_some(self.fields.fee),
@@ -373,10 +378,12 @@ impl Draft {
         )
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BatchDraft {
     fee_selected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receiving_inputs: Option<Vec<ReceivingDraftInput>>,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -484,14 +491,29 @@ impl State {
                                     && input.envelope_digest
                                         == FixedRequestDraftInput::content_digest(&row.input))
                     })
-                    && encode(&d.fields)?.len() <= MAX_DRAFT_BYTES
-                    && match d.batch {
+                    && batch_editor::batch_draft_storage_fits(
+                        &d.fields,
+                        d.batch_receiving_inputs(),
+                    )?
+                    && match &d.batch {
                         None => d.fields.rows.len() <= input::MAX_INPUT_ROWS,
                         Some(batch) => {
                             !d.fields.rows.is_empty()
                                 && d.fields.rows.len() <= MAX_BATCH_ROWS
                                 && d.fields.request_id.is_none()
                                 && (batch.fee_selected || d.fields.fee == 0)
+                                && batch.receiving_inputs.as_ref().is_none_or(|expected| {
+                                    expected.len() > 1
+                                        && expected.len() == d.fields.rows.len()
+                                        && d.receiving_input.is_none()
+                                        && d.fields.rows.iter().zip(expected).all(|(row, input)| {
+                                            row.payment.valid()
+                                            && row.input.len()
+                                                <= crate::native_share::MAX_COMPLETE_RECEIVING_BYTES
+                                            && input.destination != [0; 32]
+                                            && input.delivery_generation != 0
+                                        })
+                                })
                         }
                     },
             )?;
@@ -919,6 +941,27 @@ impl NativeNetwork {
             return Err(uncertain());
         }
         let exact = if let Some((index, next)) = new {
+            let current_position = old
+                .as_ref()
+                .map_or(before.drafts.len(), |(index, _)| *index);
+            if next.revision == operation
+                && index == current_position
+                && !before
+                    .app_drafts
+                    .iter()
+                    .any(|receipt| receipt.id == next.id)
+                && batch_editor::managed_draft_successor(
+                    old.as_ref().map(|(_, draft)| draft),
+                    &next,
+                )
+                && Self::managed_batch_draft_intent(&next)? == intent
+            {
+                return Ok(DraftMutation {
+                    operation,
+                    source: account.digest()?,
+                    intent,
+                });
+            }
             let next_input = next.verified_input().ok_or_else(uncertain)?;
             let expected = match (&old, next_input) {
                 (None, VerifiedDraftInput::Receiving(_)) => {
@@ -950,7 +993,7 @@ impl NativeNetwork {
                 Some(next_input),
             )?
         } else if let Some((_, old)) = old {
-            if old.verified_input().is_none() {
+            if old.verified_input().is_none() && old.batch_receiving_inputs().is_none() {
                 return Err(uncertain());
             }
             if old.fixed_request_input.is_some() {
@@ -1796,7 +1839,12 @@ impl NativeNetwork {
             // Preserve the independently checked receiving expectations and
             // provenance when a different editor targets this working slot.
             require(old.receiving_input.is_some() == next.receiving_input.is_some())?;
-            require(old.fixed_request_input.is_none() && next.fixed_request_input.is_none())?;
+            require(
+                old.fixed_request_input.is_none()
+                    && next.fixed_request_input.is_none()
+                    && old.batch_receiving_inputs().is_none()
+                    && next.batch_receiving_inputs().is_none(),
+            )?;
             require(old.receiving_input.is_none() || handoff.is_some())?;
             *old = next;
         } else {
@@ -1865,6 +1913,8 @@ impl NativeNetwork {
                 DraftFormat::VerifiedFixedRequest(input)
             } else if d.fields.request_id.is_some() {
                 DraftFormat::Request
+            } else if d.batch_receiving_inputs().is_some() {
+                DraftFormat::ManagedBatch
             } else if d.batch.is_some() {
                 DraftFormat::Batch
             } else if let Some(input) = d.receiving_input {
@@ -1953,6 +2003,10 @@ impl NativeNetwork {
             .position(|d| d.id == id && d.account == account.identity)
             .ok_or(WalletError::RecoveryGuarded)?;
         require(state.drafts[index].revision == parent)?;
+        if state.drafts[index].batch.is_some() {
+            require(!resolved && !self.state.hide_amounts)?;
+            self.require_batch_unhanded(account, id, parent)?;
+        }
         let handoff = if resolved {
             None
         } else {
@@ -2129,7 +2183,7 @@ impl NativeNetwork {
                 .find(|d| d.id == id)
                 .is_some_and(|d| {
                     d.verified_input().is_none()
-                        && d.batch.is_none_or(|batch| batch.fee_selected)
+                        && d.batch.as_ref().is_none_or(|batch| batch.fee_selected)
                         && (!d.repeat_payment || d.selected_fee().is_some())
                 }),
         )?;

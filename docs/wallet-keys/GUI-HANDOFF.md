@@ -2079,6 +2079,30 @@ the same draft preview. See the native table and template contract in
 The [S05 backend contract](W16-W20-BACKEND.md#s05--managed-batch-execution-and-guided-splits)
 defines the native entry points and observation requirements.
 
+### Linux GUI S05 managed caller
+
+When the account already has a managed writer, obtain its editor with
+`begin_managed_batch_editor`. Publish verified rows and registry amounts in
+the active Send workspace. Keep original complete receiving envelopes in the
+protected draft, together with the independently supplied expectations.
+`managed_batch_inputs` supplies the checked inputs for financial planning.
+Capture the operation receipt before `save_managed_batch_draft`. If a reply
+is lost, query or reopen the same selected owner and revision.
+
+Use `approve_batch_part_guarded` to admit the displayed Review at the native
+write boundary. Separately admit delivery of its retained original. The
+protected working-revision lookup `working_draft_batch` guards edits even
+when the current Activity page has incomplete coverage. A selected Activity
+group can be resolved with `activity_batch_membership` and observed after the
+working slot has changed. Refresh the remaining part under the same fixed
+assignment and require its own current consent.
+
+On Finish, capture `batch_finish_receipt` and call
+`finish_confirmed_batch_draft` with the current workspace admission check.
+The owner authenticates membership, child request hashes, signed confirmation,
+initial protection and fee collection before the exact draft CAS. The group
+remains available for cold Activity readback.
+
 ## W16–W20 S08 integrated native Send caller
 
 From the protected unapproved draft, call `plan_draft_payment` with the

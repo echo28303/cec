@@ -117,6 +117,8 @@ pub struct NativeActivityDates {
 #[derive(Serialize)]
 pub struct NativeActivityRow {
     pub key: NativeActivityKey,
+    #[serde(skip)]
+    pub batch_id: Option<Id>,
     pub direction: NativeActivityDirection,
     pub kind: NativeLogicalActivityKind,
     pub status: NativeLogicalActivityStatus,
@@ -208,6 +210,13 @@ pub struct NativeActivitySplitDetail {
     pub parts: Vec<NativeActivitySplitPart>,
     /// Present only after collection and initial protection for every part.
     pub collected_fee_cec: Option<DisplayValue<Amount>>,
+}
+
+impl NativeActivitySplitDetail {
+    /// Internal owning group bound to the exact Activity detail publication.
+    pub fn batch_id(&self) -> Id {
+        self.batch_id
+    }
 }
 
 #[derive(Serialize)]
@@ -634,6 +643,7 @@ fn project_outgoing(
     Ok(NativeLogicalActivityDetail {
         row: NativeActivityRow {
             key: row_key(source.account, b"outgoing", &original),
+            batch_id: None,
             direction: NativeActivityDirection::Sent,
             kind,
             status,
@@ -931,9 +941,6 @@ impl NativeNetwork {
         }
         let batch_records = self.activity_batch_records(&scope.token, scope.source.account)?;
         for record in batch_records {
-            if record.parts.len() < 2 {
-                continue;
-            }
             let assignments = record
                 .parts
                 .iter()
@@ -943,9 +950,6 @@ impl NativeNetwork {
                     Ok((index, id, part.request_hash))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            if !assignments.iter().any(|(_, _, request)| request.is_some()) {
-                continue;
-            }
             let mut parts = Vec::new();
             for (index, id, request_hash) in assignments {
                 let owner_reference = originals.remove(&id);
@@ -1263,6 +1267,7 @@ fn unavailable_outgoing(
     Ok(NativeLogicalActivityDetail {
         row: NativeActivityRow {
             key: row_key(scope.source.account, b"unavailable", id.as_bytes()),
+            batch_id: None,
             direction: NativeActivityDirection::Sent,
             kind,
             status: NativeLogicalActivityStatus::Unavailable,
@@ -1310,6 +1315,7 @@ fn project_incoming(
     Ok(NativeLogicalActivityDetail {
         row: NativeActivityRow {
             key: row_key(scope.source.account, b"incoming", &id),
+            batch_id: None,
             direction: NativeActivityDirection::Received,
             kind: NativeLogicalActivityKind::Incoming,
             status: incoming_status(&view),
@@ -1393,8 +1399,13 @@ fn project_split(
     Ok(NativeLogicalActivityDetail {
         row: NativeActivityRow {
             key: row_key(scope.source.account, b"split", &id),
+            batch_id: Some(id),
             direction: NativeActivityDirection::Sent,
-            kind: NativeLogicalActivityKind::SplitPayment,
+            kind: if parts.len() == 1 {
+                NativeLogicalActivityKind::Payment
+            } else {
+                NativeLogicalActivityKind::SplitPayment
+            },
             status: if confirmed {
                 NativeLogicalActivityStatus::Confirmed
             } else {
@@ -1917,6 +1928,7 @@ mod tests {
         NativeLogicalActivityDetail {
             row: NativeActivityRow {
                 key: NativeActivityKey([order; 32]),
+                batch_id: None,
                 direction: NativeActivityDirection::Sent,
                 kind: NativeLogicalActivityKind::Payment,
                 status: NativeLogicalActivityStatus::Unknown,

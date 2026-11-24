@@ -70,6 +70,24 @@ pub struct NativeBatchSelection {
     initial: Option<AcquiredPlan>,
 }
 
+/// Identifies one authenticated group and its exact protected draft revision.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct NativeBatchIdentity {
+    pub batch: Id,
+    pub draft: Id,
+    pub revision: Id,
+}
+
+impl From<&BatchRecord> for NativeBatchIdentity {
+    fn from(record: &BatchRecord) -> Self {
+        Self {
+            batch: record.id,
+            draft: record.draft,
+            revision: record.revision,
+        }
+    }
+}
+
 impl NativeBatchSelection {
     pub fn id(&self) -> Id {
         self.record.id
@@ -336,47 +354,79 @@ impl NativeNetwork {
                 && inputs.len() == draft.fields.rows.len(),
         )?;
         let context = account.context();
-        let mut checked_policies = BTreeMap::new();
+        let managed = draft.batch_receiving_inputs();
+        require(managed.is_none() || draft.fields.memo.is_empty())?;
+        let mut checked_policies = BTreeMap::<_, CheckedReceivingPolicy>::new();
         let mut policy = Vec::with_capacity(inputs.len());
         for (index, (input, row)) in inputs.iter().zip(&draft.fields.rows).enumerate() {
-            let SignedInput::Receiving {
-                bytes,
-                intended_contact,
-                expected_delivery,
-            } = input
-            else {
-                return Err(WalletError::Request);
-            };
-            let root = intended_contact.contact_exchange_bytes();
-            require(
-                (refresh || *bytes == row.input)
-                    && expected_delivery.network() == context.network
-                    && expected_delivery.config() == context.configuration
-                    && expected_delivery.profile() == context.profile
-                    && expected_delivery.genesis() == context.genesis
-                    && expected_delivery.purpose() == Purpose::Delivery
-                    && input.matches_payment(&row.payment, None, &draft.fields.memo),
-            )?;
-            let checked = match checked_policies.entry((root, *bytes)) {
-                std::collections::btree_map::Entry::Occupied(existing) => {
-                    let checked: &CheckedReceivingPolicy = existing.get();
-                    require(checked.context() == *expected_delivery)?;
-                    checked.clone()
-                }
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    // The owning plan below establishes current accepted history.
-                    // This check authenticates the exact saved bytes and context.
-                    let checked = CheckedReceivingPolicy::verify_inner(
-                        bytes,
-                        root,
-                        expected_delivery,
-                        trusted_now,
-                        false,
-                        false,
+            require(input.matches_payment(&row.payment, None, &draft.fields.memo))?;
+            let checked = match (managed, input) {
+                (Some(metadata), SignedInput::ReceivingEnvelope(envelope)) => {
+                    let expected = metadata.get(index).ok_or(WalletError::RecoveryGuarded)?;
+                    let original = input::ReceivingEnvelopeInput::new(
+                        &row.input,
+                        &row.payment.root_hex,
+                        context,
+                        expected.destination,
+                        expected.delivery_generation,
                     )?;
-                    entry.insert(checked.clone());
-                    checked
+                    require(envelope == &original)?;
+                    let key = (row.payment.root_hex.as_str(), row.input.as_slice());
+                    match checked_policies.entry(key) {
+                        std::collections::btree_map::Entry::Occupied(existing) => {
+                            let checked = existing.get();
+                            require(
+                                checked.destination() == expected.destination
+                                    && checked.context().generation()
+                                        == expected.delivery_generation,
+                            )?;
+                            checked.clone()
+                        }
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let checked = envelope.batch_policy(trusted_now)?;
+                            entry.insert(checked.clone());
+                            checked
+                        }
+                    }
                 }
+                (
+                    None,
+                    SignedInput::Receiving {
+                        bytes,
+                        intended_contact,
+                        expected_delivery,
+                    },
+                ) => {
+                    require(
+                        (refresh || *bytes == row.input)
+                            && expected_delivery.network() == context.network
+                            && expected_delivery.config() == context.configuration
+                            && expected_delivery.profile() == context.profile
+                            && expected_delivery.genesis() == context.genesis
+                            && expected_delivery.purpose() == Purpose::Delivery,
+                    )?;
+                    let key = (row.payment.root_hex.as_str(), *bytes);
+                    match checked_policies.entry(key) {
+                        std::collections::btree_map::Entry::Occupied(existing) => {
+                            let checked = existing.get();
+                            require(checked.context() == *expected_delivery)?;
+                            checked.clone()
+                        }
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let checked = CheckedReceivingPolicy::verify_inner(
+                                bytes,
+                                intended_contact.contact_exchange_bytes(),
+                                expected_delivery,
+                                trusted_now,
+                                false,
+                                false,
+                            )?;
+                            entry.insert(checked.clone());
+                            checked
+                        }
+                    }
+                }
+                _ => return Err(WalletError::Request),
             };
             if index >= offset
                 && !(checked.issued_at() <= trusted_now && trusted_now < checked.valid_until())
@@ -417,6 +467,7 @@ impl NativeNetwork {
             client,
         };
         let (token, _, _, _) = self.ordinary_balance_binding(wallet, session, account)?;
+        self.require_batch_unhanded(account, id, revision)?;
         let proposal =
             self.checked_batch_proposal(&token, account, id, revision, inputs, false, 0, now()?)?;
         require(!choices.maximum)?;
@@ -656,6 +707,7 @@ impl NativeNetwork {
         revision: Id,
     ) -> Result<NativeBatchSelection> {
         let (token, source, _, _) = self.ordinary_balance_binding(wallet, session, account)?;
+        require(self.draft(&token, account, id)?.revision == revision)?;
         let record = self
             .batch_record(source, id, revision)?
             .ok_or(WalletError::RecoveryGuarded)?;
@@ -687,6 +739,18 @@ impl NativeNetwork {
     ) -> Result<Option<BatchRecord>> {
         account.check_wallet(wallet, session)?;
         self.batch_record(account.digest()?, draft, revision)
+    }
+
+    pub(super) fn require_batch_unhanded(
+        &self,
+        account: &AccountRoute,
+        draft: Id,
+        revision: Id,
+    ) -> Result<()> {
+        require(
+            self.batch_record(account.digest()?, draft, revision)?
+                .is_none(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -777,6 +841,11 @@ impl NativeNetwork {
         let part = &current_parts[0];
         let quote = part.quote.clone().ok_or(WalletError::RecoveryGuarded)?;
         let command_id = record.child_id(index).ok_or(WalletError::Request)?;
+        require(
+            !client
+                .check_original_route_exists(&command_id)
+                .map_err(refused)?,
+        )?;
         let view = plan.financial_review(&command_id, part, &quote)?;
         let command = Command::Confirm { command_id, quote };
         let request_hash = original_request_sha256(&command)?;
@@ -837,6 +906,22 @@ impl NativeNetwork {
         review: NativeBatchReview,
         inputs: &[SignedInput<'_>],
     ) -> std::result::Result<NativeApprovedSend, BatchApprovalFailure> {
+        self.approve_batch_part_guarded(wallet, session, account, client, review, inputs, || Ok(()))
+    }
+
+    /// The host admits this exact approval after all slow checks and before
+    /// any native consent or protected batch write. Dispatch has its own gate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn approve_batch_part_guarded(
+        &mut self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        client: &Arc<RuntimeClient>,
+        review: NativeBatchReview,
+        inputs: &[SignedInput<'_>],
+        permit_write: impl FnOnce() -> Result<()>,
+    ) -> std::result::Result<NativeApprovedSend, BatchApprovalFailure> {
         let original_id = review.original_id().to_owned();
         let association_operation = review.association_operation();
         let selection_operation = review.record.fix_operation();
@@ -851,7 +936,7 @@ impl NativeNetwork {
                 client,
             };
             let offset = review.record.parts[review.part].start;
-            self.revalidate_batch_plan(&owner, &review.acquired, inputs, offset)?;
+            self.ordinary_balance_cached(&review.acquired.token)?;
             let fixed = self.batch_record(
                 review.record.source,
                 review.record.draft,
@@ -863,7 +948,15 @@ impl NativeNetwork {
                     .map_or(review.part == 0, |record| record == &review.record)
                     && review.record.parts[review.part].request_hash.is_none(),
             )?;
+            self.resolved_prior_batch_parts(&owner, client, &review.record, review.part)?;
+            require(
+                !client
+                    .check_original_route_exists(&original_id)
+                    .map_err(refused)?,
+            )?;
+            self.revalidate_batch_plan(&owner, &review.acquired, inputs, offset)?;
             check_batch_clock(&review.acquired.data)?;
+            permit_write()?;
             // The native consent grant stays local until the exact disposition
             // and request association are durable. Invalid previews leave no binding.
             let authorization = wallet.approve(session, &review.preview)?;
@@ -938,6 +1031,43 @@ impl NativeNetwork {
 }
 
 impl NativeNetwork {
+    /// A handed-off working draft stays guarded even when the Activity roster
+    /// is incomplete or no child request association is yet present.
+    pub fn working_draft_batch(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        client: &RuntimeClient,
+    ) -> Result<Option<NativeBatchIdentity>> {
+        let (token, source) = self.activity_binding(wallet, session, account, client)?;
+        let Some(draft) = self.working_draft(&token, account)? else {
+            return Ok(None);
+        };
+        let record = self.batch_record(source.account, draft.id, draft.revision)?;
+        self.publish_selected(&token, || record.as_ref().map(NativeBatchIdentity::from))
+    }
+
+    /// Resolve the current account's group selected in the trusted Activity
+    /// presenter. Historical groups remain available without a working slot.
+    pub fn activity_batch_membership(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        client: &RuntimeClient,
+        batch: Id,
+    ) -> Result<Option<NativeBatchIdentity>> {
+        let (token, source) = self.activity_binding(wallet, session, account, client)?;
+        self.publish_selected(&token, || {
+            self.snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.batch_by_id(batch))
+                .filter(|record| record.source == source.account)
+                .map(NativeBatchIdentity::from)
+        })
+    }
+
     /// This is a checked-snapshot read. Call only with the account identity
     /// and token captured by the owning Activity acquisition.
     pub(super) fn activity_batch_records(
@@ -946,7 +1076,10 @@ impl NativeNetwork {
         source: Id,
     ) -> Result<impl Iterator<Item = &BatchRecord>> {
         self.ordinary_balance_cached(token)?;
-        Ok(self.snapshot.iter().flat_map(move |snapshot| snapshot.account_batches(source)))
+        Ok(self
+            .snapshot
+            .iter()
+            .flat_map(move |snapshot| snapshot.account_batches(source)))
     }
 
     /// Open the account-bound immutable route and its request in one read.
@@ -994,6 +1127,16 @@ impl NativeNetwork {
             (false, Some(current)) if current == record => {}
             _ => return Err(WalletError::RecoveryGuarded),
         }
+        self.resolved_prior_batch_parts(owner, client, record, index)
+    }
+
+    fn resolved_prior_batch_parts(
+        &self,
+        owner: &BatchOwner<'_>,
+        client: &Arc<RuntimeClient>,
+        record: &BatchRecord,
+        index: usize,
+    ) -> Result<Vec<Quote>> {
         (0..index)
             .map(|index| {
                 let (_, original) = self.resolve_batch_child(owner, client, record, index)?;
@@ -1075,19 +1218,171 @@ impl NativeNetwork {
                 }
                 parts.push(part);
             }
-            let complete = parts.iter().all(|part| {
-                part.operation.as_ref().is_some_and(|operation| {
-                    operation.status == NativeOutgoingStatus::Confirmed
-                        && operation.initial_protection == InitialProtection::Established
-                })
-            });
+            let fees = batch_fee_totals(&parts)?;
+            let mut transactions = std::collections::BTreeSet::new();
+            let complete = fees.collected_cec.is_some()
+                && parts.iter().all(|part| {
+                    part.operation.as_ref().is_some_and(|operation| {
+                        operation.can_finish_confirmed_send()
+                            && Some(operation.request_hash) == part.request_hash
+                            && operation.original_id == part.original_id
+                            && operation
+                                .transaction_id_hex
+                                .as_deref()
+                                .is_some_and(|tx| transactions.insert(tx))
+                    })
+                });
             Ok(BatchObservationView {
                 batch: record.id,
                 complete,
-                fees: batch_fee_totals(&parts)?,
+                fees,
                 parts,
             })
         })?
+    }
+
+    /// Bind the exact group, revision and all retained request hashes before
+    /// attempting Finish so a lost response can be queried independently.
+    pub fn batch_finish_receipt(
+        &self,
+        token: &ViewToken,
+        account: &AccountRoute,
+        batch: Id,
+        draft: Id,
+        revision: Id,
+        operation: Id,
+    ) -> Result<DraftMutation> {
+        self.draft_scope(token, account)?;
+        require(operation != [0; 32])?;
+        let source = account.digest()?;
+        let record = self
+            .batch_record(source, draft, revision)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        require(record.id == batch)?;
+        Ok(DraftMutation {
+            operation,
+            source,
+            intent: batch_finish_intent(&record)?,
+        })
+    }
+
+    /// Clear only the exact completed editor slot. The protected group and
+    /// independent originals remain available to Activity after this CAS.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_confirmed_batch_draft(
+        &mut self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        client: &Arc<RuntimeClient>,
+        batch: Id,
+        draft: Id,
+        revision: Id,
+        operation: Id,
+        permit_write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let (token, _) = self.activity_binding(wallet, session, account, client)?;
+        let receipt =
+            self.batch_finish_receipt(&token, account, batch, draft, revision, operation)?;
+        if self.replay(receipt.operation, receipt.intent)? {
+            return Ok(());
+        }
+        let observed = self.observe_batch(wallet, session, account, client, draft, revision)?;
+        require(observed.batch == batch && observed.complete)?;
+        self.draft_scope(&token, account)?;
+        let mut state = self.state.clone();
+        let index = state
+            .drafts
+            .iter()
+            .position(|saved| {
+                saved.account == account.identity
+                    && saved.id == draft
+                    && saved.revision == revision
+                    && saved.batch.is_some()
+            })
+            .ok_or(WalletError::RecoveryGuarded)?;
+        state.drafts.remove(index);
+        account.check_wallet(wallet, session)?;
+        wallet.check_managed_client(session, client)?;
+        self.commit_guarded(receipt.operation, receipt.intent, state, permit_write)
+    }
+
+    pub(crate) fn recognize_batch_finish_candidate(
+        selected: &NetworkSnapshot,
+        candidate: &NetworkSnapshot,
+        account: &AccountRoute,
+        expected_network: Id,
+        operation: Id,
+        intent: Id,
+    ) -> Result<Option<DraftMutation>> {
+        let mut before: State = serde_json::from_slice(selected.bytes()).map_err(refused)?;
+        let Some(index) = before
+            .drafts
+            .iter()
+            .position(|saved| saved.account == account.identity && saved.batch.is_some())
+        else {
+            return Ok(None);
+        };
+        let saved = &before.drafts[index];
+        let source = account.digest()?;
+        let Some(record) = selected.batch(source, saved.id, saved.revision) else {
+            return Ok(None);
+        };
+        if batch_finish_intent(record).ok() != Some(intent) {
+            return Ok(None);
+        }
+        before.validate()?;
+        if before.selected.id != expected_network
+            || before.selected.context != account.identity.context
+            || encode(&before)? != selected.bytes()
+        {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        before.drafts.remove(index);
+        before.validate()?;
+        if encode(&before)? != candidate.bytes() {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        Ok(Some(DraftMutation {
+            operation,
+            source,
+            intent,
+        }))
+    }
+
+    pub(crate) fn check_batch_handoff_candidate(
+        body: &[u8],
+        account: &AccountRoute,
+        expected_network: Id,
+        record: &BatchRecord,
+    ) -> Result<()> {
+        let state: State = serde_json::from_slice(body).map_err(refused)?;
+        state.validate()?;
+        let draft = state
+            .drafts
+            .iter()
+            .find(|draft| {
+                draft.account == account.identity
+                    && draft.id == record.draft
+                    && draft.revision == record.revision
+                    && draft.batch.is_some()
+            })
+            .ok_or(WalletError::PersistenceUncertain)?;
+        if state.selected.id != expected_network
+            || state.selected.context != account.identity.context
+            || record.source != account.digest()?
+            || encode(&state)? != body
+            || record.rows != draft.fields.rows.len()
+        {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        let legs: Vec<_> = draft.fields.rows.iter().map(|row| row.payment.clone()).collect();
+        for part in &record.parts {
+            if part_intent(&legs[part.start..part.end], &draft.fields.memo)? != part.intent {
+                return Err(WalletError::PersistenceUncertain);
+            }
+        }
+        Ok(())
     }
 
     fn resolve_batch_child(
@@ -1111,6 +1406,13 @@ impl NativeNetwork {
             operation: None,
         };
         let Some(request_hash) = part.request_hash else {
+            match client.check_original_route_exists(&view.original_id) {
+                Ok(false) => (),
+                Ok(true) | Err(ClientError::Context) => {
+                    view.state = BatchOriginalState::AssociationUncertain;
+                }
+                Err(error) => return Err(refused(error)),
+            }
             return Ok((view, None));
         };
         if client
@@ -1138,7 +1440,10 @@ impl NativeNetwork {
         index: usize,
         retained: &RetainedCommand,
     ) -> Result<()> {
-        let part = record.parts.get(index).ok_or(WalletError::RecoveryGuarded)?;
+        let part = record
+            .parts
+            .get(index)
+            .ok_or(WalletError::RecoveryGuarded)?;
         let original_id = record.child_id(index).ok_or(WalletError::RecoveryGuarded)?;
         let request_hash = part.request_hash.ok_or(WalletError::RecoveryGuarded)?;
         let (original, quote) = Self::batch_child_terms(retained)?;
@@ -1160,6 +1465,11 @@ impl NativeNetwork {
         };
         Ok((original, quote))
     }
+}
+
+fn batch_finish_intent(record: &BatchRecord) -> Result<Id> {
+    require(record.parts.iter().all(|part| part.request_hash.is_some()))?;
+    Ok(hash(&encode(&("cec-native-batch-finish-v1", record))?))
 }
 
 fn batch_fee_totals(parts: &[BatchOriginalView]) -> Result<BatchFeeTotals> {

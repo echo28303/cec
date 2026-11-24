@@ -305,19 +305,25 @@ impl Denomination {
 
     /// Projection is DATA: it asserts no ownership, spendability or supply cap.
     pub fn project(&self, amount: Amount) -> AmountProjection {
-        let asset = if self.asset == [0; 32] {
+        self.precision.project(self.asset, amount)
+    }
+}
+
+impl Precision {
+    pub(crate) fn project(self, asset: Id, amount: Amount) -> AmountProjection {
+        let asset = if asset == [0; 32] {
             "CEC".to_owned()
         } else {
-            format!("asset:{}", hex::encode(self.asset))
+            format!("asset:{}", hex::encode(asset))
         };
-        let presentation = self.precision.format(amount);
+        let presentation = self.format(amount);
         let copy_with_asset = format!("{} {}", presentation.copy, asset);
         AmountProjection {
             atoms: amount,
             presentation,
             copy_with_asset,
             asset,
-            precision: self.precision.digits(),
+            precision: self.digits(),
         }
     }
 }

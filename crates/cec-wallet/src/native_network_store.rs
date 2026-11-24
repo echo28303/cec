@@ -1200,21 +1200,49 @@ impl NetworkStore {
         let Some(candidate) = pending else {
             return Ok((selected, None));
         };
-        if !candidate.successor_of(&selected) || selected.batches != candidate.batches {
+        if !candidate.successor_of(&selected) {
             return Err(WalletError::PersistenceUncertain);
         }
         let operation = candidate.operations.last().ok_or_else(refused)?;
-        let receipt = crate::native_network::NativeNetwork::recognize_verified_draft_candidate(
-            selected.bytes(),
-            candidate.bytes(),
+        use crate::native_network::NativeNetwork;
+        let receipt = if selected.batches != candidate.batches {
+            // The authenticated successor validates the exact batch fix or
+            // ordered association operation. Also bind the unchanged working
+            // draft to the freshly opened account and installed network.
+            let changed = candidate
+                .batches
+                .iter()
+                .find(|record| selected.batch_by_id(record.id) != Some(*record))
+                .ok_or(WalletError::PersistenceUncertain)?;
+            NativeNetwork::check_batch_handoff_candidate(
+                selected.bytes(),
+                account,
+                expected_network,
+                changed,
+            )?;
+            None
+        } else if let Some(finish) = NativeNetwork::recognize_batch_finish_candidate(
+            &selected,
+            &candidate,
             account,
             expected_network,
             operation.id,
             operation.intent,
-            payer,
-        )?;
+        )? {
+            Some(finish)
+        } else {
+            Some(NativeNetwork::recognize_verified_draft_candidate(
+                selected.bytes(),
+                candidate.bytes(),
+                account,
+                expected_network,
+                operation.id,
+                operation.intent,
+                payer,
+            )?)
+        };
         self.publish(&candidate, &guard)?;
-        Ok((candidate, Some(receipt)))
+        Ok((candidate, receipt))
     }
     fn reconcile_matching(
         &self,

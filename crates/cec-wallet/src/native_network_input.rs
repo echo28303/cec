@@ -111,6 +111,21 @@ impl<'a> ReceivingEnvelopeInput<'a> {
         )
         .map_err(|_| WalletError::Request)
     }
+
+    pub(super) fn batch_policy(&self, trusted_now: u64) -> Result<CheckedReceivingPolicy> {
+        let receiving = crate::native_share::authenticate_retained_complete_receiving(
+            self.bytes,
+            self.intended_contact,
+            &self.expected_delivery,
+            self.expected_destination,
+            trusted_now,
+        )
+        .map_err(|_| WalletError::Request)?;
+        if receiving.generation() != 1 {
+            return Err(WalletError::Request);
+        }
+        Ok(receiving.checked_policy().clone())
+    }
 }
 
 /// Protected expectations captured by native intake after independent checks.

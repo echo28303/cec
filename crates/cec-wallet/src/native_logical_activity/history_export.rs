@@ -387,7 +387,7 @@ impl<'a, 's> HistoryRows<'a, 's> {
     ) -> Result<()> {
         let source = &detail.row;
         let record_type = match source.kind {
-            NativeLogicalActivityKind::SplitPayment => "group",
+            _ if matches!(&detail.body, NativeActivityBody::Split(_)) => "group",
             kind if is_contribution(kind) => "contribution",
             _ if lineage.split.is_some() => "child",
             _ => "operation",
@@ -699,6 +699,7 @@ mod tests {
         NativeLogicalActivityDetail {
             row: NativeActivityRow {
                 key: NativeActivityKey([marker; 32]),
+                batch_id: None,
                 direction: NativeActivityDirection::Sent,
                 kind,
                 status: NativeLogicalActivityStatus::Confirmed,
