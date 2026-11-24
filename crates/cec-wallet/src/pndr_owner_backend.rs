@@ -9393,6 +9393,7 @@ pub(crate) fn passive_activity_page(
             if note.internal {
                 continue;
             }
+            let genesis_allocation = note.origin == context.selection.genesis;
             if association.tid != note.origin
                 || note.nullifier != nf
                 || association.commitment != note.commitment
@@ -9401,8 +9402,14 @@ pub(crate) fn passive_activity_page(
                 || association.network != context.selection.network
                 || association.profile != context.selection.profile
                 || association.genesis != context.selection.genesis
+                || (association.accepted_height == 0) != genesis_allocation
             {
                 return Err(WalletError::Note);
+            }
+            // The protected import index also contains H0 allocations used
+            // by ordinary balances. They have no committed payment to hydrate.
+            if genesis_allocation {
+                continue;
             }
             items.push(PassiveActivityItem::Incoming { tx_id_hex: hex::encode(note.origin) });
         }

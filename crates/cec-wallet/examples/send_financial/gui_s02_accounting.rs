@@ -643,7 +643,14 @@ fn activity_page(
             None,
             |page| {
                 assert!(page.next.is_none() && !page.coverage.may_have_more_owner_history);
-                assert!(!page.coverage.incoming_partial && !page.coverage.exact_originals_partial);
+                assert!(
+                    !page.coverage.incoming_partial,
+                    "recipient incoming coverage is partial"
+                );
+                assert!(
+                    !page.coverage.exact_originals_partial,
+                    "recipient exact-original coverage is partial"
+                );
                 let key = match page.rows.as_slice() {
                     [] => None,
                     [row] => {
