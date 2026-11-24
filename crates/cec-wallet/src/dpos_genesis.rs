@@ -1521,8 +1521,12 @@ mod p3 {
             if cec_core::pndr_dpos_s06_binding::is_gui_s05_root(root) {
                 // Keep the DPoS partition and token supply conservation. Give the
                 // payer exact small notes for the fitting and capacity cases.
+                let split_only = root == Path::new(cec_core::pndr_dpos_s06_binding::GUI_S05_R3_ROOT);
                 allocations.retain(|row| row.asset == NATIVE);
                 for row in &mut allocations {
+                    if split_only && row.ordinal == 6 {
+                        row.owner = reserve;
+                    }
                     row.amount = match row.ordinal {
                         5 => 146_000_000_000_000 - 62,
                         6 => 9,
@@ -1532,7 +1536,7 @@ mod p3 {
                     };
                 }
                 allocations.extend([
-                    ([1; 32], 0, 24, owners[0]),
+                    ([1; 32], 0, 24, if split_only { reserve } else { owners[0] }),
                     ([1; 32], 1, 30, owners[0]),
                     ([1; 32], 2, 31, owners[0]),
                     ([2; 32], 0, 1800, reserve),

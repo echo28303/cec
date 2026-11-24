@@ -480,6 +480,7 @@ fn configuration(context: AccountContext) -> NetworkConfiguration {
             Fixture::GuiS04R1 => "Disposable S04 signed request network",
             Fixture::GuiS05R1 => "Disposable S05 batch payment network",
             Fixture::GuiS05R2 => "Disposable S05 R2 batch payment network",
+            Fixture::GuiS05R3 => "Disposable S05 R3 guided split network",
             _ => "S03 isolated signed monetary fixture",
         }
         .into(),
@@ -553,6 +554,7 @@ fn main() {
         Fixture::GuiS04R1,
         Fixture::GuiS05R1,
         Fixture::GuiS05R2,
+        Fixture::GuiS05R3,
         Fixture::W21ProtectionRepair,
     ]
     .into_iter()

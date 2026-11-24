@@ -3691,10 +3691,10 @@ impl crate::pndr_owner_runtime::ProtectedRuntimeCustody for SelectedOwner {
         }
         require_marker(&self.directory, self.vault_id)?;
         use cec_core::pndr_dpos_s06_binding::{
-            GUI_S03_R1_ROOT, GUI_S04_R1_ROOT, GUI_S05_R1_ROOT, GUI_S05_R2_ROOT,
+            GUI_S03_R1_ROOT, GUI_S04_R1_ROOT, GUI_S05_R1_ROOT, GUI_S05_R2_ROOT, GUI_S05_R3_ROOT,
         };
         let custody = self.directory.parent().and_then(Path::parent);
-        if [GUI_S03_R1_ROOT, GUI_S04_R1_ROOT, GUI_S05_R1_ROOT, GUI_S05_R2_ROOT]
+        if [GUI_S03_R1_ROOT, GUI_S04_R1_ROOT, GUI_S05_R1_ROOT, GUI_S05_R2_ROOT, GUI_S05_R3_ROOT]
             .into_iter()
             .any(|root| custody == Some(Path::new(root).join("custody").as_path()))
         {

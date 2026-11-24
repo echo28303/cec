@@ -26,6 +26,7 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
     let deadline = Instant::now() + Duration::from_secs(required_until.checked_sub(now()).unwrap());
 
     let s05 = fixture().is_gui_s05();
+    let split_only = fixture() == Fixture::GuiS05R3;
     let receiving = |recipient: &Owner, filename: &str| {
         let details = recipient
             .wallet
@@ -140,31 +141,29 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
                 )
                 .unwrap();
             let token = [1; 32];
+            let expected: &[(Id, u64)] = if split_only {
+                &[(NATIVE, 11), (NATIVE, 12), (token, 30), (token, 31)]
+            } else {
+                &[(NATIVE, 9), (NATIVE, 11), (NATIVE, 12), (token, 24), (token, 30), (token, 31)]
+            };
             assert_eq!(
                 funding
                     .iter()
                     .map(|(asset, amount, _)| (*asset, *amount))
                     .collect::<Vec<_>>(),
-                [
-                    (NATIVE, 9),
-                    (NATIVE, 11),
-                    (NATIVE, 12),
-                    (token, 24),
-                    (token, 30),
-                    (token, 31)
-                ]
+                expected
             );
             save("sender-batch-funding.json", &funding.iter().map(|(asset, amount, nullifier)|
                 json!({"asset":hex::encode(asset),"atoms":amount.to_string(),"nullifier":hex::encode(nullifier)})
             ).collect::<Vec<_>>());
-            save(
-                "batch-inputs.json",
-                &json!({
-                    "token":hex::encode(token), "fee":"1",
-                    "atomic":[{"cec":"4","token":"0.10"},{"cec":"3","token":"0.12"}],
-                    "split":[{"cec":"10","token":"0.30"},{"cec":"11","token":"0.31"}],
-                }),
-            );
+            let mut inputs = json!({
+                "token":hex::encode(token), "fee":"1",
+                "split":[{"cec":"10","token":"0.30"},{"cec":"11","token":"0.31"}],
+            });
+            if !split_only {
+                inputs["atomic"] = json!([{"cec":"4","token":"0.10"},{"cec":"3","token":"0.12"}]);
+            }
+            save("batch-inputs.json", &inputs);
         } else if role == Role::Payer {
             let funding = owner
                 .wallet
@@ -217,6 +216,10 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
                 })
                 .collect::<Vec<_>>();
             let (before_file, expected): (&str, &[(Id, Option<u8>, u128, u128)]) = match role {
+                Role::Payer if split_only => (
+                    "sender-before.json",
+                    &[(NATIVE, Some(0), 23, 0), ([1; 32], Some(2), 61, 0)],
+                ),
                 Role::Payer => (
                     "sender-before.json",
                     &[(NATIVE, Some(0), 32, 0), ([1; 32], Some(2), 85, 0)],

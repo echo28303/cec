@@ -47,6 +47,7 @@ pub(super) fn selected_manifest(env: &SetupEnvironment<'_>, selection: GuiSelect
             let schema = match fixture() {
                 Fixture::GuiS05R1 => "cec-tauri-s05-live-r1-v1",
                 Fixture::GuiS05R2 => "cec-tauri-s05-live-r2-v1",
+                Fixture::GuiS05R3 => "cec-tauri-s05-live-r3-v1",
                 _ => panic!("unexpected S05 owner fixture"),
             };
             ("CEC_S05", "gui-s05-selection-", schema)
