@@ -507,6 +507,29 @@ pub struct DraftView {
     pub format: DraftFormat,
 }
 
+impl DraftView {
+    /// Borrow the exact signed input from a selected verified receiving draft.
+    /// Each financial use also checks this input against its own protected read
+    /// of the slot. The view and input alone carry no operating authority.
+    pub fn signed_receiving_input(&self, account: &AccountRoute) -> Result<SignedInput<'_>> {
+        let (DraftFormat::VerifiedReceiving(expected), [row]) =
+            (self.format, self.fields.rows.as_slice())
+        else {
+            return Err(WalletError::Request);
+        };
+        require(self.app_source.is_none() && self.fields.request_id.is_none())?;
+        Ok(SignedInput::ReceivingEnvelope(
+            input::ReceivingEnvelopeInput::new(
+                &row.input,
+                &row.payment.root_hex,
+                account.context(),
+                expected.destination,
+                expected.delivery_generation,
+            )?,
+        ))
+    }
+}
+
 /// Opaque native receipt identity for a local unapproved draft mutation.
 /// It retains the exact submitted intent without retaining its private text.
 #[derive(Clone, Copy)]
@@ -1809,12 +1832,26 @@ impl NativeNetwork {
                 && inputs.len() == d.fields.rows.len()
                 && (d.batch.is_none() || d.fields.rows.len() == 1),
         )?;
-        require(
-            inputs
-                .iter()
-                .zip(&d.fields.rows)
-                .all(|(i, row)| i.raw_input_bytes() == row.input),
-        )?;
+        if let Some(expected) = d.receiving_input {
+            let ([SignedInput::ReceivingEnvelope(input)], [row]) =
+                (inputs, d.fields.rows.as_slice())
+            else {
+                return Err(WalletError::Request);
+            };
+            let protected = input::ReceivingEnvelopeInput::new(
+                &row.input,
+                &row.payment.root_hex,
+                account.context(),
+                expected.destination,
+                expected.delivery_generation,
+            )?;
+            require(*input == protected)?;
+        } else {
+            require(inputs.iter().zip(&d.fields.rows).all(|(input, row)| {
+                !matches!(input, SignedInput::ReceivingEnvelope(_))
+                    && input.raw_input_bytes() == row.input
+            }))?;
+        }
         require(
             self.inspect_inputs(token, inputs, trusted_now)?
                 .all_valid_for_selected(),
@@ -1851,7 +1888,8 @@ impl NativeNetwork {
                 .iter()
                 .find(|d| d.id == id)
                 .is_some_and(|d| {
-                    d.batch.is_none_or(|batch| batch.fee_selected)
+                    d.receiving_input.is_none()
+                        && d.batch.is_none_or(|batch| batch.fee_selected)
                         && (!d.repeat_payment || d.selected_fee().is_some())
                 }),
         )?;

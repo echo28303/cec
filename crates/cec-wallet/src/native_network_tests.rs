@@ -1040,6 +1040,242 @@ fn s01_private_annotation_never_enters_checked_quote_projection() {
 }
 
 #[test]
+fn s02_reopened_receiving_draft_authenticates_complete_successor_and_exact_policy() {
+    use crate::{
+        native_network_input::RowObservation,
+        native_send_planning::checked_recipient_destination,
+        native_share::{encode_complete_receiving, verify_complete_receiving},
+        pndr_api::QuoteLeg,
+        receiving_package::encode_history,
+    };
+    use cec_crypto::{
+        pndr_contacts::{BUNDLE_BODY_LEN, BUNDLE_DELIVERY_GENERATION_OFFSET},
+        pndr_nd1::{Context as DeliveryContext, Purpose},
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let (fixture, mut custody) = Fixture::new();
+    let selected = binding(10);
+    let mut network = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();
+    let account = AccountRoute::authenticate(&custody, &selected).unwrap();
+    drop(custody);
+    let (wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+
+    // Real signatures over the bounded receiving codec. The component owns
+    // no live service, proving material or financial actor.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (issuer, original) = signed_receiving_proposal(selected.context, now - 2, now + 60);
+    let root = issuer.public_key();
+    let destination = crate::nam_owner_from_seed(&[7; 32]).unwrap();
+    let c = selected.context;
+    let delivery = |generation| {
+        DeliveryContext::new(
+            c.network,
+            c.configuration,
+            c.profile,
+            c.genesis,
+            Purpose::Delivery,
+            1,
+            generation,
+        )
+        .unwrap()
+    };
+    let first_envelope = encode_complete_receiving(&original).unwrap();
+    let first =
+        verify_complete_receiving(&first_envelope, root, &delivery(1), destination, now).unwrap();
+    let generation_offset = 9 + 2 + 32 + 4 * 32;
+    let parent_offset = generation_offset + 8;
+    let successor = |parent: Id, policy_tag: u8| {
+        let mut body = original[..BUNDLE_BODY_LEN].to_vec();
+        body[generation_offset..parent_offset].copy_from_slice(&2u64.to_be_bytes());
+        body[parent_offset..parent_offset + 32].copy_from_slice(&parent);
+        let delivery_offset = BUNDLE_DELIVERY_GENERATION_OFFSET;
+        body[delivery_offset..delivery_offset + 8].copy_from_slice(&2u64.to_be_bytes());
+        // A separately signed commitment for the same root and delivery route.
+        body[BUNDLE_BODY_LEN - 65] = policy_tag;
+        body.extend(issuer.sign_bundle(&body).unwrap());
+        body
+    };
+    let parent = first.receiving().bundle_id();
+    let next = successor(parent, 11);
+    let envelope_for = |record: &[u8]| {
+        encode_complete_receiving(&encode_history(&[original.clone(), record.to_vec()]).unwrap())
+            .unwrap()
+    };
+    let envelope = envelope_for(&next);
+    let proposal =
+        verify_complete_receiving(&envelope, root, &delivery(2), destination, now).unwrap();
+    let (id, revision) = (random(), random());
+    let intake = network
+        .begin_share_intake(&wallet, &session, &account)
+        .unwrap();
+    let prepared = network
+        .prepare_receiving_draft_edit(
+            &account,
+            &proposal,
+            ReceivingDraftEdit {
+                id,
+                parent: None,
+                revision,
+                asset: cec_nam::note::NATIVE,
+                amount: 17,
+                memo: String::new(),
+                private_note: "private draft annotation".into(),
+            },
+        )
+        .unwrap();
+    network
+        .edit_receiving_draft(
+            &intake,
+            &wallet,
+            &session,
+            &account,
+            &proposal,
+            prepared,
+            || Ok(()),
+        )
+        .unwrap();
+    drop((network, intake, account));
+    wallet.close().unwrap();
+
+    let custody = ProtectedSetup::open(&fixture.directory, fixture.vault, current()).unwrap();
+    let account = AccountRoute::authenticate(&custody, &selected).unwrap();
+    let foreign = AccountRoute::authenticate(&custody, &binding(20)).unwrap();
+    drop(custody);
+    let mut network = NativeNetwork::open_saved(
+        &fixture.directory,
+        fixture.vault,
+        current(),
+        configuration(),
+        None,
+    )
+    .unwrap();
+    let (wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    let token = network.token().unwrap();
+    let load = || network.working_draft(&token, &account).unwrap().unwrap();
+    let draft = load();
+    assert_eq!(
+        (draft.id, draft.revision, draft.parent),
+        (id, revision, None)
+    );
+    assert!(matches!(draft.format, DraftFormat::VerifiedReceiving(_)));
+    let input = draft.signed_receiving_input(&account).unwrap();
+    let checked = input.verify_receiving_envelope(now).unwrap();
+    assert_eq!(input.raw_input_bytes(), envelope);
+    assert_eq!(checked.receiving().records(), [original.clone(), next]);
+    let inspect =
+        |inputs: &[SignedInput<'_>], time| network.inspect_inputs(&token, inputs, time).unwrap();
+    let quote = |inputs: &[SignedInput<'_>], time| {
+        network.checked_draft(&token, &account, id, revision, inputs, time)
+    };
+    let inputs = [input];
+    assert!(inspect(&inputs, now).all_valid_for_selected());
+    let Command::Quote {
+        legs,
+        memo,
+        request_id,
+        fee,
+    } = quote(&inputs, now).unwrap()
+    else {
+        panic!("expected exact protected draft quote");
+    };
+    assert!(legs == [draft.fields.rows[0].payment.clone()]);
+    assert!(memo.is_empty() && request_id.is_none() && fee == 0);
+
+    // The native plan's returned accepted policy must be this exact policy.
+    let accepted = |proposal: &crate::native_share::VerifiedShareProposal| {
+        let policy = proposal.receiving();
+        QuoteLeg {
+            payment: legs[0].clone(),
+            bundle_id_hex: hex::encode(policy.bundle_id()),
+            policy_commitment_hex: hex::encode(policy.policy_commitment()),
+            bundle_generation: policy.generation(),
+        }
+    };
+    let selected_policy = accepted(&checked);
+    let expires = checked.receiving().valid_until();
+    let check_policy = |leg: &QuoteLeg, until, input: &SignedInput<'_>| {
+        checked_recipient_destination(leg, until, input, now)
+    };
+    assert_eq!(
+        check_policy(&selected_policy, expires, &inputs[0]).unwrap(),
+        destination
+    );
+    assert!(check_policy(&accepted(&first), expires, &inputs[0]).is_err());
+    assert!(check_policy(&selected_policy, expires + 1, &inputs[0]).is_err());
+
+    // The original bytes and independent expectations must all remain bound.
+    assert_eq!(inspect(&inputs, expires).rows(), [RowObservation::Invalid]);
+    assert!(quote(&inputs, expires).is_err());
+    for forged in [
+        ReceivingDraftInput {
+            destination: [1; 32],
+            delivery_generation: 2,
+        },
+        ReceivingDraftInput {
+            destination,
+            delivery_generation: 1,
+        },
+    ] {
+        let mut copy = load();
+        copy.format = DraftFormat::VerifiedReceiving(forged);
+        let inputs = [copy.signed_receiving_input(&account).unwrap()];
+        assert_eq!(inspect(&inputs, now).rows(), [RowObservation::Invalid]);
+        assert!(quote(&inputs, now).is_err());
+    }
+    let foreign_inputs = [draft.signed_receiving_input(&foreign).unwrap()];
+    assert_eq!(
+        inspect(&foreign_inputs, now).rows(),
+        [RowObservation::Invalid]
+    );
+    assert!(quote(&foreign_inputs, now).is_err());
+    let mut copy = load();
+    copy.fields.rows[0].payment.root_hex = hex::encode(
+        cec_crypto::pndr_contacts::ContactIssuer::generate()
+            .unwrap()
+            .public_key()
+            .contact_exchange_bytes(),
+    );
+    let root_inputs = [copy.signed_receiving_input(&account).unwrap()];
+    assert_eq!(inspect(&root_inputs, now).rows(), [RowObservation::Invalid]);
+    assert!(quote(&root_inputs, now).is_err());
+
+    let mut damaged_outer = envelope.clone();
+    damaged_outer[8] ^= 1;
+    let mut damaged_inner = envelope.clone();
+    *damaged_inner.last_mut().unwrap() ^= 1;
+    for damaged in [
+        damaged_outer,
+        damaged_inner,
+        envelope_for(&successor([77; 32], 11)),
+    ] {
+        let mut copy = load();
+        copy.fields.rows[0].input = damaged;
+        let inputs = [copy.signed_receiving_input(&account).unwrap()];
+        assert_eq!(inspect(&inputs, now).rows(), [RowObservation::Invalid]);
+        assert!(quote(&inputs, now).is_err());
+    }
+    let mut alternate = load();
+    alternate.fields.rows[0].input = envelope_for(&successor(parent, 12));
+    let other = [alternate.signed_receiving_input(&account).unwrap()];
+    assert!(inspect(&other, now).all_valid_for_selected());
+    assert!(quote(&other, now).is_err());
+    assert!(check_policy(&selected_policy, expires, &other[0]).is_err());
+    wallet.close().unwrap();
+}
+
+#[test]
 fn s01_discard_preserves_real_protected_attempted_original_and_uncertainty() {
     use crate::pndr_api::{Quote, QuoteLeg, ServiceAllowance};
     use crate::runtime_client::{ClientError, RuntimeClient};

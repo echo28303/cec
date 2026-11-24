@@ -108,6 +108,9 @@ impl ReceivingPackage {
     pub fn signed_bundle(&self) -> &[u8] {
         self.selected.signed_bundle()
     }
+    pub(crate) fn checked_policy(&self) -> &CheckedReceivingPolicy {
+        &self.selected
+    }
     pub fn root(&self) -> Id {
         self.selected.root()
     }

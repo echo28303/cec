@@ -7,7 +7,7 @@ use crate::{
     native_network::{AccountRoute, NativeNetwork, ViewToken},
     native_network_input::SignedInput,
     native_session::NativeWallet,
-    pndr_api::{Command, Response},
+    pndr_api::{Command, QuoteLeg, Response},
     runtime_client::{OriginalCommandRoute, RuntimeClient},
     runtime_ipc::{RuntimeResponse, TypedRuntimeCommand},
     send_plan_policy::{DeadlineChoice, FeeChoice},
@@ -150,37 +150,37 @@ fn draft_original_id(account: Id, draft: Id, revision: Id) -> String {
     hex::encode(&digest.finalize()[..16])
 }
 
-fn recipient_destination(plan: &NativeSendPlan, inputs: &[SignedInput<'_>]) -> Result<Id> {
+fn recipient_destination(
+    plan: &SendPlanData,
+    inputs: &[SignedInput<'_>],
+    trusted_now: u64,
+) -> Result<Id> {
     let [input] = inputs else {
         return Err(WalletError::Request);
     };
-    let (bytes, contact, expected) = match input {
-        SignedInput::Receiving {
-            bytes,
-            intended_contact,
-            expected_delivery,
-        } => (*bytes, intended_contact, *expected_delivery),
-        SignedInput::PaymentRequest {
-            receiving_bundle,
-            intended_contact,
-            expected_delivery,
-            ..
-        } => (*receiving_bundle, intended_contact, *expected_delivery),
-        _ => return Err(WalletError::Request),
-    };
-    // This is the independently selected signed input already joined to the
-    // protected draft, not a destination appointed by review DATA.
-    let policy = crate::pndr_send_contact::CheckedReceivingPolicy::verify(
-        bytes,
-        contact.contact_exchange_bytes(),
-        expected,
-        now()?,
-    )?;
-    if hex::encode(policy.root()) != plan.data.recipient.payment.root_hex
-        || hex::encode(policy.bundle_id()) != plan.data.recipient.bundle_id_hex
-        || hex::encode(policy.policy_commitment()) != plan.data.recipient.policy_commitment_hex
-        || policy.generation() != plan.data.recipient.bundle_generation
-        || policy.valid_until() != plan.data.recipient_valid_until
+    checked_recipient_destination(
+        &plan.recipient,
+        plan.recipient_valid_until,
+        input,
+        trusted_now,
+    )
+}
+
+pub(crate) fn checked_recipient_destination(
+    recipient: &QuoteLeg,
+    valid_until: u64,
+    input: &SignedInput<'_>,
+    trusted_now: u64,
+) -> Result<Id> {
+    let policy = input.receiving_policy(trusted_now)?;
+    // The managed owner returns its accepted/hydrated policy. Its signed
+    // bundle ID commits the delivery context and destination. Never adopt
+    // the owner's different policy by contact root alone.
+    if hex::encode(policy.root()) != recipient.payment.root_hex
+        || hex::encode(policy.bundle_id()) != recipient.bundle_id_hex
+        || hex::encode(policy.policy_commitment()) != recipient.policy_commitment_hex
+        || policy.generation() != recipient.bundle_generation
+        || policy.valid_until() != valid_until
     {
         return Err(WalletError::RecoveryGuarded);
     }
@@ -297,7 +297,7 @@ impl NativeNetwork {
         inputs: &[SignedInput<'_>],
         disposition: SendDisposition,
     ) -> Result<NativeSendReview> {
-        let destination = recipient_destination(&plan, inputs)?;
+        let destination = recipient_destination(&plan.data, inputs, now()?)?;
         let command_id = draft_original_id(plan.account, plan.draft, plan.revision);
         let mut view =
             self.publish_send_plan(wallet, session, account, client, &plan, inputs, |_| {
@@ -344,7 +344,7 @@ impl NativeNetwork {
         inputs: &[SignedInput<'_>],
         publish: impl FnOnce(&FinancialReviewView) -> T,
     ) -> Result<T> {
-        recipient_destination(&review.plan, inputs)?;
+        recipient_destination(&review.plan.data, inputs, now()?)?;
         let NativeSendReview {
             plan,
             view,
@@ -379,7 +379,7 @@ impl NativeNetwork {
             if !review.displayed {
                 return Err(WalletError::RecoveryGuarded);
             }
-            recipient_destination(&review.plan, inputs)?;
+            recipient_destination(&review.plan.data, inputs, now()?)?;
             self.publish_send_plan(
                 wallet,
                 session,
@@ -459,6 +459,7 @@ impl NativeNetwork {
             context,
             &request,
             Response::SendPlan { plan: data },
+            inputs,
             false,
         )?;
         wallet.check_recipient_trust(session, reader, self, &token)?;
@@ -530,6 +531,7 @@ impl NativeNetwork {
             context,
             &request,
             Response::SendPlan { plan: data },
+            inputs,
             false,
         )?;
         if !plan.data.same_fixed_plan(&current) {
@@ -582,6 +584,10 @@ impl NativeNetwork {
             // A signed fixed request cannot be silently rewritten by Max.
             return Err(WalletError::Request);
         }
+        if matches!(inputs, [SignedInput::ReceivingEnvelope(_)]) && !memo.is_empty() {
+            // The ordinary payment payload cannot deliver draft message text.
+            return Err(WalletError::Request);
+        }
         let request = SendPlanRequest {
             leg: legs[0].clone(),
             memo,
@@ -603,6 +609,7 @@ impl NativeNetwork {
         context: AccountContext,
         request: &SendPlanRequest,
         response: Response,
+        inputs: &[SignedInput<'_>],
         live_chain: bool,
     ) -> Result<SendPlanData> {
         let Response::SendPlan { plan } = response else {
@@ -617,6 +624,9 @@ impl NativeNetwork {
             || plan.cut.genesis != context.genesis
         {
             return Err(WalletError::RecoveryGuarded);
+        }
+        if matches!(inputs, [SignedInput::ReceivingEnvelope(_)]) {
+            recipient_destination(&plan, inputs, now()?)?;
         }
         if live_chain {
             wallet.current_chain_observation(session).map_err(refused)?;
@@ -663,7 +673,7 @@ impl NativeNetwork {
             })
             .map_err(refused)?;
         let data = self.checked_planning_response(
-            wallet, session, &token, source, context, &request, response, true,
+            wallet, session, &token, source, context, &request, response, inputs, true,
         )?;
         // Recheck the protected draft and selected route after the owner call.
         let (after, current_account, current_source, current_context, current_request) = self
@@ -749,7 +759,7 @@ impl NativeNetwork {
             })
             .map_err(refused)?;
         let current = self.checked_planning_response(
-            wallet, session, &token, source, context, &request, response, true,
+            wallet, session, &token, source, context, &request, response, inputs, true,
         )?;
         if !plan.data.same_fixed_plan(&current) {
             return Err(WalletError::RecoveryGuarded);

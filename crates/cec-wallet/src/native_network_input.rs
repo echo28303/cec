@@ -4,9 +4,10 @@
 //! payer and receiving context. Submitted bytes cannot install a route or supply
 //! that trust. These observations are never an approval or spending capability;
 //! the caller must validate the original rows again after an explicit switch and
-//! obtain ordinary contextual approval. Later receiving generations still need
-//! the owning retained contact-history path; a bare latest bundle is refused.
+//! obtain ordinary contextual approval. Later receiving generations require
+//! the full signed history and matching current owner acceptance.
 
+use crate::native_share::{MAX_COMPLETE_BYTES, VerifiedShareProposal, verify_complete_receiving};
 use crate::wallet_accounts::AccountContext;
 use crate::{Id, Result, WalletError, pndr_send_contact::CheckedReceivingPolicy};
 use cec_crypto::pndr_contacts::{
@@ -16,7 +17,8 @@ use cec_crypto::pndr_nd1::{Context, Purpose};
 
 /// Reuse the actual payment output bound, rather than a historical fixture size.
 pub const MAX_INPUT_ROWS: usize = cec_nam::note::OUTPUTS;
-/// One receiving object and one request object per payment row at most.
+/// Preserve the aggregate input budget. A complete receiving envelope has
+/// its own per-object codec bound.
 pub const MAX_INPUT_BYTES: usize = MAX_INPUT_ROWS * 2 * OBJECT_CAP;
 pub const MAX_INPUT_ROUTES: usize = 32;
 
@@ -37,6 +39,8 @@ pub enum SignedInput<'a> {
         intended_contact: ContactPublicKey,
         expected_delivery: &'a Context,
     },
+    /// Complete CECSHARE bytes retained with the verified receiving draft.
+    ReceivingEnvelope(ReceivingEnvelopeInput<'a>),
     PaymentRequest {
         bytes: &'a [u8],
         intended_contact: ContactPublicKey,
@@ -50,6 +54,58 @@ pub enum SignedInput<'a> {
     Unsupported { bytes: &'a [u8] },
 }
 
+/// Built from an existing receiving draft's protected expectations and the
+/// independently configured account route. This is input DATA, without
+/// recipient trust acceptance or authority to plan or spend.
+#[derive(PartialEq, Eq)]
+pub struct ReceivingEnvelopeInput<'a> {
+    bytes: &'a [u8],
+    intended_contact: ContactPublicKey,
+    expected_delivery: Context,
+    expected_destination: Id,
+}
+
+impl<'a> ReceivingEnvelopeInput<'a> {
+    pub(crate) fn new(
+        bytes: &'a [u8],
+        root_hex: &str,
+        account: AccountContext,
+        destination: Id,
+        delivery_generation: u64,
+    ) -> Result<Self> {
+        let mut root = [0; 32];
+        hex::decode_to_slice(root_hex, &mut root).map_err(|_| WalletError::Request)?;
+        let intended_contact = ContactPublicKey::parse(root).map_err(|_| WalletError::Request)?;
+        let expected_delivery = Context::new(
+            account.network,
+            account.configuration,
+            account.profile,
+            account.genesis,
+            Purpose::Delivery,
+            1,
+            delivery_generation,
+        )
+        .map_err(|_| WalletError::Request)?;
+        Ok(Self {
+            bytes,
+            intended_contact,
+            expected_delivery,
+            expected_destination: destination,
+        })
+    }
+
+    fn verify(&self, trusted_now: u64) -> Result<VerifiedShareProposal> {
+        verify_complete_receiving(
+            self.bytes,
+            self.intended_contact,
+            &self.expected_delivery,
+            self.expected_destination,
+            trusted_now,
+        )
+        .map_err(|_| WalletError::Request)
+    }
+}
+
 impl SignedInput<'_> {
     /// Join validation to the exact persisted draft row, before preparation.
     /// Returned bytes are private input, never a status or telemetry field.
@@ -59,6 +115,38 @@ impl SignedInput<'_> {
             | Self::PaymentRequest { bytes, .. }
             | Self::ContextUnestablished { bytes }
             | Self::Unsupported { bytes } => bytes,
+            Self::ReceivingEnvelope(input) => input.bytes,
+        }
+    }
+
+    /// For native recipient acceptance, authenticate the protected original
+    /// and return the complete ordered signed history. The caller acquires and
+    /// accepts the separate exact contact review from the selected owner.
+    pub fn verify_receiving_envelope(&self, trusted_now: u64) -> Result<VerifiedShareProposal> {
+        match self {
+            Self::ReceivingEnvelope(input) => input.verify(trusted_now),
+            _ => Err(WalletError::Request),
+        }
+    }
+
+    pub(crate) fn receiving_policy(&self, trusted_now: u64) -> Result<CheckedReceivingPolicy> {
+        match self {
+            Self::Receiving {
+                bytes,
+                intended_contact,
+                expected_delivery,
+            }
+            | Self::PaymentRequest {
+                receiving_bundle: bytes,
+                intended_contact,
+                expected_delivery,
+                ..
+            } => validate_receiving(bytes, *intended_contact, expected_delivery, trusted_now),
+            Self::ReceivingEnvelope(input) => {
+                let proposal = input.verify(trusted_now)?;
+                Ok(proposal.receiving().checked_policy().clone())
+            }
+            _ => Err(WalletError::Request),
         }
     }
 
@@ -77,7 +165,10 @@ impl SignedInput<'_> {
         match self {
             Self::Receiving {
                 intended_contact, ..
-            } => {
+            }
+            | Self::ReceivingEnvelope(ReceivingEnvelopeInput {
+                intended_contact, ..
+            }) => {
                 request_id.is_none()
                     && leg.root_hex == hex::encode(intended_contact.contact_exchange_bytes())
             }
@@ -103,6 +194,9 @@ impl SignedInput<'_> {
 
     fn byte_count(&self) -> Option<usize> {
         let main = self.raw_input_bytes().len();
+        if matches!(self, Self::ReceivingEnvelope(_)) {
+            return (main <= MAX_COMPLETE_BYTES).then_some(main);
+        }
         if main > OBJECT_CAP {
             return None;
         }
@@ -206,30 +300,29 @@ fn validate_row(
     let invalid = |_| RowObservation::Invalid;
     match input {
         SignedInput::Receiving {
-            bytes,
-            intended_contact,
-            expected_delivery,
+            expected_delivery, ..
         } => {
             if expected_delivery.purpose() != Purpose::Delivery {
                 return Err(RowObservation::UnsupportedPurpose);
             }
-            validate_receiving(bytes, *intended_contact, expected_delivery, now)
-                .map_err(invalid)?;
+            input.receiving_policy(now).map_err(invalid)?;
             Ok(account_context(expected_delivery))
+        }
+        SignedInput::ReceivingEnvelope(envelope) => {
+            envelope.verify(now).map_err(invalid)?;
+            Ok(account_context(&envelope.expected_delivery))
         }
         SignedInput::PaymentRequest {
             bytes,
             intended_contact,
             intended_payer,
-            receiving_bundle,
             expected_delivery,
+            ..
         } => {
             if expected_delivery.purpose() != Purpose::Delivery {
                 return Err(RowObservation::UnsupportedPurpose);
             }
-            let policy =
-                validate_receiving(receiving_bundle, *intended_contact, expected_delivery, now)
-                    .map_err(invalid)?;
+            let policy = input.receiving_policy(now).map_err(invalid)?;
             let context = account_context(expected_delivery);
             let request =
                 SignedPaymentRequest::parse(bytes).map_err(|_| RowObservation::Invalid)?;

@@ -1894,6 +1894,18 @@ recipient owner but starts no financial service; label it as planning at the
 retained authenticated cut requiring current spending review. The managed route
 additionally checks current native chain trust and an already provisioned owner.
 
+For a protected `DraftFormat::VerifiedReceiving` draft, get the input from
+`DraftView::signed_receiving_input` using the authenticated account route.
+Keep the input in Rust. `verify_receiving_envelope` returns the complete
+ordered signed history for separate exact recipient acceptance. Planning and
+Review reauthenticate the protected envelope against its saved destination,
+delivery generation, row root and the selected account context. The current
+owner must return the same signed policy before the plan is published.
+A different accepted policy requires explicit revalidation of the intended
+recipient and, when needed, an edit to the protected draft. The ordinary
+verified-receiving payment requires an empty recipient message. Preserve
+any saved text until the user deliberately edits it.
+
 [`W16-W20-BACKEND.md`](W16-W20-BACKEND.md#s02-exact-non-spending-single-send-planning)
 documents the full caller, exact native/token Max, explicit fee choices,
 profile-dependent admission grammar, separate expiry facts and unavailable
