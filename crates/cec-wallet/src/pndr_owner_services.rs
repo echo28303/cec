@@ -6973,20 +6973,22 @@ impl PndrOwnerServices {
     }
 
     #[cfg(feature = "pndr-local-network-candidate")]
-    pub(crate) fn is_gui_s02_r2_recipient_history(&self) -> bool {
-        self.config.endpoint_root
-            == Path::new(cec_core::pndr_dpos_s06_binding::GUI_S02_R2_ROOT).join("q")
-            && self.is_w16_w20_s07_history()
+    pub(crate) fn is_gui_s02_recipient_history(&self) -> bool {
+        use cec_core::pndr_dpos_s06_binding::{GUI_S02_R2_ROOT, GUI_S02_R3_ROOT};
+        self.is_w16_w20_s07_history()
+            && [GUI_S02_R2_ROOT, GUI_S02_R3_ROOT].into_iter().any(|root| {
+                self.config.endpoint_root.as_os_str() == Path::new(root).join("q").as_os_str()
+            })
     }
 
     #[cfg(feature = "pndr-local-network-candidate")]
-    pub(crate) fn advance_gui_s02_r2_recipient_history(
+    pub(crate) fn advance_gui_s02_recipient_history(
         &self,
         wallet: &mut WalletV2,
         view: &mut VerifiedIncremental,
         deadline: Instant,
     ) -> Result<()> {
-        if !self.is_gui_s02_r2_recipient_history() {
+        if !self.is_gui_s02_recipient_history() {
             return Err(WalletError::RecoveryGuarded);
         }
         let height = self.available_w16_w20_s06_history(view.height());
@@ -8347,7 +8349,7 @@ impl PndrOwnerServices {
         // fixture root. Only the path-only request and encrypted catalog
         // objects cross this transport boundary. Opening keys stays in root.
         #[cfg(feature = "pndr-local-network-candidate")]
-        let transport = if self.is_gui_s02_r2_recipient_history()
+        let transport = if self.is_gui_s02_recipient_history()
             && self.config.discovery_original
                 == self.config.endpoint_root.join("own-receive-original")
             && self.config.receive_enrollment

@@ -163,6 +163,12 @@ pub(crate) fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, D
                     | crate::pndr_api::Command::RequestOriginal { .. }
                     | crate::pndr_api::Command::ExportFixedRequest { .. }
             }
+        )
+        || matches!(
+            command,
+            TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Confirm { quote, .. }
+            } if quote.request_id.is_none()
         );
     // Contact history/review and exact acceptance perform current authenticated
     // provider checks and can synchronously publish protected private state.
@@ -170,6 +176,8 @@ pub(crate) fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, D
     // Portable request admission also commits its original through the actual
     // protected publisher; its reply must cover that durable operation. An S02
     // contribution also publishes its exact approval and budget before reply.
+    // Ordinary Confirm synchronously retains the exact workflow. In R2 the
+    // protected publication alone took about 840ms, beyond ACTOR_WAIT.
     // Reply delivery and original-ID reads grant no financial authority.
     // Framing and admission queues retain their existing finite bounds.
     if extended {
@@ -3011,10 +3019,23 @@ mod tests {
                 valid_until: 100,
                 service_allowance: ServiceAllowance::Covered,
             };
+            let confirm = TypedRuntimeCommand::ContactPayment {
+                operation: Command::Confirm {
+                    command_id: "01".repeat(16),
+                    quote: quote.clone(),
+                },
+            };
+            confirm.validate().unwrap();
+            assert_eq!(
+                command_reply_waits(&confirm),
+                (Duration::from_secs(30), Duration::from_secs(62))
+            );
+            let mut request_quote = quote.clone();
+            request_quote.request_id = Some("99".repeat(32));
             for operation in [
                 Command::Confirm {
                     command_id: "01".repeat(16),
-                    quote: quote.clone(),
+                    quote: request_quote,
                 },
                 Command::Reserve {
                     command_id: "01".repeat(16),
