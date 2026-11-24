@@ -810,7 +810,7 @@ mod tests {
             service_allowance: api::ServiceAllowance::Covered,
         };
         let mut read = repeat_source_read(quote.clone(), false);
-        assert!(read.repeat_payment() == Some(payment));
+        assert!(read.repeat_payment() == quote.legs.first().cloned());
 
         let observation = read.observation.take().unwrap();
         read.historical = Some(ResponseStatus::Unknown);

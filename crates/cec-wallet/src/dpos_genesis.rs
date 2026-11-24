@@ -3298,8 +3298,12 @@ mod p3 {
             let tokens: Vec<_> = allocations.iter().zip(plan.config.classes).filter_map(
                 |(row, class)| (class == gp::AllocationClass::Token).then_some((row.asset, row.amount, row.owner)),
             ).collect();
-            assert_eq!(tokens, [([1; 32], 85, owners[0]), ([1; 32], 1, reserve),
-                                ([1; 32], 1, reserve), ([1; 32], 1, reserve)]);
+            assert!(tokens == [
+                ([1; 32], 85, owners[0]),
+                ([1; 32], 1, reserve),
+                ([1; 32], 1, reserve),
+                ([1; 32], 1, reserve),
+            ]);
             assert_eq!(allocation_plan(Path::new(GUI_S07_R1_ROOT), &owners, reserve, None).unwrap().len(),
                        allocations.len() - 3);
         }
