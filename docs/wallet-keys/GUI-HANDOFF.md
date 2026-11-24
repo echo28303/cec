@@ -1946,6 +1946,14 @@ and any returned route, including the possibility of completed retention before
 a failure. Reauthenticate and discover that exact original with
 `open_original_with_client`; never reconstruct it from editor fields.
 
+For the single-payment workspace backed by a `VerifiedReceiving` draft, use
+`working_draft_payment_original` before publishing an editable draft and
+before edit, discard, planning or approval. The native lookup derives the
+exact original from the protected working head and authenticated account.
+An owning route keeps that head in Activity. A partial or unreadable exact
+record keeps it guarded. Bounded Activity coverage alone cannot prove
+absence. An unrelated or successor head keeps its own identity.
+
 `NativeApprovedSend::deliver_once` returns the original along with the actual
 `RuntimeResponse` or transport error. Use `query_with_client` for read-only
 reconciliation. `ResponseStatus::Accepted` means actor acceptance only. For an
@@ -1956,6 +1964,14 @@ that recipient's own verified eligibility. Do not infer receipt by a person from
 the legacy `display` field or introduce read receipts. Attempted/Unknown keeps
 the original and reservations. Use the integrated passive Activity sequence
 below for routine observation.
+
+`OriginalCommandRoute::delivery_evidence` reads protected local attempt
+evidence for this exact route. It distinguishes retention before any attempt,
+a delivery lock with no authenticated attempt receipt, and an authenticated
+attempt receipt. Show these independently of historical transport, the actor's
+current observation and signed settlement. Cold Activity discovers the
+retained original through the native roster before opening its route for
+Check. A cold retained handle carries no one-use delivery grant.
 
 The isolated S03 fixture separates its explicit 1,800-second requested coverage
 from the original authenticated seven-day funded storage horizon used for
