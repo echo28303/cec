@@ -1854,9 +1854,12 @@ pub(super) fn run(workers: &Workers) {
                 return gui_s02_setup::run(&env, workers, &authorization);
             }
             [flag, name, original, request_sha256]
-                if flag == "--phase" && name == "gui-s02-accounting" =>
+                if flag == "--phase"
+                    && matches!(name.as_str(), "gui-s02-accounting" | "gui-s02-sender-accounting") =>
             {
-                return gui_s02_accounting::run(&env, original, request_sha256);
+                return gui_s02_accounting::run(
+                    &env, original, request_sha256, name == "gui-s02-accounting",
+                );
             }
             [flag, name, original, request_sha256]
                 if flag == "--phase" && name == "gui-s02-audit-attempt" =>

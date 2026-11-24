@@ -1156,7 +1156,10 @@ impl NativeWallet {
                 && !candidate.proof.is_empty()
                 && wallet.store.pndr_workflow_initial_protection(&command)?
                 && wallet.store.pndr_workflow_proof_dispatched(&command)?
-                && wallet.store.receipt(&candidate_id)?.is_some(),
+                && wallet
+                    .store
+                    .pndr_submission_acknowledgment(&command, Some(&outbox))?
+                    .is_some(),
         )?;
 
         let notes = wallet.store.nam_notes(None, 32)?;

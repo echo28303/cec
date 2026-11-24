@@ -375,7 +375,12 @@ fn recipient_evidence(
     })
 }
 
-pub(super) fn run(env: &SetupEnvironment<'_>, original: &str, request_sha256: &str) {
+pub(super) fn run(
+    env: &SetupEnvironment<'_>,
+    original: &str,
+    request_sha256: &str,
+    include_recipient: bool,
+) {
     let started = Instant::now();
     let id: [u8; 16] = hex::decode(original).unwrap().try_into().unwrap();
     assert_eq!(hex::encode(id), original);
@@ -466,39 +471,44 @@ pub(super) fn run(env: &SetupEnvironment<'_>, original: &str, request_sha256: &s
         .iter()
         .map(|output| output.commitment)
         .collect();
-    let recipient = recipient_evidence(
-        env,
-        &manifest,
-        RecipientSettlement {
-            root: &leg.payment.root_hex,
-            candidate: stored.candidate,
-            inclusion: stored.fees.collected.as_ref().unwrap().checkpoint.height,
-            principal: leg.payment.amount,
-            commitments: &commitments,
-            expected_index: Some(
-                stored
-                    .outputs
-                    .iter()
-                    .find(|output| !output.change)
-                    .unwrap()
-                    .index,
-            ),
-        },
-    );
-    let after_counts = monetary_counts(&env.genesis);
-    let before = before_counts.as_array().unwrap();
-    let after = after_counts.as_array().unwrap();
-    assert_eq!(before.len(), after.len());
-    let mut admissions = 0;
-    for (before, after) in before.iter().zip(after) {
-        assert_eq!(after["fee_market"], before["fee_market"]);
-        admissions += after["ordinary"]
-            .as_u64()
-            .unwrap()
-            .checked_sub(before["ordinary"].as_u64().unwrap())
-            .unwrap();
-    }
-    assert_eq!(admissions, 1);
+    let recipient = include_recipient.then(|| {
+        recipient_evidence(
+            env,
+            &manifest,
+            RecipientSettlement {
+                root: &leg.payment.root_hex,
+                candidate: stored.candidate,
+                inclusion: stored.fees.collected.as_ref().unwrap().checkpoint.height,
+                principal: leg.payment.amount,
+                commitments: &commitments,
+                expected_index: Some(
+                    stored
+                        .outputs
+                        .iter()
+                        .find(|output| !output.change)
+                        .unwrap()
+                        .index,
+                ),
+            },
+        )
+    });
+    let after_counts = include_recipient.then(|| monetary_counts(&env.genesis));
+    let admissions = after_counts.as_ref().map(|after| {
+        let before = before_counts.as_array().unwrap();
+        let after = after.as_array().unwrap();
+        assert_eq!(before.len(), after.len());
+        let mut admissions = 0;
+        for (before, after) in before.iter().zip(after) {
+            assert_eq!(after["fee_market"], before["fee_market"]);
+            admissions += after["ordinary"]
+                .as_u64()
+                .unwrap()
+                .checked_sub(before["ordinary"].as_u64().unwrap())
+                .unwrap();
+        }
+        assert_eq!(admissions, 1);
+        admissions
+    });
     let result = json!({
         "schema": "cec-wallet-gui-s02-accounting-v1",
         "original_id":original, "request_sha256":request_sha256,
