@@ -43,8 +43,16 @@ struct FundingEntry {
 }
 
 pub(in super::super) fn s05_recipient_preflight(env: &SetupEnvironment<'_>) {
+    mixed_recipient_preflight(env, GuiSelection::S05, "cec-wallet-gui-s05-recipient-provider-preflight-v1");
+}
+
+pub(in super::super) fn s07_recipient_preflight(env: &SetupEnvironment<'_>) {
+    mixed_recipient_preflight(env, GuiSelection::S07, "cec-wallet-gui-s07-recipient-provider-preflight-v1");
+}
+
+fn mixed_recipient_preflight(env: &SetupEnvironment<'_>, selection: GuiSelection, schema: &str) {
     let started = Instant::now();
-    let manifest = selected_manifest(env, GuiSelection::S05);
+    let manifest = selected_manifest(env, selection);
     let q: Value = load("receiving-evidence.json");
     let r: Value = load("receiving-evidence-r.json");
     assert_ne!(q["contact_root"], r["contact_root"]);
@@ -58,7 +66,7 @@ pub(in super::super) fn s05_recipient_preflight(env: &SetupEnvironment<'_>) {
     println!(
         "{}",
         json!({
-            "schema": "cec-wallet-gui-s05-recipient-provider-preflight-v1", "passed": true,
+            "schema": schema, "passed": true,
             "funded_until": manifest["funded_until"], "q": q_providers, "r": r_providers,
             "validator_counts_before": before, "validator_counts_after": after,
             "elapsed_seconds": started.elapsed().as_secs_f64(),

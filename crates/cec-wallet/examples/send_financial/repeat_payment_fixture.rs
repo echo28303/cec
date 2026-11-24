@@ -2,7 +2,7 @@
 use super::*;
 use cec_wallet::native_network::{
     NativeActivityFilter, NativeActivityKey, NativeActivityWindow, NativeLogicalActivityKind,
-    NativeLogicalActivityStatus, NativeRepeatDraftId, NativeRepeatError,
+    NativeLogicalActivityStatus, NativeRepeatDraftId, NativeRepeatError, ReceivingDraftEdit,
 };
 
 fn activity(
@@ -351,14 +351,12 @@ pub(super) fn approve_draft(owner: &mut Owner, client: &Arc<RuntimeClient>, orig
     assert_eq!(saved.revision, identity.revision);
     assert_eq!(saved.selected_fee, None);
     assert!(saved.fields.rows[0].payment == original.quote.legs[0].payment);
-    let delivery = payment_input_context(owner);
-    let inputs = [payment_input(&saved.fields.rows[0].input, &delivery)];
-    let fee = 2;
+    let input = saved.signed_receiving_input(&owner.account).unwrap();
+    let proposal = input.verify_receiving_envelope(now()).unwrap();
+    let inputs = [input];
     let choices = || SendChoices {
         maximum: false,
-        fee: FeeChoice::Custom {
-            atoms: fee.to_string(),
-        },
+        fee: FeeChoice::Custom { atoms: "2".into() },
         deadline: DeadlineChoice::NoExpiration,
     };
     assert!(
@@ -377,17 +375,36 @@ pub(super) fn approve_draft(owner: &mut Owner, client: &Arc<RuntimeClient>, orig
             .is_err()
     );
     let revision = random();
-    let mut fields = saved.fields.clone();
-    fields.fee = fee;
+    let intake = owner
+        .network
+        .begin_share_intake(&owner.wallet, &owner.session, &owner.account)
+        .unwrap();
+    let prepared = owner
+        .network
+        .prepare_receiving_draft_edit(
+            &owner.account,
+            &proposal,
+            ReceivingDraftEdit {
+                id: identity.id,
+                parent: Some(identity.revision),
+                revision,
+                asset: NATIVE,
+                amount: original.quote.legs[0].payment.amount,
+                memo: String::new(),
+                private_note: String::new(),
+            },
+        )
+        .unwrap();
     owner
         .network
-        .edit_draft(
-            &owner.network.token().unwrap(),
+        .edit_receiving_draft(
+            &intake,
+            &owner.wallet,
+            &owner.session,
             &owner.account,
-            identity.id,
-            Some(identity.revision),
-            revision,
-            fields,
+            &proposal,
+            prepared,
+            || Ok(()),
         )
         .unwrap();
     assert!(
@@ -438,7 +455,7 @@ pub(super) fn resume_draft_review(
         .unwrap();
     assert_ne!(saved.revision, identity.revision);
     assert_eq!(saved.parent, Some(identity.revision));
-    assert_eq!(saved.selected_fee, Some(2));
+    assert_eq!(saved.selected_fee, None);
     assert!(saved.fields.memo.is_empty() && saved.fields.private_note.is_empty());
     assert_eq!(saved.fields.request_id, None);
     assert_eq!(saved.fields.rows.len(), 1);
@@ -480,9 +497,9 @@ fn review_draft(
         .draft(&owner.network.token().unwrap(), &owner.account, identity.id)
         .unwrap();
     assert_eq!(saved.revision, revision);
-    let fee = saved.selected_fee.unwrap();
-    let delivery = payment_input_context(owner);
-    let inputs = [payment_input(&saved.fields.rows[0].input, &delivery)];
+    assert_eq!(saved.selected_fee, None);
+    let fee = 2u64;
+    let inputs = [saved.signed_receiving_input(&owner.account).unwrap()];
     let plan = owner
         .network
         .plan_send(

@@ -1685,7 +1685,9 @@ pub struct RepeatRecipient {
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RepeatReceiving {
     Current {
-        signed_bundle_b64: String,
+        receiving_package_b64: String,
+        destination: crate::Id,
+        delivery_generation: u64,
         checked_at: u64,
         valid_until: u64,
     },
@@ -1699,16 +1701,22 @@ impl RepeatRecipient {
             && self.private_selection != [0; 32]
             && match &self.receiving {
                 RepeatReceiving::Current {
-                    signed_bundle_b64,
+                    receiving_package_b64,
+                    destination,
+                    delivery_generation,
                     checked_at,
                     valid_until,
                 } => {
-                    let bytes = cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64;
-                    *checked_at > 0
+                    const RECORD_BYTES: usize = cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64;
+                    const PACKAGE_BYTES: usize = crate::receiving_package::MAX_PACKAGE_BYTES;
+                    *destination != [0; 32]
+                        && *delivery_generation != 0
+                        && *checked_at > 0
                         && checked_at < valid_until
-                        && signed_bundle_b64.len() == bytes.div_ceil(3) * 4
-                        && cec_api::decode(signed_bundle_b64, bytes).is_ok_and(|raw| {
-                            raw.len() == bytes && cec_api::encode(&raw) == *signed_bundle_b64
+                        && receiving_package_b64.len() <= PACKAGE_BYTES.div_ceil(3) * 4
+                        && cec_api::decode(receiving_package_b64, PACKAGE_BYTES).is_ok_and(|raw| {
+                            raw.len() >= RECORD_BYTES
+                                && cec_api::encode(&raw) == *receiving_package_b64
                         })
                 }
                 RepeatReceiving::NeedsCurrentRecipient | RepeatReceiving::AssetUnavailable => true,

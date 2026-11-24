@@ -3,7 +3,7 @@
 use super::*;
 use crate::personal_records::{
     Appearance, BatchTemplateLeg, ContactProvenance, PersonalAccount, PersonalMutation,
-    PersonalSnapshot, PersonalStore, PersonalSummary, PersonalValue,
+    PersonalMutationReceipt, PersonalSnapshot, PersonalStore, PersonalSummary, PersonalValue,
 };
 use crate::wallet_recovery_package::portable::InactiveImport;
 use cec_wallet_catalog::{BackendReference, ImportedIdentity, ImportedOrigin, Scope};
@@ -42,6 +42,18 @@ pub struct PersonalContextView {
     pub configuration: Id,
     pub profile: Id,
     pub genesis: Id,
+}
+
+impl From<PersonalContextView> for ImportedIdentity {
+    fn from(view: PersonalContextView) -> Self {
+        Self {
+            owner: view.owner,
+            network: view.network,
+            configuration: view.configuration,
+            profile: view.profile,
+            genesis: view.genesis,
+        }
+    }
 }
 
 /// Advisory destination metadata; this view carries no recipient acceptance.
@@ -590,6 +602,118 @@ impl NativeWallet {
             .publish_session(session, || result)
             .map_err(refused)
     }
+
+    /// The native desktop host can order final selection against its current
+    /// workspace. The guard runs once around the short atomic rename, under
+    /// the selected CURRENT lease, and must not reenter native wallet code.
+    /// A guard refusal leaves only the original authenticated candidate.
+    pub fn mutate_personal_records_guarded(
+        &self,
+        session: &Session,
+        records: &PersonalRecords,
+        mutation: &PersonalMutation,
+        admit: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+    ) -> Result<PersonalMutationReceipt> {
+        self.mutate_personal_records_matching_guarded(session, records, mutation, |_| Ok(()), admit)
+    }
+
+    pub(crate) fn mutate_personal_records_matching_guarded(
+        &self,
+        session: &Session,
+        records: &PersonalRecords,
+        mutation: &PersonalMutation,
+        check_origin: impl FnOnce(Option<&PersonalValue>) -> Result<()>,
+        mut admit: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+    ) -> Result<PersonalMutationReceipt> {
+        let _current = crate::protected_setup::current_read_lease(&self.directory)?;
+        self.check_personal(session, records)?;
+        let snapshot = records.store.mutate_guarded(
+            mutation,
+            check_origin,
+            || self.check_personal(session, records),
+            |select| {
+                admit(&mut || {
+                    self.authority
+                        .publish_session_cached(session, &mut *select)
+                        .map_err(refused)?
+                })
+            },
+        )?;
+        let revision = snapshot.mutation_revision(mutation.request_id)?;
+        self.authority
+            .publish_session(session, || PersonalMutationReceipt {
+                record_id: mutation.record_id,
+                revision,
+            })
+            .map_err(refused)
+    }
+
+    /// Authenticate and finish the exact pending Contact edit from an earlier
+    /// process. An unrelated personal candidate stays with its own recovery path.
+    pub fn recover_contact_mutation_guarded(
+        &self,
+        session: &Session,
+        records: &PersonalRecords,
+        admit: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+    ) -> Result<Option<PersonalMutationReceipt>> {
+        self.recover_personal_mutation_matching_guarded(
+            session,
+            records,
+            |origin| {
+                if matches!(origin, PersonalValue::Contact { .. }) {
+                    Ok(())
+                } else {
+                    Err(WalletError::UnknownOperation)
+                }
+            },
+            admit,
+        )
+    }
+
+    /// Discover a recoverable sealed Contact action without selecting it.
+    pub fn pending_contact_mutation(
+        &self,
+        session: &Session,
+        records: &PersonalRecords,
+    ) -> Result<bool> {
+        self.check_personal(session, records)?;
+        let pending = records
+            .store
+            .pending_contact_mutation(|| self.check_personal(session, records))?;
+        self.authority
+            .publish_session(session, || pending)
+            .map_err(refused)
+    }
+
+    pub(crate) fn recover_personal_mutation_matching_guarded(
+        &self,
+        session: &Session,
+        records: &PersonalRecords,
+        check_origin: impl FnOnce(&PersonalValue) -> Result<()>,
+        mut admit: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+    ) -> Result<Option<PersonalMutationReceipt>> {
+        let _current = crate::protected_setup::current_read_lease(&self.directory)?;
+        self.check_personal(session, records)?;
+        let original = records.store.recover_guarded_mutation(
+            check_origin,
+            || self.check_personal(session, records),
+            |select| {
+                admit(&mut || {
+                    self.authority
+                        .publish_session_cached(session, &mut *select)
+                        .map_err(refused)?
+                })
+            },
+        )?;
+        self.authority
+            .publish_session(session, || {
+                original.map(|(record_id, revision)| PersonalMutationReceipt {
+                    record_id,
+                    revision,
+                })
+            })
+            .map_err(refused)
+    }
     pub(crate) fn with_current_batch_template<T>(
         &self,
         session: &Session,
@@ -633,6 +757,50 @@ impl NativeWallet {
         self.authority
             .publish_session(session, || result)
             .map_err(refused)
+    }
+
+    /// Read one exact selected Contact destination at its protected revision.
+    /// Returned fields are advisory. This does not acquire recipient trust.
+    pub fn selected_contact_destination(
+        &self,
+        session: &Session,
+        records: &PersonalRecords,
+        record_id: Id,
+        revision: Id,
+        offset: usize,
+    ) -> Result<ContactDestinationView> {
+        let _current = crate::protected_setup::current_read_lease(&self.directory)?;
+        self.check_personal(session, records)?;
+        records.store.with_current_contact(
+            record_id,
+            revision,
+            || self.check_personal(session, records),
+            |value| {
+                let PersonalValue::Contact {
+                    recipient,
+                    identity,
+                    additional_destinations,
+                    ..
+                } = value
+                else {
+                    return Err(WalletError::UnknownOperation);
+                };
+                let (recipient, identity) = if offset == 0 {
+                    (*recipient, *identity)
+                } else {
+                    let destination = additional_destinations
+                        .get(offset - 1)
+                        .ok_or(WalletError::UnknownOperation)?;
+                    (destination.recipient, destination.identity)
+                };
+                self.authority
+                    .publish_session_cached(session, || ContactDestinationView {
+                        recipient,
+                        context: context_view(identity),
+                    })
+                    .map_err(refused)
+            },
+        )
     }
     pub fn preview_personal_application(
         &self,

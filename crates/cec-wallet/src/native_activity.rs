@@ -268,7 +268,7 @@ impl ActivityRead {
 
     /// Use the exact retained owner command and verified inclusion, before
     /// either is projected into Activity display fields.
-    pub(super) fn repeat_payment(&self) -> Option<crate::pndr_api::PaymentLeg> {
+    pub(super) fn repeat_payment(&self) -> Option<crate::pndr_api::QuoteLeg> {
         let Command::Confirm { quote, .. } = self.operation().ok()? else {
             return None;
         };
@@ -288,7 +288,7 @@ impl ActivityRead {
         let [leg] = quote.legs.as_slice() else {
             return None;
         };
-        leg.payment.valid().then(|| leg.payment.clone())
+        leg.payment.valid().then(|| leg.clone())
     }
 
     pub(super) fn project(

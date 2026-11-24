@@ -60,6 +60,7 @@ pub enum Fixture {
     GuiS05R1,
     GuiS05R2,
     GuiS05R3,
+    GuiS07R1,
     W21ProtectionRepair,
 }
 impl Fixture {
@@ -95,6 +96,7 @@ impl Fixture {
             Self::GuiS05R1 => cec_core::pndr_dpos_s06_binding::GUI_S05_R1_ROOT,
             Self::GuiS05R2 => cec_core::pndr_dpos_s06_binding::GUI_S05_R2_ROOT,
             Self::GuiS05R3 => cec_core::pndr_dpos_s06_binding::GUI_S05_R3_ROOT,
+            Self::GuiS07R1 => cec_core::pndr_dpos_s06_binding::GUI_S07_R1_ROOT,
             Self::W21ProtectionRepair => cec_core::pndr_s28_grant::WALLET_W21_W27_S04_ROOT,
         })
     }
@@ -117,6 +119,7 @@ impl Fixture {
             Self::GuiS05R1 => Some("cec-wallet-gui-s05-batch-r1-selection-v1"),
             Self::GuiS05R2 => Some("cec-wallet-gui-s05-batch-r2-selection-v1"),
             Self::GuiS05R3 => Some("cec-wallet-gui-s05-batch-r3-selection-v1"),
+            Self::GuiS07R1 => Some("cec-wallet-gui-s07-repeat-r1-selection-v1"),
             _ => None,
         }
     }
@@ -127,6 +130,7 @@ impl Fixture {
             Self::GuiS02R3 | Self::GuiS03R1 => Some(3_600),
             Self::GuiS04R1 => Some(cec_core::pndr_dpos_s06_binding::GUI_S04_SERVICE_SECONDS),
             Self::GuiS05R1 | Self::GuiS05R2 | Self::GuiS05R3 => Some(cec_core::pndr_dpos_s06_binding::GUI_S05_SERVICE_SECONDS),
+            Self::GuiS07R1 => Some(cec_core::pndr_dpos_s06_binding::GUI_S07_SERVICE_SECONDS),
             _ => None,
         }
     }
@@ -989,9 +993,9 @@ impl NativeWallet {
         Ok(funding)
     }
 
-    /// Disposable S05 payer input evidence. Each note passes the owning
+    /// Disposable mixed-asset GUI payer input evidence. Each note passes the owning
     /// ordinary eligibility checks at the authenticated current cut.
-    pub fn fixture_gui_s05_funding(
+    pub fn fixture_gui_mixed_funding(
         &self,
         session: &Session,
         request: &crate::pndr_owner_setup::CreateWallet,
@@ -999,13 +1003,15 @@ impl NativeWallet {
         settings: &ServiceSettings,
         deadline: Instant,
     ) -> Result<Vec<(Id, u64, Id)>> {
-        use cec_core::pndr_dpos_s06_binding::{gui_runtime_role_root, is_gui_s05_root, verify};
+        use cec_core::pndr_dpos_s06_binding::{gui_mixed_service_seconds, gui_runtime_role_root, verify};
         let selected = self.selected(session)?;
         let descriptor = env.genesis.ledger().descriptor();
         require(descriptor.dpos_s06_local() && descriptor.network_admission_allowed())?;
         let permit = descriptor.local_pndr_authorization().ok_or(WalletError::Request)?;
         let binding = &permit.manifest()["pndr_binding"];
-        require(gui_runtime_role_root(&binding["schema_version"]).is_some_and(is_gui_s05_root))?;
+        require(gui_runtime_role_root(&binding["schema_version"])
+            .and_then(gui_mixed_service_seconds)
+            .is_some())?;
         let binding = verify(binding).map_err(|_| WalletError::Request)?;
         let payer = binding.owners.first().ok_or(WalletError::Request)?;
         require(payer.owner_root == selected.directory() && payer.owner_key == selected.public_owner()?)?;

@@ -35,6 +35,7 @@ pub use export::{
     NativeActivityExportReadback, NativeActivityExportSaved,
 };
 pub use history_export::{NativeHistoryExportFormat, NativeHistoryExportScope};
+pub(super) use repeat::RepeatOrigin;
 pub use repeat::{NativeRepeatDraft, NativeRepeatDraftId, NativeRepeatError};
 
 /// The owner page and the displayed page are each bounded independently.
@@ -248,7 +249,7 @@ pub struct NativeLogicalActivityDetail {
     #[serde(skip)]
     annotation_key: Option<ActivityAnnotationKey>,
     #[serde(skip)]
-    repeat_source: Option<crate::pndr_api::PaymentLeg>,
+    repeat_source: Option<crate::pndr_api::QuoteLeg>,
 }
 
 impl NativeLogicalActivityDetail {
@@ -545,7 +546,7 @@ fn project_outgoing(
     read: &ActivityRead,
     retained_at: Option<u64>,
     hide: bool,
-    repeat_source: Option<crate::pndr_api::PaymentLeg>,
+    repeat_source: Option<crate::pndr_api::QuoteLeg>,
 ) -> Result<NativeLogicalActivityDetail> {
     let view = read.project(source, wallet, hide)?;
     let (kind, annotation_kind) = match view.kind {

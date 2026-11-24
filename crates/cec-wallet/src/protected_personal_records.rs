@@ -116,6 +116,14 @@ impl std::fmt::Debug for PersonalStore {
 fn refused() -> WalletError {
     WalletError::RecoveryGuarded
 }
+fn mutation_origin<'a>(
+    old: &'a PersonalSnapshot,
+    mutation: &'a PersonalMutation,
+) -> Result<&'a PersonalValue> {
+    old.record_origin(mutation.record_id)
+        .or(mutation.value.as_ref())
+        .ok_or(WalletError::RecoveryGuarded)
+}
 fn absent(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(false),
@@ -527,6 +535,35 @@ impl PersonalStore {
         self.check(&admit)?;
         Ok(snapshot)
     }
+
+    pub(crate) fn with_current_contact<T>(
+        &self,
+        id: Id,
+        revision: Id,
+        admit: impl Fn() -> Result<()>,
+        present: impl FnOnce(&PersonalValue) -> Result<T>,
+    ) -> Result<T> {
+        self.check(&admit)?;
+        let lease = self.lease()?;
+        let snapshot = self.read(false)?;
+        let row = snapshot
+            .selected_records()
+            .find(|row| row.id == id)
+            .ok_or(WalletError::UnknownOperation)?;
+        if row.conflicted {
+            return Err(WalletError::PersonalConflict);
+        }
+        let value = row
+            .value
+            .filter(|value| matches!(value, PersonalValue::Contact { .. }))
+            .ok_or(WalletError::UnknownOperation)?;
+        if row.revision != revision {
+            return Err(WalletError::PersonalConflict);
+        }
+        files::lease_current(&self.key.root().join("setup.lock"), &lease)?;
+        self.check(&admit)?;
+        present(value)
+    }
     fn activity_selection(&self) -> Result<PersonalSelection> {
         if !absent(&self.key.root().join(CANDIDATE))? {
             return Err(WalletError::PersistenceUncertain);
@@ -729,10 +766,24 @@ impl PersonalStore {
         mutation: &PersonalMutation,
         admit: impl Fn() -> Result<()>,
     ) -> Result<PersonalSnapshot> {
+        self.mutate_guarded(mutation, |_| Ok(()), admit, |select| select())
+    }
+
+    pub(crate) fn mutate_guarded(
+        &self,
+        mutation: &PersonalMutation,
+        check_origin: impl FnOnce(Option<&PersonalValue>) -> Result<()>,
+        admit: impl Fn() -> Result<()>,
+        select: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+    ) -> Result<PersonalSnapshot> {
         self.check(&admit)?;
         let catalog = self.catalog()?;
         let _lease = self.lease()?;
         let old = self.read(true)?;
+        check_origin(
+            old.record_origin(mutation.record_id)
+                .or(mutation.value.as_ref()),
+        )?;
         for value in old
             .record_origin(mutation.record_id)
             .into_iter()
@@ -746,8 +797,53 @@ impl PersonalStore {
             self.value(value, &catalog)?;
         }
         let candidate = old.successor(mutation)?;
-        self.publish(&old, &candidate, &admit)?;
+        self.publish_guarded(&old, &candidate, &admit, select)?;
         Ok(candidate)
+    }
+
+    /// The caller qualifies the exact authenticated record family and source
+    /// while the selected base and pending candidate remain held.
+    pub(crate) fn recover_guarded_mutation(
+        &self,
+        check_origin: impl FnOnce(&PersonalValue) -> Result<()>,
+        admit: impl Fn() -> Result<()>,
+        select: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+    ) -> Result<Option<(Id, Id)>> {
+        self.check(&admit)?;
+        let _lease = self.lease()?;
+        let Some((old, candidate, mutation)) = self.pending_mutation()? else {
+            self.check(&admit)?;
+            return Ok(None);
+        };
+        check_origin(mutation_origin(&old, &mutation)?)?;
+        let revision = candidate.mutation_revision(mutation.request_id)?;
+        self.publish_guarded(&old, &candidate, &admit, select)?;
+        Ok(Some((mutation.record_id, revision)))
+    }
+
+    pub(crate) fn pending_contact_mutation(&self, admit: impl Fn() -> Result<()>) -> Result<bool> {
+        self.check(&admit)?;
+        let _lease = self.lease()?;
+        let pending = match self.pending_mutation()? {
+            Some((old, _, mutation)) => matches!(
+                mutation_origin(&old, &mutation)?,
+                PersonalValue::Contact { .. }
+            ),
+            None => false,
+        };
+        self.check(&admit)?;
+        Ok(pending)
+    }
+
+    fn pending_mutation(
+        &self,
+    ) -> Result<Option<(PersonalSnapshot, PersonalSnapshot, PersonalMutation)>> {
+        let Some(candidate) = self.pending()? else {
+            return Ok(None);
+        };
+        let old = self.read(true)?;
+        let mutation = old.retained_mutation(&candidate, None)?;
+        Ok(Some((old, candidate, mutation)))
     }
     /// Lock Catalog and setup before taking the checked Activity session and
     /// network selection in the caller. A captured sync store uses a separate
@@ -1021,6 +1117,16 @@ impl PersonalStore {
         candidate: &PersonalSnapshot,
         admit: &impl Fn() -> Result<()>,
     ) -> Result<()> {
+        self.publish_guarded(old, candidate, admit, |select| select())
+    }
+
+    fn publish_guarded(
+        &self,
+        old: &PersonalSnapshot,
+        candidate: &PersonalSnapshot,
+        admit: &impl Fn() -> Result<()>,
+        mut admit_selection: impl FnMut(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
         self.check(admit)?;
         let path = self.key.root().join(SELECTED);
         let stage = self.key.root().join(CANDIDATE);
@@ -1064,7 +1170,8 @@ impl PersonalStore {
             if self.read(true)? != *old {
                 return Err(WalletError::PersonalConflict);
             }
-            if !absent(&stage)? {
+            let staged = !absent(&stage)?;
+            if staged {
                 files::read(&stage, MAX_SNAPSHOT_BYTES + OVERHEAD)?;
                 OpenOptions::new()
                     .read(true)
@@ -1072,8 +1179,13 @@ impl PersonalStore {
                     .open(&stage)
                     .and_then(|f| f.sync_all())
                     .map_err(|_| WalletError::Io)?;
-                fs::rename(&stage, &path).map_err(|_| WalletError::PersistenceUncertain)?;
             }
+            admit_selection(&mut || {
+                if staged {
+                    fs::rename(&stage, &path).map_err(|_| WalletError::PersistenceUncertain)?;
+                }
+                Ok(())
+            })?;
             sync_selected(self.key.root()).map_err(|_| WalletError::PersistenceUncertain)
         };
         if let Some(life) = &self.sync_lifecycle {
@@ -1107,6 +1219,163 @@ mod tests {
             password: b"s02-disposable",
         }
     }
+
+    #[test]
+    fn guarded_contact_recovery_reopens_exact_candidate_and_preserves_successor() {
+        use crate::{native_session::NativeWallet, personal_records::ContactProvenance};
+
+        let root = std::env::temp_dir().join(format!(
+            "cec-personal-contact-{}-{}",
+            std::process::id(),
+            hex::encode(random().unwrap())
+        ));
+        crate::secret_store::create_private_dir(&root).unwrap();
+        let directory = root.join("custody");
+        let vault = [8; 32];
+        let mut custody = ProtectedSetup::create(
+            &directory,
+            vault,
+            Protection::Password {
+                slot: [1; 16],
+                password: b"s02-disposable",
+            },
+            [9; 32],
+            [3; 32],
+            "initial",
+        )
+        .unwrap();
+        custody.allocate_initial_catalog(credential()).unwrap();
+        drop(custody);
+        let open = || {
+            let (mut wallet, session) = NativeWallet::begin_open(&directory, vault)
+                .unwrap()
+                .open_methods(credential())
+                .unwrap();
+            let records = wallet
+                .open_personal_records(&session, credential())
+                .unwrap();
+            (wallet, session, records)
+        };
+        let (wallet, session, records) = open();
+        let destination = [1; 32];
+        let original = PersonalMutation {
+            request_id: [11; 32],
+            record_id: [12; 32],
+            expected_parent: None,
+            value: Some(PersonalValue::Contact {
+                name: "Saved recipient".into(),
+                recipient: destination,
+                identity: ImportedIdentity {
+                    owner: destination,
+                    network: [2; 32],
+                    configuration: [3; 32],
+                    profile: [4; 32],
+                    genesis: [5; 32],
+                },
+                provenance: ContactProvenance::UserEntered,
+                additional_destinations: vec![],
+                favorite: false,
+                private_note: String::new(),
+            }),
+        };
+        let selected = fs::read(directory.join(SELECTED)).unwrap();
+        let refused = wallet.mutate_personal_records_guarded(&session, &records, &original, |_| {
+            assert!(directory.join(CANDIDATE).is_file());
+            assert_eq!(fs::read(directory.join(SELECTED)).unwrap(), selected);
+            Err(WalletError::RecoveryGuarded)
+        });
+        assert!(matches!(refused, Err(WalletError::RecoveryGuarded)));
+        let retained = fs::read(directory.join(CANDIDATE)).unwrap();
+        drop((wallet, session, records));
+
+        let (wallet, session, records) = open();
+        assert!(wallet.pending_contact_mutation(&session, &records).unwrap());
+        let (foreign, foreign_session, foreign_records) = open();
+        assert!(matches!(
+            wallet.recover_contact_mutation_guarded(&foreign_session, &foreign_records, |select| {
+                select()
+            }),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        drop((foreign, foreign_session, foreign_records));
+        assert_eq!(fs::read(directory.join(CANDIDATE)).unwrap(), retained);
+        let receipt = wallet
+            .recover_contact_mutation_guarded(&session, &records, |select| select())
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.record_id, original.record_id);
+        assert_eq!(fs::read(directory.join(SELECTED)).unwrap(), retained);
+        let selected_destination = wallet
+            .selected_contact_destination(
+                &session,
+                &records,
+                receipt.record_id,
+                receipt.revision,
+                0,
+            )
+            .unwrap();
+        assert_eq!(selected_destination.recipient, destination);
+        assert!(!wallet.pending_contact_mutation(&session, &records).unwrap());
+
+        let mut successor = original.clone();
+        successor.request_id = [13; 32];
+        successor.expected_parent = Some(receipt.revision);
+        let Some(PersonalValue::Contact { favorite, .. }) = &mut successor.value else {
+            unreachable!()
+        };
+        *favorite = true;
+        let newer = wallet
+            .mutate_personal_records_guarded(&session, &records, &successor, |select| select())
+            .unwrap();
+        assert_ne!(newer.revision, receipt.revision);
+        let replay = wallet
+            .mutate_personal_records_guarded(&session, &records, &original, |select| select())
+            .unwrap();
+        assert!(replay == receipt);
+        assert!(matches!(
+            wallet.selected_contact_destination(
+                &session,
+                &records,
+                receipt.record_id,
+                receipt.revision,
+                0
+            ),
+            Err(WalletError::PersonalConflict)
+        ));
+        assert_eq!(
+            wallet
+                .search_contacts(&session, &records, "saved", true, 1)
+                .unwrap()[0]
+                .revision,
+            newer.revision
+        );
+
+        let unrelated = PersonalMutation {
+            request_id: [14; 32],
+            record_id: [15; 32],
+            expected_parent: None,
+            value: Some(PersonalValue::Category {
+                name: "unrelated".into(),
+            }),
+        };
+        assert!(
+            wallet
+                .mutate_personal_records_guarded(&session, &records, &unrelated, |_| Err(
+                    WalletError::RecoveryGuarded
+                ))
+                .is_err()
+        );
+        let retained = fs::read(directory.join(CANDIDATE)).unwrap();
+        assert!(!wallet.pending_contact_mutation(&session, &records).unwrap());
+        assert!(matches!(
+            wallet.recover_contact_mutation_guarded(&session, &records, |select| select()),
+            Err(WalletError::UnknownOperation)
+        ));
+        assert_eq!(fs::read(directory.join(CANDIDATE)).unwrap(), retained);
+        drop((wallet, session, records));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn native_reopens_only_the_exact_personal_initialization_candidate() {
         use crate::native_session::NativeWallet;

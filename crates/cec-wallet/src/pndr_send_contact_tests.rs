@@ -397,13 +397,29 @@ fn exact_acceptance_preserves_legacy_encoding_and_rejects_signed_retargeting() {
     };
     let selected = context();
     let current = RepeatReceiving::Current {
-        signed_bundle_b64: cec_api::encode(&raw),
+        receiving_package_b64: cec_api::encode(&raw),
+        destination: destination(),
+        delivery_generation: 1,
         checked_at: NOW,
         valid_until: 200,
     };
-    assert!(good(repeat_receiving(&initial, &selected, NOW, Some(&trusted), None)) == current);
+    assert!(
+        good(repeat_receiving(
+            &initial,
+            &selected,
+            NOW,
+            Some(&trusted),
+            None
+        )) == current
+    );
     assert!(matches!(
-        good(repeat_receiving(&initial, &selected, 200, Some(&trusted), None)),
+        good(repeat_receiving(
+            &initial,
+            &selected,
+            200,
+            Some(&trusted),
+            None
+        )),
         RepeatReceiving::NeedsCurrentRecipient
     ));
     assert!(matches!(
@@ -411,7 +427,13 @@ fn exact_acceptance_preserves_legacy_encoding_and_rejects_signed_retargeting() {
         RepeatReceiving::NeedsCurrentRecipient
     ));
     assert!(
-        good(repeat_receiving(&initial, &selected, NOW, None, Some(destination()))) == current
+        good(repeat_receiving(
+            &initial,
+            &selected,
+            NOW,
+            None,
+            Some(destination())
+        )) == current
     );
     let mut wrong_acceptance = trusted.clone();
     wrong_acceptance.exact.as_mut().unwrap().bundle_id[0] ^= 1;
@@ -422,7 +444,13 @@ fn exact_acceptance_preserves_legacy_encoding_and_rejects_signed_retargeting() {
     let mut bad_signature = initial.clone();
     bad_signature.history[0][BUNDLE_BODY_LEN] ^= 1;
     assert!(matches!(
-        good(repeat_receiving(&bad_signature, &selected, NOW, Some(&trusted), None)),
+        good(repeat_receiving(
+            &bad_signature,
+            &selected,
+            NOW,
+            Some(&trusted),
+            None
+        )),
         RepeatReceiving::NeedsCurrentRecipient
     ));
 
@@ -446,10 +474,23 @@ fn exact_acceptance_preserves_legacy_encoding_and_rejects_signed_retargeting() {
     good(audit_contact_data(&maintained));
     good(audit_contact_acceptance(root, &original, &maintained));
     good(matches_accepted_destination(root, &original, &next));
-    assert!(matches!(
-        good(repeat_receiving(&maintained, &selected, NOW, Some(&trusted), None)),
-        RepeatReceiving::NeedsCurrentRecipient
-    ));
+    assert!(
+        good(repeat_receiving(
+            &maintained,
+            &selected,
+            NOW,
+            Some(&trusted),
+            None
+        )) == RepeatReceiving::Current {
+            receiving_package_b64: cec_api::encode(&good(
+                crate::receiving_package::encode_history(&maintained.history)
+            )),
+            destination: destination(),
+            delivery_generation: 1,
+            checked_at: NOW,
+            valid_until: 200,
+        }
+    );
 
     let redirected = good(crate::nam_owner_from_seed(&[31; 32]));
     assert_ne!(redirected, destination());
@@ -469,6 +510,16 @@ fn exact_acceptance_preserves_legacy_encoding_and_rejects_signed_retargeting() {
     // The old original remains valid historical DATA even while current policy
     // requires another explicit acceptance.
     good(audit_contact_acceptance(root, &original, &changed_history));
+    assert!(matches!(
+        good(repeat_receiving(
+            &changed_history,
+            &selected,
+            NOW,
+            Some(&trusted),
+            None
+        )),
+        RepeatReceiving::NeedsCurrentRecipient
+    ));
     assert!(matches!(
         matches_accepted_destination(root, &original, &changed),
         Err(WalletError::RecoveryGuarded)

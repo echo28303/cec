@@ -68,6 +68,16 @@ pub struct ContactDestination {
     pub identity: ImportedIdentity,
 }
 
+impl ContactDestination {
+    pub fn validate(&self) -> Result<()> {
+        if destination(self.recipient, &self.identity) {
+            Ok(())
+        } else {
+            Err(WalletError::Address)
+        }
+    }
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -178,6 +188,13 @@ pub struct PersonalMutation {
     pub expected_parent: Option<Id>,
     /// None selects a durable deletion tombstone.
     pub value: Option<PersonalValue>,
+}
+
+/// Exact identity of one ordinary protected PersonalRecords revision.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PersonalMutationReceipt {
+    pub record_id: Id,
+    pub revision: Id,
 }
 /// Explicit resolution of precisely the currently observed competing heads.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -895,6 +912,14 @@ impl PersonalSnapshot {
         candidate: &Self,
         record: Id,
     ) -> Result<PersonalMutation> {
+        self.retained_mutation(candidate, Some(record))
+    }
+
+    pub(crate) fn retained_mutation(
+        &self,
+        candidate: &Self,
+        record: Option<Id>,
+    ) -> Result<PersonalMutation> {
         if candidate.revisions.len() != self.revisions.len() + 1 {
             return refused();
         }
@@ -908,7 +933,7 @@ impl PersonalSnapshot {
             .iter()
             .find(|event| !selected_requests.contains(&event.mutation.request_id))
             .ok_or(WalletError::RecoveryGuarded)?;
-        if event.mutation.record_id != record {
+        if record.is_some_and(|record| event.mutation.record_id != record) {
             return Err(WalletError::UnknownOperation);
         }
         if !event.resolved_heads.is_empty() || self.successor(&event.mutation)? != *candidate {

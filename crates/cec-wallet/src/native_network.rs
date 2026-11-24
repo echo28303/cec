@@ -323,9 +323,13 @@ struct Draft {
     #[serde(default, skip_serializing_if = "is_false")]
     repeat_payment: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    repeat_origin: Option<logical_activity::RepeatOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     receiving_input: Option<ReceivingDraftInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fixed_request_input: Option<FixedRequestDraftInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    composition: Option<batch_editor::ManagedBatchProvenance>,
 }
 
 /// Independently checked receiving terms retained with the unchanged signed
@@ -340,6 +344,7 @@ pub struct ReceivingDraftInput {
 #[derive(Clone, Copy)]
 pub enum DraftFormat {
     VerifiedReceiving(ReceivingDraftInput),
+    VerifiedRepeat(ReceivingDraftInput, logical_activity::NativeActivityKey),
     VerifiedFixedRequest(FixedRequestDraftInput),
     ExternalApp,
     Repeat,
@@ -460,10 +465,13 @@ impl State {
                         .all(|p| p.id != d.id && !p.account.same_source(&d.account))
                     && context_valid(d.account.context.into())
                     && (!d.repeat_payment || d.batch.is_none())
+                    && d.repeat_origin.as_ref().is_none_or(|origin| {
+                        d.composition.is_none() && origin.structurally_valid(d)
+                    })
                     && d.receiving_input.is_none_or(|input| {
                         input.destination != [0; 32]
                             && input.delivery_generation != 0
-                            && !d.repeat_payment
+                            && (!d.repeat_payment || d.repeat_origin.is_some())
                             && d.batch.is_none()
                             && d.fields.request_id.is_none()
                             && d.fields.fee == 0
@@ -495,6 +503,7 @@ impl State {
                         &d.fields,
                         d.batch_receiving_inputs(),
                     )?
+                    && batch_editor::managed_composition_draft_valid(d)?
                     && match &d.batch {
                         None => d.fields.rows.len() <= input::MAX_INPUT_ROWS,
                         Some(batch) => {
@@ -574,12 +583,23 @@ pub struct DraftView {
 }
 
 impl DraftView {
+    /// Reference captured from the authenticated historical activity. Earlier
+    /// Repeat records have no such association and are not inferred from terms.
+    pub fn repeat_source(&self) -> Option<logical_activity::NativeActivityKey> {
+        match self.format {
+            DraftFormat::VerifiedRepeat(_, source) => Some(source),
+            _ => None,
+        }
+    }
+
     /// Borrow the exact signed input from a selected verified receiving draft.
     /// Each financial use also checks this input against its own protected read
     /// of the slot. The view and input alone carry no operating authority.
     pub fn signed_receiving_input(&self, account: &AccountRoute) -> Result<SignedInput<'_>> {
-        let (DraftFormat::VerifiedReceiving(expected), [row]) =
-            (self.format, self.fields.rows.as_slice())
+        let (
+            DraftFormat::VerifiedReceiving(expected) | DraftFormat::VerifiedRepeat(expected, _),
+            [row],
+        ) = (self.format, self.fields.rows.as_slice())
         else {
             return Err(WalletError::Request);
         };
@@ -802,7 +822,8 @@ impl NativeNetwork {
         .map(|(network, _)| network)
     }
 
-    /// Recover an admitted verified-draft write interrupted after its
+    /// Recover an admitted verified receiving, Repeat, request or batch draft
+    /// write interrupted after its
     /// authenticated candidate was recorded. Requires a freshly selected
     /// operational account and the independently intended installed network.
     /// Refuses unrelated pending operations and never creates a new intent.
@@ -944,6 +965,34 @@ impl NativeNetwork {
             let current_position = old
                 .as_ref()
                 .map_or(before.drafts.len(), |(index, _)| *index);
+            if let Some(origin) = &next.repeat_origin {
+                let expected = match &old {
+                    None => next.parent.is_none(),
+                    Some((_, old)) => {
+                        old.id == next.id
+                            && next.parent == Some(old.revision)
+                            && old
+                                .receiving_input
+                                .zip(next.receiving_input)
+                                .is_some_and(|(old, next)| old.destination == next.destination)
+                            && old
+                                .repeat_origin
+                                .as_ref()
+                                .is_some_and(|old| old.same_history(origin))
+                    }
+                };
+                let receipt = Self::repeat_draft_mutation(account, &next)?;
+                if !expected
+                    || index != current_position
+                    || receipt.operation != operation
+                    || receipt.intent != intent
+                    || before.app_drafts.iter().any(|old| old.id == next.id)
+                {
+                    return Err(uncertain());
+                }
+                origin.authenticate(&next, account)?;
+                return Ok(receipt);
+            }
             if next.revision == operation
                 && index == current_position
                 && !before
@@ -962,6 +1011,9 @@ impl NativeNetwork {
                     intent,
                 });
             }
+            if next.composition.is_some() {
+                return Err(uncertain());
+            }
             let next_input = next.verified_input().ok_or_else(uncertain)?;
             let expected = match (&old, next_input) {
                 (None, VerifiedDraftInput::Receiving(_)) => {
@@ -975,6 +1027,7 @@ impl NativeNetwork {
                 }
                 (Some((old_index, old)), VerifiedDraftInput::Receiving(_)) => {
                     old.receiving_input.is_some()
+                        && !old.repeat_payment
                         && *old_index == index
                         && old.id == next.id
                         && next.parent == Some(old.revision)
@@ -993,7 +1046,10 @@ impl NativeNetwork {
                 Some(next_input),
             )?
         } else if let Some((_, old)) = old {
-            if old.verified_input().is_none() && old.batch_receiving_inputs().is_none() {
+            if old.verified_input().is_none()
+                && old.batch_receiving_inputs().is_none()
+                && !old.repeat_payment
+            {
                 return Err(uncertain());
             }
             if old.fixed_request_input.is_some() {
@@ -1768,6 +1824,13 @@ impl NativeNetwork {
         if self.replay(revision, intent)? {
             return Ok(true);
         }
+        require(
+            !self
+                .state
+                .drafts
+                .iter()
+                .any(|draft| draft.id == id && draft.repeat_payment),
+        )?;
         if !replace_batch_from_share
             && self
                 .state
@@ -1777,11 +1840,6 @@ impl NativeNetwork {
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        let repeat_payment = self
-            .state
-            .drafts
-            .iter()
-            .any(|draft| draft.id == id && draft.repeat_payment);
         let handoff = self
             .state
             .drafts
@@ -1803,7 +1861,8 @@ impl NativeNetwork {
                 account: account.identity.clone(),
                 fields,
                 batch: None,
-                repeat_payment,
+                repeat_payment: false,
+                repeat_origin: None,
                 receiving_input: match verified_input {
                     Some(VerifiedDraftInput::Receiving(input)) => Some(input),
                     _ => None,
@@ -1812,6 +1871,7 @@ impl NativeNetwork {
                     Some(VerifiedDraftInput::FixedRequest(input)) => Some(input),
                     _ => None,
                 },
+                composition: None,
             },
             permit_write,
             handoff,
@@ -1839,6 +1899,12 @@ impl NativeNetwork {
             // Preserve the independently checked receiving expectations and
             // provenance when a different editor targets this working slot.
             require(old.receiving_input.is_some() == next.receiving_input.is_some())?;
+            require(old.repeat_payment == next.repeat_payment)?;
+            require(match (&old.repeat_origin, &next.repeat_origin) {
+                (Some(old), Some(next)) => old.same_history(next),
+                (None, None) => true,
+                _ => false,
+            })?;
             require(
                 old.fixed_request_input.is_none()
                     && next.fixed_request_input.is_none()
@@ -1907,6 +1973,8 @@ impl NativeNetwork {
                 .any(|receipt| receipt.id == d.id)
             {
                 DraftFormat::ExternalApp
+            } else if let (Some(origin), Some(input)) = (&d.repeat_origin, d.receiving_input) {
+                DraftFormat::VerifiedRepeat(input, origin.key())
             } else if d.repeat_payment {
                 DraftFormat::Repeat
             } else if let Some(input) = d.fixed_request_input {
@@ -2003,6 +2071,7 @@ impl NativeNetwork {
             .position(|d| d.id == id && d.account == account.identity)
             .ok_or(WalletError::RecoveryGuarded)?;
         require(state.drafts[index].revision == parent)?;
+        require(!state.drafts[index].repeat_payment || !self.state.hide_amounts)?;
         if state.drafts[index].batch.is_some() {
             require(!resolved && !self.state.hide_amounts)?;
             self.require_batch_unhanded(account, id, parent)?;
@@ -2109,7 +2178,8 @@ impl NativeNetwork {
         require(
             d.account.context == self.state.selected.context
                 && inputs.len() == d.fields.rows.len()
-                && (d.batch.is_none() || d.fields.rows.len() == 1),
+                && (d.batch.is_none() || d.fields.rows.len() == 1)
+                && (!d.repeat_payment || d.repeat_origin.is_some()),
         )?;
         if let Some(expected) = d.fixed_request_input {
             let ([SignedInput::FixedRequestEnvelope(input)], [row]) =

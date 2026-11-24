@@ -488,6 +488,12 @@ digest and exact edited input to the native draft CAS. Import starts with
 empty message and private note and an unselected fee. An explicit replacement
 uses those displayed terms unless the user edits them before applying.
 
+For the managed editor, the trusted host provides the selected open file,
+then keeps the native composition source from its preview while the user edits.
+`revise_composition` keeps that binding through validation and draft save.
+The exact encoded draft and receipt retain source provenance for protected
+recovery.
+
 ### Private templates
 
 `PersonalValue::BatchTemplate` uses the existing personal-record CRUD
@@ -510,6 +516,12 @@ original, fresh authorization, or dynamic Max is stored in a template.
 Manual same-wallet personal sync and encrypted FullWallet metadata
 capture/application carry the same record revisions. Another wallet's
 access to a shared account conveys no access to the first wallet's templates.
+
+The managed editor likewise joins the exact protected template revision to
+the selected source. Its publish and save paths check the revision again.
+The managed Template mutation and recovery calls use the same protected
+PersonalRecords owner and exact receipt, with short host admission at
+publication.
 
 The [native batch editor example](../../crates/cec-wallet/examples/batch_editor.rs)
 shows the protected caller and cold reopen. S04 performs draft editing and

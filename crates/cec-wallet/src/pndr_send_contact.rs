@@ -3,10 +3,7 @@
 //! the retained S08 contact-history path and are deliberately not reconstructed
 //! from a bare latest bundle. No recipient secret enters this module.
 use crate::{Id, Result, WalletError, wallet_v2::WalletV2};
-use crate::{
-    pndr_api::RepeatReceiving,
-    wallet_store::pndr_workflow_store::TrustedContact,
-};
+use crate::{pndr_api::RepeatReceiving, wallet_store::pndr_workflow_store::TrustedContact};
 use cec_crypto::pndr_contacts::{
     BUNDLE_BODY_LEN, BUNDLE_DELIVERY_GENERATION_OFFSET, ContactPublicKey,
 };
@@ -321,7 +318,7 @@ fn base_context(context: &Context) -> Vec<u8> {
     ]
     .concat()
 }
-fn selected_context(base: &Context, bundle: &[u8]) -> Result<Context> {
+pub(crate) fn selected_context(base: &Context, bundle: &[u8]) -> Result<Context> {
     let generation = u64::from_be_bytes(
         bundle
             .get(BUNDLE_DELIVERY_GENERATION_OFFSET..BUNDLE_DELIVERY_GENERATION_OFFSET + 8)
@@ -552,14 +549,16 @@ fn repeat_receiving(
     trusted: Option<&TrustedContact>,
     own_destination: Option<Id>,
 ) -> Result<RepeatReceiving> {
-    // Ordinary SignedInput::Receiving admits only the initial bundle.
-    let [raw] = data.history.as_slice() else {
+    let Some(raw) = data.history.last() else {
         return Ok(RepeatReceiving::NeedsCurrentRecipient);
     };
     if data.conflict.is_some() || now < data.highwater {
         return Ok(RepeatReceiving::NeedsCurrentRecipient);
     }
-    let Ok(policy) = CheckedReceivingPolicy::verify(raw, data.root, context, now) else {
+    let delivery = selected_context(context, raw)?;
+    let Ok(policy) =
+        CheckedReceivingPolicy::verify_inner(raw, data.root, &delivery, now, false, true)
+    else {
         return Ok(RepeatReceiving::NeedsCurrentRecipient);
     };
     match trusted {
@@ -567,16 +566,20 @@ fn repeat_receiving(
             let Some(exact) = trusted.exact.as_ref() else {
                 return Ok(RepeatReceiving::NeedsCurrentRecipient);
             };
-            matches_accepted_destination(trusted.root, exact, &policy)?;
-            if exact.signed_bundle.as_slice() != raw.as_slice() {
-                return Err(WalletError::RecoveryGuarded);
+            if exact.destination != policy.destination() {
+                return Ok(RepeatReceiving::NeedsCurrentRecipient);
             }
+            matches_accepted_destination(trusted.root, exact, &policy)?;
         }
         None if own_destination == Some(policy.destination()) => (),
         None => return Ok(RepeatReceiving::NeedsCurrentRecipient),
     }
     Ok(RepeatReceiving::Current {
-        signed_bundle_b64: cec_api::encode(raw),
+        receiving_package_b64: cec_api::encode(&crate::receiving_package::encode_history(
+            &data.history,
+        )?),
+        destination: policy.destination(),
+        delivery_generation: delivery.generation(),
         checked_at: now,
         valid_until: policy.valid_until(),
     })
@@ -859,7 +862,7 @@ impl WalletV2 {
             None => Err(WalletError::RecoveryGuarded),
         }
     }
-    /// Read previously accepted initial receiving bytes for a Repeat draft.
+    /// Read current, previously accepted receiving history for a Repeat draft.
     /// The authenticated store audits the selected history and worker-validated
     /// acceptance original. This read neither advances the contact clock floor
     /// nor invokes the worker that owns full Send policy validation.

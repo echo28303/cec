@@ -374,8 +374,10 @@ fn batch_cold_candidate_recovery_binds_exact_owner_and_finish() {
             receiving_inputs: None,
         }),
         repeat_payment: false,
+        repeat_origin: None,
         receiving_input: None,
         fixed_request_input: None,
+        composition: None,
     });
     network.commit(revision, random(), with_draft).unwrap();
     let store = network.store.as_ref().unwrap().clone();
@@ -549,9 +551,11 @@ fn asset_follows_preserve_canonical_old_shape_and_reject_invalid_records() {
             },
             fields: draft("old shape private draft"),
             repeat_payment: false,
+            repeat_origin: None,
             batch: None,
             receiving_input: None,
             fixed_request_input: None,
+            composition: None,
         }],
     };
     let bytes = encode(&old).unwrap();
@@ -1465,6 +1469,182 @@ fn s02_reopened_receiving_draft_authenticates_complete_successor_and_exact_polic
 }
 
 #[test]
+fn s07_repeat_cold_candidate_binds_original_receiving_and_exact_revision() {
+    use crate::{
+        native_share::{encode_complete_receiving, verify_complete_receiving},
+        pndr_api::QuoteLeg,
+        protected_setup::network_store::fail_after_next_candidate,
+    };
+    use cec_crypto::pndr_nd1::{Context as DeliveryContext, Purpose};
+
+    let (fixture, mut custody) = Fixture::new();
+    let mut network = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();
+    let account = AccountRoute::authenticate(&custody, &binding(10)).unwrap();
+    let other = AccountRoute::authenticate(&custody, &binding(20)).unwrap();
+    drop(custody);
+    let (wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    let now = 100;
+    let context = account.context();
+    let (issuer, signed) = signed_receiving_proposal(context, now - 2, now + 60);
+    let destination = crate::nam_owner_from_seed(&[7; 32]).unwrap();
+    let delivery = DeliveryContext::new(
+        context.network,
+        context.configuration,
+        context.profile,
+        context.genesis,
+        Purpose::Delivery,
+        1,
+        1,
+    )
+    .unwrap();
+    let input = encode_complete_receiving(&signed).unwrap();
+    let receiving =
+        verify_complete_receiving(&input, issuer.public_key(), &delivery, destination, now)
+            .unwrap();
+    let payment = PaymentLeg {
+        root_hex: hex::encode(receiving.receiving().root()),
+        asset_hex: hex::encode(cec_nam::note::NATIVE),
+        amount: 19,
+    };
+    let historical = QuoteLeg {
+        payment: payment.clone(),
+        bundle_id_hex: hex::encode(receiving.receiving().bundle_id()),
+        policy_commitment_hex: hex::encode(receiving.receiving().policy_commitment()),
+        bundle_generation: 1,
+    };
+    let (id, revision, source, selection) = (random(), random(), random(), random());
+    let draft = Draft {
+        id,
+        revision,
+        parent: None,
+        account: account.identity.clone(),
+        fields: DraftFields {
+            rows: vec![DraftRow { input, payment }],
+            fee: 0,
+            ..draft("")
+        },
+        batch: None,
+        repeat_payment: true,
+        repeat_origin: Some(logical_activity::RepeatOrigin::new(
+            source,
+            selection,
+            historical.clone(),
+            now,
+        )),
+        receiving_input: Some(ReceivingDraftInput {
+            destination,
+            delivery_generation: 1,
+        }),
+        fixed_request_input: None,
+        composition: None,
+    };
+    let receipt = NativeNetwork::repeat_draft_mutation(&account, &draft).unwrap();
+    let selected = encode(&network.state).unwrap();
+    let mut candidate = network.state.clone();
+    candidate.drafts.push(draft.clone());
+    let mut substituted = candidate.clone();
+    let bad = &mut substituted.drafts[0];
+    let unrelated = QuoteLeg {
+        bundle_id_hex: hex::encode(random()),
+        ..historical
+    };
+    bad.repeat_origin = Some(logical_activity::RepeatOrigin::new(
+        source, selection, unrelated, now,
+    ));
+    let wrong_intent = NativeNetwork::repeat_draft_mutation(&account, bad).unwrap();
+    assert!(
+        NativeNetwork::recognize_verified_draft_candidate(
+            &selected,
+            &encode(&substituted).unwrap(),
+            &account,
+            [1; 32],
+            revision,
+            wrong_intent.intent,
+            None,
+        )
+        .is_err()
+    );
+
+    let store = network.store.as_ref().unwrap().clone();
+    fail_after_next_candidate();
+    assert!(matches!(
+        network.commit(revision, receipt.intent, candidate),
+        Err(WalletError::PersistenceUncertain)
+    ));
+    assert!(
+        store
+            .reconcile_verified_draft(&other, [1; 32], None)
+            .is_err()
+    );
+    assert!(
+        store
+            .reconcile_verified_draft(&account, [2; 32], None)
+            .is_err()
+    );
+    drop(network);
+    let (mut reopened, recovered) = NativeNetwork::open_saved_recover_draft(
+        &fixture.directory,
+        fixture.vault,
+        current(),
+        configuration(),
+        &wallet,
+        &session,
+        &account,
+        [1; 32],
+    )
+    .unwrap();
+    assert_eq!(recovered.unwrap().operation(), revision);
+    reopened.attach_native(&wallet, &session).unwrap();
+    let token = reopened.token().unwrap();
+    let saved = reopened.working_draft(&token, &account).unwrap().unwrap();
+    assert_eq!(
+        (saved.id, saved.revision, saved.parent, saved.selected_fee),
+        (id, revision, None, None)
+    );
+    assert_eq!(
+        encode(&saved.repeat_source().unwrap()).unwrap(),
+        encode(&hex::encode(source)).unwrap()
+    );
+    assert!(
+        reopened
+            .query_draft_mutation(&token, &account, receipt)
+            .unwrap()
+    );
+    let input = saved.signed_receiving_input(&account).unwrap();
+    assert!(matches!(
+        reopened.checked_draft(&token, &account, id, revision, &[input], now),
+        Ok(Command::Quote { .. })
+    ));
+    assert!(
+        reopened
+            .edit_draft(&token, &account, id, Some(revision), random(), saved.fields)
+            .is_err()
+    );
+    let original = reopened
+        .working_draft_payment_original_id(&token, &account)
+        .unwrap()
+        .unwrap();
+    let owner_directory = fixture.directory.join("account");
+    let runtime_state = owner_directory.join("runtime-client");
+    mkdir(&owner_directory);
+    mkdir(&runtime_state);
+    let partial = runtime_state.join(format!("{original}.request.json"));
+    fs::write(&partial, b"incomplete protected request").unwrap();
+    assert!(matches!(
+        reopened.discard_draft(&token, &account, id, revision, random()),
+        Err(WalletError::RecoveryGuarded)
+    ));
+    let retained = reopened.working_draft(&token, &account).unwrap().unwrap();
+    assert_eq!((retained.id, retained.revision), (id, revision));
+    assert_eq!(fs::read(partial).unwrap(), b"incomplete protected request");
+    wallet.close().unwrap();
+}
+
+#[test]
 fn s02_receiving_discard_cas_preserves_partial_original() {
     use crate::native_share::{encode_complete_receiving, verify_complete_receiving};
     use cec_crypto::pndr_nd1::{Context as DeliveryContext, Purpose};
@@ -1978,8 +2158,10 @@ fn managed_batch_candidate_recovers_exact_expansion_and_collapse() {
         },
         batch: None,
         repeat_payment: false,
+        repeat_origin: None,
         receiving_input: Some(checked),
         fixed_request_input: None,
+        composition: None,
     };
     let mut batch = simple.clone();
     batch.parent = Some(simple.revision);
@@ -2102,4 +2284,144 @@ fn managed_batch_candidate_recovers_exact_expansion_and_collapse() {
         latest.fields.rows[0].payment.asset_hex,
         hex::encode([12; 32])
     );
+}
+
+#[test]
+fn sourced_single_row_recovers_only_the_managed_import_original() {
+    use crate::{
+        native_batch_import::ImportDialect, native_share::encode_complete_receiving,
+        protected_setup::network_store::fail_after_next_candidate,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let (fixture, mut custody) = Fixture::new();
+    let selected = binding(10);
+    let mut network = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();
+    let account = AccountRoute::authenticate(&custody, &selected).unwrap();
+    drop(custody);
+    let (wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (issuer, signed) = signed_receiving_proposal(selected.context, now - 1, now + 60);
+    let root = hex::encode(issuer.public_key().contact_exchange_bytes());
+    let asset = hex::encode(cec_nam::note::NATIVE);
+    let file =
+        |newline| format!("recipient_root,asset_id,amount{newline}{root},{asset},17{newline}");
+    let proposal = random();
+    let original =
+        batch_editor::test_import_provenance(ImportDialect::Csv, file("\n").as_bytes(), proposal);
+    let changed_file =
+        batch_editor::test_import_provenance(ImportDialect::Csv, file("\r\n").as_bytes(), proposal);
+    let changed_edit =
+        batch_editor::test_import_provenance(ImportDialect::Csv, file("\n").as_bytes(), random());
+    let expectation = ReceivingDraftInput {
+        destination: crate::nam_owner_from_seed(&[7; 32]).unwrap(),
+        delivery_generation: 1,
+    };
+    let draft = Draft {
+        id: NativeNetwork::share_draft_id(&account).unwrap(),
+        revision: random(),
+        parent: None,
+        account: account.identity.clone(),
+        fields: DraftFields {
+            rows: vec![DraftRow {
+                input: encode_complete_receiving(&signed).unwrap(),
+                payment: PaymentLeg {
+                    root_hex: root,
+                    asset_hex: asset,
+                    amount: 17,
+                },
+            }],
+            memo: String::new(),
+            private_note: String::new(),
+            request_id: None,
+            fee: 0,
+        },
+        batch: None,
+        repeat_payment: false,
+        repeat_origin: None,
+        receiving_input: Some(expectation),
+        fixed_request_input: None,
+        composition: Some(original),
+    };
+    let mut after = network.state.clone();
+    after.drafts.push(draft.clone());
+    let intent = NativeNetwork::managed_batch_draft_intent(&draft).unwrap();
+    let plain_intent = NativeNetwork::draft_edit_intent(
+        &account,
+        draft.id,
+        None,
+        draft.revision,
+        &draft.fields,
+        Some(VerifiedDraftInput::Receiving(expectation)),
+    )
+    .unwrap();
+    let selected_bytes = encode(&network.state).unwrap();
+    let recognize = |after: &State, intent| {
+        NativeNetwork::recognize_verified_draft_candidate(
+            &selected_bytes,
+            &encode(after).unwrap(),
+            &account,
+            [1; 32],
+            draft.revision,
+            intent,
+            None,
+        )
+    };
+    assert!(recognize(&after, plain_intent).is_err());
+    for changed in [changed_file, changed_edit] {
+        let mut mismatch = after.clone();
+        mismatch.drafts[0].composition = Some(changed);
+        assert!(recognize(&mismatch, intent).is_err());
+    }
+    let expected = recognize(&after, intent).unwrap();
+
+    fail_after_next_candidate();
+    assert!(matches!(
+        network.commit(draft.revision, intent, after),
+        Err(WalletError::PersistenceUncertain)
+    ));
+    drop(network);
+    wallet.close().unwrap();
+    let mut custody = ProtectedSetup::open(&fixture.directory, fixture.vault, current()).unwrap();
+    let store = custody
+        .open_network_view(current(), &selected_bytes)
+        .unwrap();
+    let (_, receipt) = store
+        .reconcile_verified_draft(&account, [1; 32], None)
+        .unwrap();
+    assert_eq!(receipt.unwrap().operation(), expected.operation());
+    drop(store);
+    drop(custody);
+
+    let (wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    let mut network = NativeNetwork::open_saved(
+        &fixture.directory,
+        fixture.vault,
+        current(),
+        configuration(),
+        None,
+    )
+    .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    let token = network.token().unwrap();
+    assert!(
+        network
+            .query_draft_mutation(&token, &account, expected)
+            .unwrap()
+    );
+    let view = network.working_draft(&token, &account).unwrap().unwrap();
+    assert_eq!(view.revision, draft.revision);
+    assert_eq!(view.fields.rows[0].payment.amount, 17);
+    assert!(matches!(view.format, DraftFormat::VerifiedReceiving(_)));
 }

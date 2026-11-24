@@ -19,7 +19,7 @@ impl<'a> ReceivingSendRoute<'a> {
                 fixed_request_original_id(account.digest()?, input.issuer, input.request_id),
                 Some((input.issuer, input.request_id, input.content_id)),
             )
-        } else if draft.receiving_input.is_some() {
+        } else if draft.receiving_input.is_some() || draft.repeat_payment {
             (
                 draft_original_id(account.digest()?, draft.id, draft.revision),
                 None,
@@ -277,9 +277,20 @@ impl NativeNetwork {
                 input.issuer,
                 input.request_id,
             ))),
-            Some(draft) if matches!(draft.format, DraftFormat::VerifiedReceiving(_)) => Ok(Some(
-                draft_original_id(account.digest()?, draft.id, draft.revision),
-            )),
+            Some(draft)
+                if matches!(
+                    draft.format,
+                    DraftFormat::VerifiedReceiving(_)
+                        | DraftFormat::VerifiedRepeat(_, _)
+                        | DraftFormat::Repeat
+                ) =>
+            {
+                Ok(Some(draft_original_id(
+                    account.digest()?,
+                    draft.id,
+                    draft.revision,
+                )))
+            }
             _ => Ok(None),
         }
     }

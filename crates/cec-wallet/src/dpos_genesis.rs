@@ -1542,6 +1542,17 @@ mod p3 {
                     ([2; 32], 0, 1800, reserve),
                 ].map(|(asset, ordinal, amount, owner)| Allocation { asset, ordinal, amount, owner }));
             }
+            if root == Path::new(cec_core::pndr_dpos_s06_binding::GUI_S07_R1_ROOT) {
+                // Keep the qualified one-payment CEC layout. One owned token
+                // note supplies the extra asset for editing-only journeys.
+                allocations.retain(|row| row.asset == NATIVE);
+                allocations.push(Allocation {
+                    asset: [1; 32],
+                    ordinal: 0,
+                    amount: 85,
+                    owner: owners[0],
+                });
+            }
             allocations.sort_by_key(|a| (a.asset, a.ordinal));
             return Ok(allocations);
         }
@@ -1849,6 +1860,7 @@ mod p3 {
         )?;
         // Use the common 200T initializer. No extra token or duplicated bonded allocations.
         let gui_batch = cec_core::pndr_dpos_s06_binding::is_gui_s05_root(root);
+        let gui_repeat = root == Path::new(cec_core::pndr_dpos_s06_binding::GUI_S07_R1_ROOT);
         let registry = ck(
             supply::encode_registry(
                 &NativeSupply {
@@ -1859,17 +1871,17 @@ mod p3 {
                     eligible_rewards: 0,
                 },
                 &if nam_fee(root) {
-                    vec![
-                        TokenRecord {
-                            asset: [1; 32],
-                            precision: if gui_batch { 2 } else { 0 },
-                            issuer: admission,
-                            policy: SupplyPolicy::LifetimeCap(2000),
-                            lifetime_issued: if gui_batch { 85 } else { 1400 },
-                            burned: 0,
-                            authority_nonce: 0,
-                        },
-                        TokenRecord {
+                    let mut tokens = vec![TokenRecord {
+                        asset: [1; 32],
+                        precision: if gui_batch || gui_repeat { 2 } else { 0 },
+                        issuer: admission,
+                        policy: SupplyPolicy::LifetimeCap(2000),
+                        lifetime_issued: if gui_batch || gui_repeat { 85 } else { 1400 },
+                        burned: 0,
+                        authority_nonce: 0,
+                    }];
+                    if !gui_repeat {
+                        tokens.push(TokenRecord {
                             asset: [2; 32],
                             precision: 0,
                             issuer: admission,
@@ -1877,8 +1889,9 @@ mod p3 {
                             lifetime_issued: 1800,
                             burned: 0,
                             authority_nonce: 0,
-                        },
-                    ]
+                        });
+                    }
+                    tokens
                 } else {
                     vec![]
                 },

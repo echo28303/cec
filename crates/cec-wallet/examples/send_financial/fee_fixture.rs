@@ -1853,6 +1853,24 @@ pub(super) fn run(workers: &Workers) {
         }
     }
     let setup: Value = serde_json::from_slice(&fs::read(&selection).unwrap()).unwrap();
+    if fixture() == Fixture::GuiS07R1 {
+        match phase.as_slice() {
+            [flag, name] if flag == "--phase" && name == "gui-s07-setup" => {
+                return gui_s02_setup::run(&env, workers, &authorization);
+            }
+            [flag, name] if flag == "--phase" && name == "gui-s07-recipient-preflight" => {
+                return gui_s02_accounting::s07_recipient_preflight(&env);
+            }
+            [flag, name, original, request_sha256]
+                if flag == "--phase" && name == "gui-s07-accounting" =>
+            {
+                return gui_s02_accounting::s07_accounting(
+                    &env, original, request_sha256,
+                );
+            }
+            _ => panic!("expected an S07 setup, recipient preflight or seed accounting phase"),
+        }
+    }
     if fixture().is_gui_s05() {
         match phase.as_slice() {
             [flag, name] if flag == "--phase" && name == "gui-s05-setup" => {

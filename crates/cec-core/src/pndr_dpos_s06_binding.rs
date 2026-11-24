@@ -48,7 +48,10 @@ pub const GUI_S05_R2_BINDING_SCHEMA: &str = "cec-wallet-gui-s05-batch-r2-binding
 pub const GUI_S05_R3_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S05_R3_ROOT;
 pub const GUI_S05_R3_BINDING_SCHEMA: &str = "cec-wallet-gui-s05-batch-r3-binding-v1";
 pub const GUI_S05_SERVICE_SECONDS: u64 = 7_200;
-pub const GUI_PAYMENT_BINDINGS: [(&str, &str); 8] = [
+pub const GUI_S07_R1_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S07_R1_ROOT;
+pub const GUI_S07_R1_BINDING_SCHEMA: &str = "cec-wallet-gui-s07-repeat-r1-binding-v1";
+pub const GUI_S07_SERVICE_SECONDS: u64 = 7_200;
+pub const GUI_PAYMENT_BINDINGS: [(&str, &str); 9] = [
     (GUI_S02_ROOT, GUI_S02_BINDING_SCHEMA),
     (GUI_S02_R2_ROOT, GUI_S02_R2_BINDING_SCHEMA),
     (GUI_S02_R3_ROOT, GUI_S02_R3_BINDING_SCHEMA),
@@ -57,10 +60,15 @@ pub const GUI_PAYMENT_BINDINGS: [(&str, &str); 8] = [
     (GUI_S05_R1_ROOT, GUI_S05_R1_BINDING_SCHEMA),
     (GUI_S05_R2_ROOT, GUI_S05_R2_BINDING_SCHEMA),
     (GUI_S05_R3_ROOT, GUI_S05_R3_BINDING_SCHEMA),
+    (GUI_S07_R1_ROOT, GUI_S07_R1_BINDING_SCHEMA),
 ];
 
 fn gui_runtime_roles(root: &str) -> Value {
-    let onward = if is_gui_s05_root(std::path::Path::new(root)) { "ordinary" } else { "receive_only" };
+    let onward = if gui_mixed_service_seconds(std::path::Path::new(root)).is_some() {
+        "ordinary"
+    } else {
+        "receive_only"
+    };
     serde_json::json!({"p": "ordinary", "q": "ordinary", "r": onward})
 }
 
@@ -71,6 +79,7 @@ pub fn gui_runtime_role_root(schema: &Value) -> Option<&'static std::path::Path>
         GUI_S05_R1_BINDING_SCHEMA => GUI_S05_R1_ROOT,
         GUI_S05_R2_BINDING_SCHEMA => GUI_S05_R2_ROOT,
         GUI_S05_R3_BINDING_SCHEMA => GUI_S05_R3_ROOT,
+        GUI_S07_R1_BINDING_SCHEMA => GUI_S07_R1_ROOT,
         _ => return None,
     }))
 }
@@ -78,6 +87,14 @@ pub fn gui_runtime_role_root(schema: &Value) -> Option<&'static std::path::Path>
 pub fn is_gui_s05_root(root: &std::path::Path) -> bool {
     [GUI_S05_R1_ROOT, GUI_S05_R2_ROOT, GUI_S05_R3_ROOT]
         .into_iter().any(|path| root == std::path::Path::new(path))
+}
+
+pub fn gui_mixed_service_seconds(root: &std::path::Path) -> Option<u64> {
+    if root == std::path::Path::new(GUI_S07_R1_ROOT) {
+        Some(GUI_S07_SERVICE_SECONDS)
+    } else {
+        is_gui_s05_root(root).then_some(GUI_S05_SERVICE_SECONDS)
+    }
 }
 
 fn gui_s04_signer(value: &Value) -> Result<Worker> {
@@ -301,8 +318,8 @@ pub fn verify(value: &Value) -> Result<Binding> {
             let signer = fields.remove("request_signer").ok_or(Error::InvalidAuthorization)?;
             gui_s04_signer(&signer)?;
         }
-        if is_gui_s05_root(std::path::Path::new(selected_root))
-            && fields.remove("service_seconds") != Some(serde_json::json!(GUI_S05_SERVICE_SECONDS))
+        if let Some(seconds) = gui_mixed_service_seconds(std::path::Path::new(selected_root))
+            && fields.remove("service_seconds") != Some(serde_json::json!(seconds))
         {
             return Err(Error::InvalidAuthorization);
         }
@@ -426,7 +443,11 @@ mod tests {
             if gui_runtime_role_root(&selected["schema_version"]).is_some() {
                 assert!(verify(&selected).is_err());
                 selected["runtime_roles"] = gui_runtime_roles(root);
-                let wrong_onward = if is_gui_s05_root(std::path::Path::new(root)) { "receive_only" } else { "ordinary" };
+                let wrong_onward = if gui_mixed_service_seconds(std::path::Path::new(root)).is_some() {
+                    "receive_only"
+                } else {
+                    "ordinary"
+                };
                 for (role, mode) in [("p", "receive_only"), ("q", "receive_only"), ("r", wrong_onward)] {
                     let mut wrong_role = selected.clone();
                     wrong_role["runtime_roles"][role] = json!(mode);
@@ -447,11 +468,11 @@ mod tests {
                     assert!(verify(&wrong_signer).is_err());
                 }
             }
-            if is_gui_s05_root(std::path::Path::new(root)) {
+            if let Some(seconds) = gui_mixed_service_seconds(std::path::Path::new(root)) {
                 assert!(verify(&selected).is_err());
-                selected["service_seconds"] = json!(GUI_S05_SERVICE_SECONDS);
+                selected["service_seconds"] = json!(seconds);
                 let mut altered = selected.clone();
-                altered["service_seconds"] = json!(GUI_S05_SERVICE_SECONDS + 1);
+                altered["service_seconds"] = json!(seconds + 1);
                 assert!(verify(&altered).is_err());
             }
             assert!(verify(&selected).is_ok());

@@ -52,10 +52,7 @@ pub struct ReceivingDraftEdit {
 }
 
 pub struct PreparedReceivingDraftEdit {
-    id: Id,
-    parent: Option<Id>,
-    fields: DraftFields,
-    input: ReceivingDraftInput,
+    next: Draft,
     receipt: DraftMutation,
 }
 
@@ -285,25 +282,51 @@ impl NativeNetwork {
             request_id: None,
             fee: 0,
         };
-        let intent = Self::draft_edit_intent(
-            account,
-            terms.id,
-            terms.parent,
-            terms.revision,
-            &fields,
-            Some(VerifiedDraftInput::Receiving(input)),
-        )?;
-        Ok(PreparedReceivingDraftEdit {
+        let repeat_origin = self
+            .state
+            .drafts
+            .iter()
+            .find(|draft| draft.id == terms.id && draft.repeat_payment)
+            .map(|draft| {
+                require(draft.account == account.identity && terms.parent == Some(draft.revision))?;
+                let old = draft
+                    .repeat_origin
+                    .as_ref()
+                    .ok_or(WalletError::RecoveryGuarded)?;
+                let expected = draft.receiving_input.ok_or(WalletError::RecoveryGuarded)?;
+                old.for_edit(proposal, expected, now()?)
+            })
+            .transpose()?;
+        let next = Draft {
             id: terms.id,
+            revision: terms.revision,
             parent: terms.parent,
+            account: account.identity.clone(),
             fields,
-            input,
-            receipt: DraftMutation {
-                operation: terms.revision,
+            batch: None,
+            repeat_payment: repeat_origin.is_some(),
+            repeat_origin,
+            receiving_input: Some(input),
+            fixed_request_input: None,
+            composition: None,
+        };
+        let receipt = if next.repeat_payment {
+            Self::repeat_draft_mutation(account, &next)?
+        } else {
+            DraftMutation {
+                operation: next.revision,
                 source: account.digest()?,
-                intent,
-            },
-        })
+                intent: Self::draft_edit_intent(
+                    account,
+                    next.id,
+                    next.parent,
+                    next.revision,
+                    &next.fields,
+                    Some(VerifiedDraftInput::Receiving(input)),
+                )?,
+            }
+        };
+        Ok(PreparedReceivingDraftEdit { next, receipt })
     }
 
     /// Commit the exact edit through the protected NetworkStore CAS. The
@@ -320,26 +343,51 @@ impl NativeNetwork {
         permit_write: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         intake.check(self, wallet, session, account, proposal)?;
+        let PreparedReceivingDraftEdit { next, receipt } = prepared;
         require(
             !self.state.hide_amounts
-                && prepared.receipt.source == account.digest()?
-                && prepared.fields.rows[0].input == proposal.bytes(),
+                && receipt.source == account.digest()?
+                && next.fields.rows[0].input == proposal.bytes(),
         )?;
+        let permit_write = || {
+            permit_write()?;
+            intake
+                .check_time(proposal)
+                .map_err(|_| WalletError::ContactExpired)
+        };
+        if next.repeat_payment {
+            self.draft_scope(&intake.token, account)?;
+            if self.replay(receipt.operation, receipt.intent)? {
+                return Ok(());
+            }
+            let old = self
+                .state
+                .drafts
+                .iter()
+                .find(|draft| draft.id == next.id && Some(draft.revision) == next.parent)
+                .ok_or(WalletError::RecoveryGuarded)?;
+            let handoff = send_handoff::ReceivingSendRoute::for_draft(account, old)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            handoff.require_absent()?;
+            return self.install_draft_guarded(
+                receipt.operation,
+                receipt.intent,
+                next,
+                permit_write,
+                Some(handoff),
+            );
+        }
+        let verified_input = next.verified_input();
         self.edit_draft_inner(
             &intake.token,
             account,
-            prepared.id,
-            prepared.parent,
-            prepared.receipt.operation,
-            prepared.fields,
-            Some(VerifiedDraftInput::Receiving(prepared.input)),
+            next.id,
+            next.parent,
+            receipt.operation,
+            next.fields,
+            verified_input,
             false,
-            || {
-                permit_write()?;
-                intake
-                    .check_time(proposal)
-                    .map_err(|_| WalletError::ContactExpired)
-            },
+            permit_write,
         )
         .map(|_| ())
     }

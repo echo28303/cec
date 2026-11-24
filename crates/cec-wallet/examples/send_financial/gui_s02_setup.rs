@@ -26,6 +26,8 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
     let deadline = Instant::now() + Duration::from_secs(required_until.checked_sub(now()).unwrap());
 
     let s05 = fixture().is_gui_s05();
+    let s07 = fixture() == Fixture::GuiS07R1;
+    let mixed = s05 || s07;
     let split_only = fixture() == Fixture::GuiS05R3;
     let receiving = |recipient: &Owner, filename: &str| {
         let details = recipient
@@ -40,7 +42,7 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
                 &recipient.account,
                 |view, bytes| {
                     assert!(view.original_protection_retained);
-                    if s05 {
+                    if mixed {
                         assert_eq!(view.generation, Some(1));
                     }
                     let bytes = bytes.unwrap();
@@ -83,7 +85,7 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
             .unwrap();
     };
     receiving(&owners[1], "receiving-evidence.json");
-    if s05 {
+    if mixed {
         receiving(&owners[2], "receiving-evidence-r.json");
     }
 
@@ -96,7 +98,7 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
             .ok()
             .and_then(|raw| serde_json::from_slice(&raw).ok())
     });
-    let incoming_selection = s05 || matches!(
+    let incoming_selection = mixed || matches!(
         fixture(),
         Fixture::GuiS03R1 | Fixture::GuiS04R1
     );
@@ -129,10 +131,10 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
             continue;
         }
         let socket = config.socket.clone();
-        if s05 && role == Role::Payer {
+        if mixed && role == Role::Payer {
             let funding = owner
                 .wallet
-                .fixture_gui_s05_funding(
+                .fixture_gui_mixed_funding(
                     &owner.session,
                     &owner.request,
                     env,
@@ -141,7 +143,9 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
                 )
                 .unwrap();
             let token = [1; 32];
-            let expected: &[(Id, u64)] = if split_only {
+            let expected: &[(Id, u64)] = if s07 {
+                &[(NATIVE, 30), (NATIVE, 40), (NATIVE, 1000), (token, 85)]
+            } else if split_only {
                 &[(NATIVE, 11), (NATIVE, 12), (token, 30), (token, 31)]
             } else {
                 &[(NATIVE, 9), (NATIVE, 11), (NATIVE, 12), (token, 24), (token, 30), (token, 31)]
@@ -156,14 +160,23 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
             save("sender-batch-funding.json", &funding.iter().map(|(asset, amount, nullifier)|
                 json!({"asset":hex::encode(asset),"atoms":amount.to_string(),"nullifier":hex::encode(nullifier)})
             ).collect::<Vec<_>>());
-            let mut inputs = json!({
-                "token":hex::encode(token), "fee":"1",
-                "split":[{"cec":"10","token":"0.30"},{"cec":"11","token":"0.31"}],
-            });
-            if !split_only {
-                inputs["atomic"] = json!([{"cec":"4","token":"0.10"},{"cec":"3","token":"0.12"}]);
+            if s07 {
+                save(
+                    "sender-funding.json",
+                    &funding.iter().filter(|(asset, _, _)| *asset == NATIVE)
+                        .map(|(_, amount, nullifier)| (*amount, hex::encode(nullifier)))
+                        .collect::<BTreeMap<_, _>>(),
+                );
+            } else {
+                let mut inputs = json!({
+                    "token":hex::encode(token), "fee":"1",
+                    "split":[{"cec":"10","token":"0.30"},{"cec":"11","token":"0.31"}],
+                });
+                if !split_only {
+                    inputs["atomic"] = json!([{"cec":"4","token":"0.10"},{"cec":"3","token":"0.12"}]);
+                }
+                save("batch-inputs.json", &inputs);
             }
-            save("batch-inputs.json", &inputs);
         } else if role == Role::Payer {
             let funding = owner
                 .wallet
@@ -201,7 +214,7 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
         sync(&owner, &client, env);
         let balances = client.ordinary_balances().unwrap();
         assert_eq!(client.financial_dispatch_counts(), (0, 0));
-        if s05 {
+        if mixed {
             assert!(balances.valid());
             let amounts = balances
                 .assets
@@ -216,6 +229,10 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
                 })
                 .collect::<Vec<_>>();
             let (before_file, expected): (&str, &[(Id, Option<u8>, u128, u128)]) = match role {
+                Role::Payer if s07 => (
+                    "sender-before.json",
+                    &[(NATIVE, Some(0), 1070, 0), ([1; 32], Some(2), 85, 0)],
+                ),
                 Role::Payer if split_only => (
                     "sender-before.json",
                     &[(NATIVE, Some(0), 23, 0), ([1; 32], Some(2), 61, 0)],

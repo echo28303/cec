@@ -2347,12 +2347,18 @@ flow. On **Draft occupied**, offer to open the working draft and let the owner
 choose whether to discard it. Invalidate the action on a changed account,
 network, Activity window, Lock or Hide Amounts.
 
-Keep the opaque candidate and its exact draft identity until the native
-outcome is known. If an acknowledgement is lost, recover the same revision
-before considering any new action. In Send, show the copied receiver, asset
-and exact amount with the fee and deadline awaiting selection. Present the
-ordinary current exact review and require a separate approval. Reconcile any
-uncertain payment against its own durable original. [Native S13 contract](W21-W27-03-BACKEND.md#s13-manual-repeat-payment)
+Keep the opaque candidate and its exact mutation receipt before calling
+`commit_repeat_payment_guarded` with the host's short workspace admission.
+If an acknowledgement is lost, recover the same revision before considering
+any new action. For `DraftFormat::VerifiedRepeat`, use the existing
+receiving-envelope and exact working-draft guards. In Send, show the copied
+receiver, asset and exact amount with the fee and deadline awaiting selection.
+Only display an Activity reference carried by the authenticated draft.
+When an older Repeat lacks that binding, preserve its saved data for inspection.
+An explicit discard follows exact-parent and original-absence checks.
+Present the ordinary current exact review and require a separate approval.
+Reconcile any uncertain payment against its own durable original.
+[Native S13 contract](W21-W27-03-BACKEND.md#s13-manual-repeat-payment)
 
 ## W21–W27.03 S14 Connected Apps
 

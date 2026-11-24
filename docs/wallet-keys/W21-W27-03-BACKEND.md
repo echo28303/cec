@@ -1002,21 +1002,26 @@ expired, conflicting, missing or unsupported policy returns
 by ordinary Send. Later receiving generations require the existing
 authenticated history route before they can be used as ordinary signed inputs.
 
-Call `commit_repeat_payment` with the opaque candidate and retain its
-`identity()` for recovery. The commit fences the protected wallet, selected
+Call `commit_repeat_payment_guarded` with the opaque candidate and retain its
+`receipt()` and `identity()` for recovery. The commit fences the protected wallet, selected
 account and network, Activity cut, receiver validity and draft revision. It
 creates one unapproved ordinary draft only in an empty slot. `DraftOccupied`
 keeps the existing draft available for explicit editing or discard. If the
 reply is lost, query the exact identity with `repeat_payment_result`. After
 an uncertain local publication, reopen the protected selector using the same
-candidate revision. A missing or edited revision never results in another
-draft by itself.
+candidate receipt. Cold draft recovery authenticates the original commit
+intent and protected draft-only change. A missing or edited revision never
+results in another draft by itself.
 
 The new draft starts with the historical receiver, full asset ID and exact
-atomic amount. Its payment message and private note are empty, and its fee
-and deadline await a new selection. The action creates no financial original
-or payment job. Use `plan_send`, `review_send`, `publish_send_review` and
-`approve_send` for fresh funding and terms and a separate explicit approval.
+atomic amount. Its verified provenance retains the original Activity key and
+historical quote leg with a complete currently verified receiving envelope.
+Its payment message and private note are empty, and its fee and deadline
+await a new selection. The action creates no financial original or payment
+job. Use the exact working-draft Send operations for fresh funding and terms
+and a separate explicit approval. A legacy Repeat without this binding can be
+inspected and the original can be reconciled. It requires fresh verified
+composition before it can lead to Review.
 The approved revision has its own durable original. Reconcile any uncertain
 delivery against that original. The wallet has no recurring payment
 schedules, reminders, periodic drafts or unattended transfers.

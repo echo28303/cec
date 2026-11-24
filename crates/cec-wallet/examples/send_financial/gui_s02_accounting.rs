@@ -25,7 +25,7 @@ use cec_wallet::{
 #[path = "gui_s05_accounting.rs"]
 mod gui_s05_accounting;
 pub(super) use gui_s05_accounting::{
-    s05_accounting, s05_recipient_preflight, s05_stopped_accounting,
+    s05_accounting, s05_recipient_preflight, s05_stopped_accounting, s07_recipient_preflight,
 };
 
 #[derive(Clone, Copy)]
@@ -34,6 +34,7 @@ pub(super) enum GuiSelection {
     S03,
     S04,
     S05,
+    S07,
 }
 
 fn selected_live_manifest(env: &SetupEnvironment<'_>) -> Value {
@@ -54,6 +55,7 @@ pub(super) fn selected_manifest(env: &SetupEnvironment<'_>, selection: GuiSelect
             };
             ("CEC_S05", "gui-s05-selection-", schema)
         }
+        GuiSelection::S07 => ("CEC_S07", "gui-s07-selection-", "cec-tauri-s07-live-r1-v1"),
     };
     assert_eq!(
         PathBuf::from(std::env::var_os(format!("{env_prefix}_FIXTURE_STAGE")).unwrap()),
@@ -115,18 +117,21 @@ fn signed_accounting(
     before: &OrdinaryBalances,
     principal: u64,
     fee: u64,
+    selected_tip: Option<(u64, Id)>,
 ) -> Value {
     let collected = stored.fees.collected.as_ref().unwrap();
     let inclusion = collected.checkpoint.height;
+    let end = selected_tip.map_or(inclusion, |(height, _)| height);
+    assert!(end >= inclusion);
     let replay = VerifiedReplay::replay(
         &env.genesis,
         env.history_helper,
         env.engine_genesis,
         env.history_blocks,
-        inclusion,
+        end,
     )
     .unwrap();
-    let following = replay
+    let end_successor = replay
         .verify_follow_on_until(
             &env.genesis,
             env.history_helper,
@@ -135,16 +140,23 @@ fn signed_accounting(
             Instant::now() + Duration::from_secs(180),
         )
         .unwrap();
+    assert_eq!(end_successor.height, end + 1);
+    if let Some((_, expected)) = selected_tip {
+        assert_eq!(replay.native_tip(), expected);
+    }
+    let inclusion_block = &replay.blocks()[usize::try_from(inclusion - 1).unwrap()];
+    let following = replay.blocks().get(usize::try_from(inclusion).unwrap())
+        .unwrap_or(&end_successor);
     assert_eq!(following.height, inclusion + 1);
     let ledger = replay.ledger();
     assert_eq!(collected.fee, fee);
     assert_eq!(
         collected.checkpoint.state_hash_hex,
-        hex::encode(ledger.state_hash())
+        hex::encode(inclusion_block.state_hash)
     );
     assert_eq!(
         collected.checkpoint.block_hash_hex.as_deref(),
-        Some(hex::encode(replay.native_tip()).as_str()),
+        Some(hex::encode(inclusion_block.block_hash).as_str()),
     );
     assert_eq!(
         ledger.applied().get(&stored.candidate).unwrap().0,
@@ -224,14 +236,14 @@ fn signed_accounting(
     assert_eq!(funded.fee_atoms, fee);
     assert_eq!(staking.funded_fee_atoms(), u128::from(fee));
     assert_eq!(ledger.collected_fees(), 0);
-    json!({
+    let mut evidence = json!({
         "candidate": hex::encode(stored.candidate),
         "candidate_sha256": hex::encode(stored.candidate_sha256),
         "proof_sha256": hex::encode(stored.proof_sha256),
         "checkpoint": collected.checkpoint,
         "successor_height": following.height,
         "successor_hash": hex::encode(following.block_hash),
-        "settlement_signed_time": replay.blocks().last().unwrap().consensus_time,
+        "settlement_signed_time": inclusion_block.consensus_time,
         "funded_fee_atoms": funded.fee_atoms,
         "funded_subsidy_atoms": funded.reward_atoms,
         "residual_fee_holding_atoms": ledger.collected_fees(),
@@ -250,7 +262,18 @@ fn signed_accounting(
         "sender_before_cut": before.cut,
         "sender_after_cut": stored.balances.cut,
         "non_cec_assets_unchanged": true,
-    })
+    });
+    if selected_tip.is_some() {
+        evidence["selected_tip"] = json!({
+            "height": end,
+            "hash": hex::encode(replay.native_tip()),
+            "successor_height": end_successor.height,
+            "successor_hash": hex::encode(end_successor.block_hash),
+            "ordinary_payments": payments.len(),
+            "funded_fee_atoms": staking.funded_fee_atoms(),
+        });
+    }
+    evidence
 }
 
 struct RecipientSettlement<'a> {
@@ -594,7 +617,9 @@ fn preflight_role(
     } else {
         let (baseline_file, atoms) = match role {
             Role::Recipient => ("recipient-before.json", 30),
-            Role::Onward if fixture().is_gui_s05() => ("onward-before.json", 0),
+            Role::Onward if fixture().is_gui_s05() || fixture() == Fixture::GuiS07R1 => {
+                ("onward-before.json", 0)
+            }
             _ => panic!("unexpected ordinary recipient role"),
         };
         let selected: OrdinaryBalances = load(baseline_file);
@@ -607,7 +632,7 @@ fn preflight_role(
         assert_eq!(observed.assets, selected.assets);
         assert_eq!(observed.assets.len(), usize::from(atoms != 0));
         assert_eq!(activity_page(&owner, &client).0["rows"], json!([]));
-        if fixture().is_gui_s05() {
+        if fixture().is_gui_s05() || fixture() == Fixture::GuiS07R1 {
             let receiving = owner
                 .wallet
                 .acquire_receiving(&owner.session, &owner.network, &owner.account)
@@ -1087,6 +1112,14 @@ pub(super) fn s03_accounting(env: &SetupEnvironment<'_>, original: &str, request
     run_selected(env, original, request_sha256, GuiSelection::S03, true, None);
 }
 
+pub(super) fn s07_accounting(
+    env: &SetupEnvironment<'_>,
+    original: &str,
+    request_sha256: &str,
+) {
+    run_selected(env, original, request_sha256, GuiSelection::S07, false, None);
+}
+
 struct S04RequestInputs<'a> {
     creations: [[u8; 16]; 2],
     share: &'a Path,
@@ -1218,7 +1251,11 @@ fn run_selected(
         route.delivery_evidence().unwrap(),
         OriginalDeliveryEvidence::AttemptReceipt
     );
-    let sender_effects = s04.as_ref().map(|_| {
+    let s07 = matches!(selection, GuiSelection::S07);
+    if s07 {
+        assert_eq!(leg.payment.amount, 400);
+    }
+    let sender_effects = (s04.is_some() || s07).then(|| {
         let mut deliveries = Vec::new();
         for entry in fs::read_dir(&state).unwrap() {
             let path = entry.unwrap().path();
@@ -1266,7 +1303,16 @@ fn run_selected(
     assert_eq!(stored.fees.approved_fee, quote.fee);
     assert_eq!(stored.fixed_request.is_some(), s04.is_some());
     let before: OrdinaryBalances = load("sender-before.json");
-    let signed = signed_accounting(env, &stored, &before, leg.payment.amount, quote.fee);
+    let selected_tip = s07.then(|| {
+        let path = Path::new(manifest["pin"]["path"].as_str().unwrap());
+        assert_eq!(hex::encode(sha(path)), manifest["pin"]["sha256"]);
+        let pin: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        (
+            pin["header_height"].as_u64().unwrap(),
+            cec_api::id(pin["header_hash"].as_str().unwrap()).unwrap(),
+        )
+    });
+    let signed = signed_accounting(env, &stored, &before, leg.payment.amount, quote.fee, selected_tip);
     assert_eq!(client.financial_dispatch_counts(), (0, 0));
     drop(route);
     drop(client);
@@ -1297,7 +1343,7 @@ fn run_selected(
         };
         match selection {
             GuiSelection::S02 => recipient_evidence(env, &manifest, settlement),
-            GuiSelection::S03 | GuiSelection::S04 => s03_recipient_evidence(
+            GuiSelection::S03 | GuiSelection::S04 | GuiSelection::S07 => s03_recipient_evidence(
                 env,
                 &manifest,
                 settlement,
@@ -1343,7 +1389,8 @@ fn run_selected(
             "payer_contact_root": hex::encode(payer.contact_exchange_bytes()),
         })
     });
-    let after_counts = include_recipient.then(|| monetary_counts(&env.genesis));
+    let after_counts = (include_recipient || matches!(selection, GuiSelection::S07))
+        .then(|| monetary_counts(&env.genesis));
     let admissions = after_counts.as_ref().map(|after| {
         let before = before_counts.as_array().unwrap();
         let after = after.as_array().unwrap();
@@ -1366,6 +1413,7 @@ fn run_selected(
             GuiSelection::S03 => "cec-wallet-gui-s03-accounting-v1",
             GuiSelection::S04 => "cec-wallet-gui-s04-accounting-v1",
             GuiSelection::S05 => unreachable!("S05 uses batch accounting"),
+            GuiSelection::S07 => "cec-wallet-gui-s07-accounting-v1",
         },
         "original_id":original, "request_sha256":request_sha256,
         "quote_id":quote.quote_id, "quote_valid_until":quote.valid_until,
@@ -1382,7 +1430,9 @@ fn run_selected(
     });
     if let Some(facts) = fixed_request {
         result["fixed_request"] = facts;
-        result["sender_effects"] = sender_effects.unwrap();
+    }
+    if let Some(effects) = sender_effects {
+        result["sender_effects"] = effects;
     }
     println!("{result}");
 }

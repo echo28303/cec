@@ -1,10 +1,12 @@
 //! Explicit Activity-to-draft shortcut. Ordinary Send owns financial review.
 use super::*;
 use crate::{
-    pndr_api::{PaymentLeg, RepeatReceiving},
-    pndr_send_contact::CheckedReceivingPolicy,
+    native_share::{VerifiedShareProposal, encode_complete_receiving, verify_complete_receiving},
+    pndr_api::{QuoteLeg, RepeatReceiving},
+    pndr_send_contact::{CheckedReceivingPolicy, selected_context},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use cec_crypto::pndr_contacts::ContactPublicKey;
 use cec_crypto::pndr_nd1::{Context as DeliveryContext, Purpose};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -42,31 +44,151 @@ pub struct NativeRepeatDraftId {
 /// Native-owned, unapproved draft candidate. No renderer or financial command
 /// can construct a candidate or replace its history, policy, or draft identity.
 pub struct NativeRepeatDraft {
-    identity: NativeRepeatDraftId,
+    draft: Draft,
+    receipt: DraftMutation,
     token: ViewToken,
     window: NativeActivityWindow,
     key: NativeActivityKey,
-    source_account: Id,
-    selection: Id,
-    fields: DraftFields,
-    checked_at: u64,
     valid_until: u64,
 }
 
 impl NativeRepeatDraft {
     pub fn identity(&self) -> NativeRepeatDraftId {
-        self.identity
+        NativeRepeatDraftId {
+            id: self.draft.id,
+            revision: self.draft.revision,
+        }
+    }
+
+    pub fn receipt(&self) -> DraftMutation {
+        self.receipt
+    }
+}
+
+/// Authenticated source association kept separately from editable proposal
+/// terms. The account and network are bound by the enclosing protected draft.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::native_network) struct RepeatOrigin {
+    key: Id,
+    selection: Id,
+    historical: QuoteLeg,
+    verified_at: u64,
+}
+
+impl RepeatOrigin {
+    pub(in crate::native_network) fn new(
+        key: Id,
+        selection: Id,
+        historical: QuoteLeg,
+        verified_at: u64,
+    ) -> Self {
+        Self {
+            key,
+            selection,
+            historical,
+            verified_at,
+        }
+    }
+
+    pub(in crate::native_network) fn key(&self) -> NativeActivityKey {
+        NativeActivityKey(self.key)
+    }
+
+    pub(in crate::native_network) fn structurally_valid(&self, draft: &Draft) -> bool {
+        self.key != [0; 32]
+            && self.selection != [0; 32]
+            && self.verified_at != 0
+            && self.historical.payment.valid()
+            && self.historical.bundle_generation != 0
+            && decode_id(&self.historical.bundle_id_hex).is_some()
+            && decode_id(&self.historical.policy_commitment_hex).is_some()
+            && draft.repeat_payment
+            && draft.receiving_input.is_some()
+            && matches!(draft.fields.rows.as_slice(), [row]
+                if row.payment.root_hex == self.historical.payment.root_hex
+                    && (draft.parent.is_some() || row.payment == self.historical.payment))
+            && (draft.parent.is_some()
+                || (draft.fields.memo.is_empty() && draft.fields.private_note.is_empty()))
+    }
+
+    pub(in crate::native_network) fn for_edit(
+        &self,
+        proposal: &VerifiedShareProposal,
+        current: ReceivingDraftInput,
+        verified_at: u64,
+    ) -> Result<Self> {
+        require(
+            verified_at >= self.verified_at
+                && proposal.receiving().destination() == current.destination,
+        )?;
+        proposal.ensure_current(verified_at).map_err(refused)?;
+        match_historical_receiving(proposal, &self.historical, verified_at)?;
+        Ok(Self {
+            verified_at,
+            ..self.clone()
+        })
+    }
+
+    pub(in crate::native_network) fn same_history(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.selection == other.selection
+            && self.historical == other.historical
+    }
+
+    pub(in crate::native_network) fn authenticate(
+        &self,
+        draft: &Draft,
+        account: &AccountRoute,
+    ) -> Result<()> {
+        let expected = draft.receiving_input.ok_or(WalletError::RecoveryGuarded)?;
+        let [row] = draft.fields.rows.as_slice() else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        let input = input::ReceivingEnvelopeInput::new(
+            &row.input,
+            &row.payment.root_hex,
+            account.context(),
+            expected.destination,
+            expected.delivery_generation,
+        )?;
+        let proposal =
+            SignedInput::ReceivingEnvelope(input).verify_receiving_envelope(self.verified_at)?;
+        match_historical_receiving(&proposal, &self.historical, self.verified_at)
     }
 }
 
 struct RepeatCapture {
     token: ViewToken,
-    account: Id,
     context: AccountContext,
     keyring: PathBuf,
     selection: Id,
     retained: bool,
-    leg: PaymentLeg,
+    leg: QuoteLeg,
+}
+
+fn match_historical_receiving(
+    proposal: &VerifiedShareProposal,
+    historical: &QuoteLeg,
+    verified_at: u64,
+) -> Result<()> {
+    let receiving = proposal.receiving();
+    let root = decode_id(&historical.payment.root_hex).ok_or(WalletError::Request)?;
+    let index = historical
+        .bundle_generation
+        .checked_sub(1)
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or(WalletError::Request)?;
+    let old = receiving.records().get(index).ok_or(WalletError::Request)?;
+    let delivery = selected_context(receiving.context(), old)?;
+    let policy =
+        CheckedReceivingPolicy::verify_inner(old, root, &delivery, verified_at, false, false)?;
+    require(
+        historical.bundle_id_hex == hex::encode(policy.bundle_id())
+            && historical.policy_commitment_hex == hex::encode(policy.policy_commitment())
+            && historical.bundle_generation == policy.generation()
+            && receiving.destination() == policy.destination(),
+    )
 }
 
 fn clock() -> Result<u64> {
@@ -115,7 +237,6 @@ impl NativeNetwork {
                 }
                 Ok(RepeatCapture {
                     token: data.token.clone(),
-                    account: data.source.account,
                     context: data.source.context,
                     keyring: data.owner.keyring.clone(),
                     selection: data.owner.selection,
@@ -146,9 +267,9 @@ impl NativeNetwork {
         let recipient = match (capture.retained, owner) {
             (true, Some(owner)) => {
                 owner.check_scope(wallet, session)?;
-                owner.with_read(|reader| reader.repeat_recipient(&capture.leg))?
+                owner.with_read(|reader| reader.repeat_recipient(&capture.leg.payment))?
             }
-            (false, None) => match client.repeat_recipient(&capture.leg) {
+            (false, None) => match client.repeat_recipient(&capture.leg.payment) {
                 Ok(recipient) => recipient,
                 Err(
                     crate::runtime_client::ClientError::ContactExpired
@@ -161,22 +282,37 @@ impl NativeNetwork {
             },
             _ => return Err(WalletError::RecoveryGuarded.into()),
         };
-        require(recipient.private_selection == capture.selection && recipient.leg == capture.leg)?;
-        let (signed_bundle_b64, owner_checked_at, valid_until) = match recipient.receiving {
+        require(
+            recipient.private_selection == capture.selection
+                && recipient.leg == capture.leg.payment,
+        )?;
+        let (package, expectation, owner_checked_at, valid_until) = match recipient.receiving {
             RepeatReceiving::Current {
-                signed_bundle_b64,
+                receiving_package_b64,
+                destination,
+                delivery_generation,
                 checked_at,
                 valid_until,
-            } => (signed_bundle_b64, checked_at, valid_until),
+            } => (
+                receiving_package_b64,
+                ReceivingDraftInput {
+                    destination,
+                    delivery_generation,
+                },
+                checked_at,
+                valid_until,
+            ),
             RepeatReceiving::NeedsCurrentRecipient => {
                 return Err(NativeRepeatError::ReceiverUpdateRequired);
             }
             RepeatReceiving::AssetUnavailable => return Err(NativeRepeatError::AssetUnavailable),
         };
-        let bytes = STANDARD
-            .decode(signed_bundle_b64)
+        let package = STANDARD
+            .decode(package)
             .map_err(|_| NativeRepeatError::ReceiverUpdateRequired)?;
-        let root = decode_id(&capture.leg.root_hex).ok_or(NativeRepeatError::NotEligible)?;
+        let root =
+            decode_id(&capture.leg.payment.root_hex).ok_or(NativeRepeatError::NotEligible)?;
+        let root = ContactPublicKey::parse(root).map_err(|_| NativeRepeatError::NotEligible)?;
         let context = capture.context;
         let delivery = DeliveryContext::new(
             context.network,
@@ -185,43 +321,72 @@ impl NativeNetwork {
             context.genesis,
             Purpose::Delivery,
             1,
-            1,
+            expectation.delivery_generation,
         )
         .map_err(|_| WalletError::Network)?;
         let checked_at = clock()?;
         if checked_at < owner_checked_at {
             return Err(NativeRepeatError::ReceiverUpdateRequired);
         }
-        let policy = CheckedReceivingPolicy::verify(&bytes, root, &delivery, checked_at)
+        let bytes = encode_complete_receiving(&package)
             .map_err(|_| NativeRepeatError::ReceiverUpdateRequired)?;
-        require(policy.valid_until() == valid_until)?;
+        let proposal =
+            verify_complete_receiving(&bytes, root, &delivery, expectation.destination, checked_at)
+                .map_err(|_| NativeRepeatError::ReceiverUpdateRequired)?;
+        match_historical_receiving(&proposal, &capture.leg, checked_at)
+            .map_err(|_| NativeRepeatError::ReceiverUpdateRequired)?;
+        require(proposal.receiving().valid_until() == valid_until)?;
 
         // Receive no private host-supplied terms. The only stored input is the
         // current signed policy for the exact historical receiver and leg.
         let after = self.capture_repeat(wallet, session, account, client, personal, window, key)?;
         require(after.selection == capture.selection && after.leg == capture.leg)?;
-        Ok(NativeRepeatDraft {
-            identity: NativeRepeatDraftId {
-                id: random()?,
-                revision: random()?,
-            },
-            token: capture.token,
-            window: NativeActivityWindow(window.0),
-            key: *key,
-            source_account: capture.account,
-            selection: capture.selection,
+        let draft = Draft {
+            id: random()?,
+            revision: random()?,
+            parent: None,
+            account: account.identity.clone(),
             fields: DraftFields {
                 rows: vec![DraftRow {
                     input: bytes,
-                    payment: capture.leg,
+                    payment: capture.leg.payment.clone(),
                 }],
                 memo: String::new(),
                 private_note: String::new(),
                 request_id: None,
                 fee: 0,
             },
-            checked_at,
+            batch: None,
+            repeat_payment: true,
+            repeat_origin: Some(RepeatOrigin::new(
+                key.0,
+                capture.selection,
+                capture.leg,
+                checked_at,
+            )),
+            receiving_input: Some(expectation),
+            fixed_request_input: None,
+            composition: None,
+        };
+        let receipt = Self::repeat_draft_mutation(account, &draft)?;
+        Ok(NativeRepeatDraft {
+            draft,
+            receipt,
+            token: capture.token,
+            window: NativeActivityWindow(window.0),
+            key: *key,
             valid_until,
+        })
+    }
+
+    pub(in crate::native_network) fn repeat_draft_mutation(
+        account: &AccountRoute,
+        draft: &Draft,
+    ) -> Result<DraftMutation> {
+        Ok(DraftMutation {
+            operation: draft.revision,
+            source: account.digest()?,
+            intent: hash(&encode(&("verified-repeat-draft-v1", draft))?),
         })
     }
 
@@ -238,8 +403,32 @@ impl NativeNetwork {
         personal: Option<&PersonalRecords>,
         candidate: &NativeRepeatDraft,
     ) -> RepeatResult<NativeRepeatDraftId> {
-        require(account.digest()? == candidate.source_account)?;
-        let identity = candidate.identity;
+        self.commit_repeat_payment_guarded(
+            wallet,
+            session,
+            account,
+            client,
+            personal,
+            candidate,
+            || Ok(()),
+        )
+    }
+
+    /// The host's short, non-reentrant final admission runs with the native
+    /// session and publication head held immediately before the protected CAS.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_repeat_payment_guarded(
+        &mut self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        client: &RuntimeClient,
+        personal: Option<&PersonalRecords>,
+        candidate: &NativeRepeatDraft,
+        permit_write: impl FnOnce() -> Result<()>,
+    ) -> RepeatResult<NativeRepeatDraftId> {
+        require(account.digest()? == candidate.receipt.source)?;
+        let identity = candidate.identity();
         if self
             .repeat_payment_result(wallet, session, account, &identity)?
             .is_some()
@@ -257,10 +446,12 @@ impl NativeNetwork {
             &candidate.window,
             &candidate.key,
         )?;
-        require(
-            capture.selection == candidate.selection
-                && capture.leg == candidate.fields.rows[0].payment,
-        )?;
+        let origin = candidate
+            .draft
+            .repeat_origin
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        require(capture.selection == origin.selection && capture.leg == origin.historical)?;
         let head = &capture.keyring;
         let selection = capture.selection;
         // The live read command is also the live owner's support for the
@@ -278,7 +469,7 @@ impl NativeNetwork {
         };
         let check_policy_time = || {
             let now = clock()?;
-            if now < candidate.checked_at || now >= candidate.valid_until {
+            if now < origin.verified_at || now >= candidate.valid_until {
                 return Err(WalletError::ContactExpired);
             }
             Ok(())
@@ -290,30 +481,19 @@ impl NativeNetwork {
                 .iter()
                 .any(|draft| draft.id == identity.id),
         )?;
-        let intent = hash(&encode(&(
-            "draft-repeat-payment-v1",
-            candidate.source_account,
-            candidate.key,
-            selection,
-            identity.id,
-            identity.revision,
-            &candidate.fields,
-        ))?);
+        require(
+            !self
+                .state
+                .app_drafts
+                .iter()
+                .any(|receipt| receipt.id == identity.id),
+        )?;
         let mut state = self.state.clone();
-        state.drafts.push(Draft {
-            id: identity.id,
-            revision: identity.revision,
-            parent: None,
-            account: account.identity.clone(),
-            fields: candidate.fields.clone(),
-            batch: None,
-            repeat_payment: true,
-            receiving_input: None,
-            fixed_request_input: None,
-        });
-        self.commit_guarded(identity.revision, intent, state, || {
+        state.drafts.push(candidate.draft.clone());
+        self.commit_guarded(identity.revision, candidate.receipt.intent, state, || {
             let lease = lease_head()?;
             check_policy_time()?;
+            permit_write()?;
             Ok(lease)
         })
         .map_err(|error| match error {
