@@ -8337,7 +8337,35 @@ impl PndrOwnerServices {
         }
         check_discovery_deadline(deadline)?;
         let root = stage!("WORKSPACE", self.private_workspace("catalog-discovery"))?;
-        let output = root.join("objects");
+        struct CiphertextTransport(PathBuf);
+        impl Drop for CiphertextTransport {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        // The original provider worker requires its output under the selected
+        // fixture root. Only the path-only request and encrypted catalog
+        // objects cross this transport boundary. Opening keys stays in root.
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let transport = if self.is_gui_s02_r2_recipient_history()
+            && self.config.discovery_original
+                == self.config.endpoint_root.join("own-receive-original")
+            && self.config.receive_enrollment
+                == self.config.endpoint_root.join("own-receive-enrollment")
+            && self.config.replacement_bootstrap.is_none()
+            && self.receiver_evidence.is_none()
+        {
+            Some(CiphertextTransport(stage!(
+                "CIPHERTEXT_TRANSPORT",
+                workspace(&self.config.endpoint_root, "catalog-ciphertext")
+            )?))
+        } else {
+            None
+        };
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        let transport: Option<CiphertextTransport> = None;
+        let provider_root = transport.as_ref().map_or(&*root, |work| work.0.as_path());
+        let output = provider_root.join("objects");
         let mut request;
         if let Some(bootstrap) = &self.config.replacement_bootstrap {
             // The pinned worker authenticates all scope proofs against the
@@ -8430,7 +8458,7 @@ impl PndrOwnerServices {
                 )?;
             }
         }
-        let request_path = root.join("request");
+        let request_path = provider_root.join("request");
         write_new(&request_path, &request)?;
         let original_current_discovery = self.config.current_discovery_worker.is_some()
             && self.config.replacement_bootstrap.is_none();
@@ -8461,7 +8489,7 @@ impl PndrOwnerServices {
         let worker = execution.as_ref().unwrap_or(worker);
         stage!(
             "PROVIDER",
-            invoke_provider(worker, &request_path, &root, deadline)
+            invoke_provider(worker, &request_path, provider_root, deadline)
         )?;
         check_discovery_deadline(deadline)?;
         let enrollment = self.enrollment()?;
@@ -8471,6 +8499,7 @@ impl PndrOwnerServices {
             S28Local::MAX_INVENTORY_BYTES
         };
         let raw = stage!("OBJECTS", self.read_record(&output, bound))?;
+        drop(transport);
         let copies = stage!("DECODE_OBJECTS", decode_discovery(&raw, pair.capacity))?;
         if copies[0].len() != copies[1].len()
             || copies[0]
