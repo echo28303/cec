@@ -9417,7 +9417,7 @@ pub(crate) fn passive_activity_page(
     })
 }
 
-fn receive_only_command(command: &TypedRuntimeCommand, abort_trade: Option<Id>) -> bool {
+pub(crate) fn receive_only_command(command: &TypedRuntimeCommand, abort_trade: Option<Id>) -> bool {
     if let TypedRuntimeCommand::Swap {
         operation:
             crate::swap_owner::Command::External {

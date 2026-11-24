@@ -292,6 +292,7 @@ pub struct NativeWallet {
     protected: bool,
     recovered: bool,
     recovery_only: bool,
+    gui_receive_only: bool,
     windows: Arc<AtomicU16>,
     hardware_cancelled: Arc<AtomicBool>,
     cleanup_failed: bool,
@@ -608,6 +609,7 @@ impl NativeWallet {
                 protected,
                 recovered,
                 recovery_only: false,
+                gui_receive_only: false,
                 windows: Arc::new(AtomicU16::new(1)),
                 hardware_cancelled: Arc::new(AtomicBool::new(false)),
                 cleanup_failed: false,
@@ -627,11 +629,15 @@ impl NativeWallet {
     ) -> Result<(Self, Session)> {
         let setup = ProtectedSetup::open(directory, vault_id, borrow_credential(&current))?;
         let selected = setup.selected_owner(current, binding, request, env)?;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let gui_receive_only = Self::gui_receive_only(&selected, env)?;
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        let gui_receive_only = false;
         let generation = setup.generation();
         let protected = setup.is_protected()?;
         let configuration_check = setup.configuration_check()?;
         drop(setup);
-        Self::from_authenticated(
+        let (mut wallet, session) = Self::from_authenticated(
             directory,
             vault_id,
             generation,
@@ -639,7 +645,45 @@ impl NativeWallet {
             Some(selected),
             false,
             configuration_check,
-        )
+        )?;
+        wallet.gui_receive_only = gui_receive_only;
+        Ok((wallet, session))
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn gui_receive_only(selected: &SelectedOwner, env: &setup::SetupEnvironment<'_>) -> Result<bool> {
+        use cec_core::pndr_dpos_s06_binding::{GUI_S03_R1_BINDING_SCHEMA, verify};
+
+        let descriptor = env.genesis.ledger().descriptor();
+        let Some(binding) = descriptor
+            .local_pndr_authorization()
+            .map(|permit| &permit.manifest()["pndr_binding"])
+            .filter(|binding| binding["schema_version"] == GUI_S03_R1_BINDING_SCHEMA)
+        else {
+            return Ok(false);
+        };
+        if !descriptor.dpos_s06_local() || !descriptor.network_admission_allowed() {
+            return Err(WalletError::Network);
+        }
+        let owner_key = selected.public_owner()?;
+        let checked = verify(binding).map_err(|_| WalletError::Network)?;
+        let owner = checked
+            .owners
+            .iter()
+            .find(|owner| {
+                owner.owner_root == selected.directory() && owner.owner_key == owner_key
+            })
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let role = owner
+            .endpoint_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(WalletError::Network)?;
+        match binding["runtime_roles"][role].as_str() {
+            Some("ordinary") => Ok(false),
+            Some("receive_only") => Ok(true),
+            _ => Err(WalletError::Network),
+        }
     }
     /// Method management also works before operational enrollment. This session
     /// cannot issue owner/client/view capabilities because none is selected.
@@ -946,6 +990,8 @@ impl NativeWallet {
     ) -> Result<ActionPreview> {
         self.runtime_records(session)?;
         if classify(command) != ActionClass::Ordinary
+            || self.gui_receive_only
+                && !crate::pndr_owner_backend::receive_only_command(command, None)
             || matches!(
                 command,
                 TypedRuntimeCommand::RecoveredOperationContinue { .. }
