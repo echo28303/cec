@@ -1854,6 +1854,9 @@ pub(super) fn run(workers: &Workers) {
             [flag, name] if flag == "--phase" && name == "gui-s03-setup" => {
                 return gui_s02_setup::run(&env, workers, &authorization);
             }
+            [flag, name] if flag == "--phase" && name == "gui-s03-resume-services" => {
+                return gui_s02_setup::resume_services(workers);
+            }
             [flag, name] if flag == "--phase" && name == "gui-s03-recipient-preflight" => {
                 return gui_s02_accounting::s03_recipient_preflight(&env);
             }
@@ -1862,7 +1865,7 @@ pub(super) fn run(workers: &Workers) {
             {
                 return gui_s02_accounting::s03_accounting(&env, original, request_sha256);
             }
-            _ => panic!("expected S03 setup, recipient preflight or exact original accounting"),
+            _ => panic!("expected an S03 setup, service resume, preflight or accounting phase"),
         }
     }
     if fixture().gui_payment_selection_schema().is_some() {

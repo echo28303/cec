@@ -151,6 +151,45 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
         "gui-ready.json",
         &json!({"anchor":anchor,"funded_until":required_until}),
     );
+    hold_services(services, clock);
+}
+
+/// Resume the same stopped provider image inside its original funding term.
+/// The supervisor authenticates and restores the image in its private mounts.
+pub(super) fn resume_services(workers: &Workers) {
+    assert_eq!(fixture(), Fixture::GuiS03R1);
+    let read_second =
+        |file| u64::from_be_bytes(fs::read(root().join(file)).unwrap().try_into().unwrap());
+    let origin = read_second("funding-origin");
+    let stopped_clock = read_second("clock");
+    let ready: Value = load("gui-ready.json");
+    let funded_until = ready["funded_until"].as_u64().unwrap();
+    assert_eq!(
+        origin.checked_add(fixture().gui_payment_funded_seconds().unwrap()),
+        Some(funded_until),
+    );
+    let observed_at = now();
+    assert!(
+        origin <= stopped_clock && stopped_clock <= observed_at && observed_at < funded_until,
+        "stopped S03 provider image is outside its original funding window",
+    );
+    let startup = Instant::now() + Duration::from_secs((funded_until - observed_at).min(300));
+    let clock = WallClock::start();
+    let services =
+        Services::resume_fixture(fixture(), workers, &workers.coordinator, startup).unwrap();
+    assert!(
+        now() < funded_until,
+        "S03 provider startup exhausted its funding window"
+    );
+    println!(
+        "{}",
+        json!({"status":"S03_SERVICES_RESUMED","funded_until":funded_until})
+    );
+    std::io::stdout().flush().unwrap();
+    hold_services(services, clock);
+}
+
+fn hold_services(services: Services, clock: WallClock) {
     // The controller owns this pipe and closes it after the GUI and its
     // verification helpers have retired. Every service is then joined here.
     let mut close = String::new();
