@@ -281,6 +281,85 @@ pub(super) fn resume_services(workers: &Workers) {
     hold_services(services, clock);
 }
 
+/// Complete the previously interrupted nonfinancial S05 R startup against
+/// the same retained custody, provider image, signer history, and term.
+pub(super) fn resume_s05_services(env: &SetupEnvironment<'_>, workers: &Workers) {
+    assert_eq!(fixture(), Fixture::GuiS05R1);
+    assert!(!root().join("gui-ready.json").exists());
+    assert!(!root().join("onward-before.json").exists());
+    let before: Value = load("validator-before.json");
+    assert_eq!(monetary_counts(&env.genesis), before);
+    for name in ["sender-before.json", "recipient-before.json"] {
+        assert!(load::<cec_wallet::ordinary_balances::OrdinaryBalances>(name).valid());
+    }
+    let read_second =
+        |file| u64::from_be_bytes(fs::read(root().join(file)).unwrap().try_into().unwrap());
+    let origin = read_second("funding-origin");
+    let stopped_clock = read_second("clock");
+    let funded_until = origin
+        .checked_add(fixture().gui_payment_funded_seconds().unwrap())
+        .unwrap();
+    let observed_at = now();
+    assert!(origin <= stopped_clock && stopped_clock <= observed_at && observed_at < funded_until);
+    let deadline = Instant::now() + Duration::from_secs(funded_until - observed_at);
+    let clock = WallClock::start();
+    let services = Services::resume_fixture(
+        fixture(),
+        workers,
+        &workers.coordinator,
+        deadline.min(Instant::now() + Duration::from_secs(300)),
+    )
+    .unwrap();
+    save(
+        "wallet-s05-resume-anchor-request.json",
+        &json!({"original_height":env.original_height}),
+    );
+    let anchor = wait("S05 authenticated continuation anchor", || {
+        assert!(Instant::now() < deadline);
+        fs::read(root().join("wallet-s05-resume-anchor.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+    });
+    assert!(anchor > env.original_height);
+    let mut owner = open_retained_role(env, Role::Onward);
+    let config: cec_wallet::pndr_owner_runtime::OwnerRuntimeConfig = load("r-runtime.json");
+    assert_eq!(config.services.required_until, funded_until);
+    assert_eq!(config.owner_root, owner.request.directory);
+    assert!(!config.receive_only);
+    trust(&owner, env, anchor, GuardMode::Open);
+    let socket = config.socket.clone();
+    let state = owner.request.directory.join("runtime-client");
+    owner
+        .wallet
+        .start(&owner.session, config, deadline)
+        .unwrap();
+    let client = owner
+        .wallet
+        .runtime_client(&owner.session, &socket, &state)
+        .unwrap();
+    sync(&owner, &client, env);
+    let balances = client.ordinary_balances().unwrap();
+    assert!(balances.valid() && balances.assets.is_empty());
+    assert_eq!(client.financial_dispatch_counts(), (0, 0));
+    drop(client);
+    let joined = owner.wallet.close().unwrap().unwrap();
+    assert_eq!(joined.proof_jobs_started, 0);
+    assert_eq!(joined.unfinished_workers, 0);
+    assert!(joined.terminal_error.is_none());
+    assert_eq!(monetary_counts(&env.genesis), before);
+    save("onward-before.json", &balances);
+    save(
+        "gui-ready.json",
+        &json!({"anchor":anchor,"funded_until":funded_until}),
+    );
+    println!(
+        "{}",
+        json!({"status":"S05_SERVICES_RESUMED","funded_until":funded_until})
+    );
+    std::io::stdout().flush().unwrap();
+    hold_services(services, clock);
+}
+
 fn hold_services(services: Services, clock: WallClock) {
     // The controller owns this pipe and closes it after the GUI and its
     // verification helpers have retired. Every service is then joined here.

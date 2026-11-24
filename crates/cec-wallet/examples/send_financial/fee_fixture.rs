@@ -1854,6 +1854,9 @@ pub(super) fn run(workers: &Workers) {
             [flag, name] if flag == "--phase" && name == "gui-s05-setup" => {
                 return gui_s02_setup::run(&env, workers, &authorization);
             }
+            [flag, name] if flag == "--phase" && name == "gui-s05-resume-services" => {
+                return gui_s02_setup::resume_s05_services(&env, workers);
+            }
             [flag, name] if flag == "--phase" && name == "gui-s05-recipient-preflight" => {
                 return gui_s02_accounting::s05_recipient_preflight(&env);
             }
