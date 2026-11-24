@@ -43,7 +43,14 @@ fn selected_manifest(env: &SetupEnvironment<'_>, selection: GuiSelection) -> Val
         GuiSelection::S02 => ("CEC_S02", "gui-s02-selection-", "cec-tauri-s02-live-v1"),
         GuiSelection::S03 => ("CEC_S03", "gui-s03-selection-", "cec-tauri-s03-live-r1-v1"),
         GuiSelection::S04 => ("CEC_S04", "gui-s04-selection-", "cec-tauri-s04-live-r1-v1"),
-        GuiSelection::S05 => ("CEC_S05", "gui-s05-selection-", "cec-tauri-s05-live-r1-v1"),
+        GuiSelection::S05 => {
+            let schema = match fixture() {
+                Fixture::GuiS05R1 => "cec-tauri-s05-live-r1-v1",
+                Fixture::GuiS05R2 => "cec-tauri-s05-live-r2-v1",
+                _ => panic!("unexpected S05 owner fixture"),
+            };
+            ("CEC_S05", "gui-s05-selection-", schema)
+        }
     };
     assert_eq!(
         PathBuf::from(std::env::var_os(format!("{env_prefix}_FIXTURE_STAGE")).unwrap()),
@@ -584,7 +591,7 @@ fn preflight_role(
     } else {
         let (baseline_file, atoms) = match role {
             Role::Recipient => ("recipient-before.json", 30),
-            Role::Onward if fixture() == Fixture::GuiS05R1 => ("onward-before.json", 0),
+            Role::Onward if fixture().is_gui_s05() => ("onward-before.json", 0),
             _ => panic!("unexpected ordinary recipient role"),
         };
         let selected: OrdinaryBalances = load(baseline_file);
@@ -597,7 +604,7 @@ fn preflight_role(
         assert_eq!(observed.assets, selected.assets);
         assert_eq!(observed.assets.len(), usize::from(atoms != 0));
         assert_eq!(activity_page(&owner, &client).0["rows"], json!([]));
-        if fixture() == Fixture::GuiS05R1 {
+        if fixture().is_gui_s05() {
             let receiving = owner
                 .wallet
                 .acquire_receiving(&owner.session, &owner.network, &owner.account)

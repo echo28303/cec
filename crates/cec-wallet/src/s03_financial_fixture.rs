@@ -58,6 +58,7 @@ pub enum Fixture {
     GuiS03R1,
     GuiS04R1,
     GuiS05R1,
+    GuiS05R2,
     W21ProtectionRepair,
 }
 impl Fixture {
@@ -91,6 +92,7 @@ impl Fixture {
             Self::GuiS03R1 => cec_core::pndr_dpos_s06_binding::GUI_S03_R1_ROOT,
             Self::GuiS04R1 => cec_core::pndr_dpos_s06_binding::GUI_S04_R1_ROOT,
             Self::GuiS05R1 => cec_core::pndr_dpos_s06_binding::GUI_S05_R1_ROOT,
+            Self::GuiS05R2 => cec_core::pndr_dpos_s06_binding::GUI_S05_R2_ROOT,
             Self::W21ProtectionRepair => cec_core::pndr_s28_grant::WALLET_W21_W27_S04_ROOT,
         })
     }
@@ -111,6 +113,7 @@ impl Fixture {
             Self::GuiS03R1 => Some("cec-wallet-gui-s03-incoming-r1-selection-v1"),
             Self::GuiS04R1 => Some("cec-wallet-gui-s04-requests-r1-selection-v1"),
             Self::GuiS05R1 => Some("cec-wallet-gui-s05-batch-r1-selection-v1"),
+            Self::GuiS05R2 => Some("cec-wallet-gui-s05-batch-r2-selection-v1"),
             _ => None,
         }
     }
@@ -120,9 +123,13 @@ impl Fixture {
             Self::GuiS02 | Self::GuiS02R2 => Some(1_800),
             Self::GuiS02R3 | Self::GuiS03R1 => Some(3_600),
             Self::GuiS04R1 => Some(cec_core::pndr_dpos_s06_binding::GUI_S04_SERVICE_SECONDS),
-            Self::GuiS05R1 => Some(cec_core::pndr_dpos_s06_binding::GUI_S05_SERVICE_SECONDS),
+            Self::GuiS05R1 | Self::GuiS05R2 => Some(cec_core::pndr_dpos_s06_binding::GUI_S05_SERVICE_SECONDS),
             _ => None,
         }
+    }
+
+    pub fn is_gui_s05(self) -> bool {
+        matches!(self, Self::GuiS05R1 | Self::GuiS05R2)
     }
 
     pub fn is_direct_fixture(self) -> bool {
@@ -989,13 +996,13 @@ impl NativeWallet {
         settings: &ServiceSettings,
         deadline: Instant,
     ) -> Result<Vec<(Id, u64, Id)>> {
-        use cec_core::pndr_dpos_s06_binding::{GUI_S05_R1_BINDING_SCHEMA, verify};
+        use cec_core::pndr_dpos_s06_binding::{gui_runtime_role_root, is_gui_s05_root, verify};
         let selected = self.selected(session)?;
         let descriptor = env.genesis.ledger().descriptor();
         require(descriptor.dpos_s06_local() && descriptor.network_admission_allowed())?;
         let permit = descriptor.local_pndr_authorization().ok_or(WalletError::Request)?;
         let binding = &permit.manifest()["pndr_binding"];
-        require(binding["schema_version"] == GUI_S05_R1_BINDING_SCHEMA)?;
+        require(gui_runtime_role_root(&binding["schema_version"]).is_some_and(is_gui_s05_root))?;
         let binding = verify(binding).map_err(|_| WalletError::Request)?;
         let payer = binding.owners.first().ok_or(WalletError::Request)?;
         require(payer.owner_root == selected.directory() && payer.owner_key == selected.public_owner()?)?;

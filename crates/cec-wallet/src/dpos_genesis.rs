@@ -1518,7 +1518,7 @@ mod p3 {
                     }),
                 );
             }
-            if root == Path::new(cec_core::pndr_dpos_s06_binding::GUI_S05_R1_ROOT) {
+            if cec_core::pndr_dpos_s06_binding::is_gui_s05_root(root) {
                 // Keep the DPoS partition and token supply conservation. Give the
                 // payer exact small notes for the fitting and capacity cases.
                 allocations.retain(|row| row.asset == NATIVE);
@@ -1844,6 +1844,7 @@ mod p3 {
             "DPOS_P3_BOOTSTRAP",
         )?;
         // Use the common 200T initializer. No extra token or duplicated bonded allocations.
+        let gui_batch = cec_core::pndr_dpos_s06_binding::is_gui_s05_root(root);
         let registry = ck(
             supply::encode_registry(
                 &NativeSupply {
@@ -1857,10 +1858,10 @@ mod p3 {
                     vec![
                         TokenRecord {
                             asset: [1; 32],
-                            precision: if root == Path::new(cec_core::pndr_dpos_s06_binding::GUI_S05_R1_ROOT) { 2 } else { 0 },
+                            precision: if gui_batch { 2 } else { 0 },
                             issuer: admission,
                             policy: SupplyPolicy::LifetimeCap(2000),
-                            lifetime_issued: if root == Path::new(cec_core::pndr_dpos_s06_binding::GUI_S05_R1_ROOT) { 85 } else { 1400 },
+                            lifetime_issued: if gui_batch { 85 } else { 1400 },
                             burned: 0,
                             authority_nonce: 0,
                         },

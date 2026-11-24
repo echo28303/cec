@@ -1849,12 +1849,12 @@ pub(super) fn run(workers: &Workers) {
         }
     }
     let setup: Value = serde_json::from_slice(&fs::read(&selection).unwrap()).unwrap();
-    if fixture() == Fixture::GuiS05R1 {
+    if fixture().is_gui_s05() {
         match phase.as_slice() {
             [flag, name] if flag == "--phase" && name == "gui-s05-setup" => {
                 return gui_s02_setup::run(&env, workers, &authorization);
             }
-            [flag, name] if flag == "--phase" && name == "gui-s05-resume-services" => {
+            [flag, name] if flag == "--phase" && name == "gui-s05-resume-services" && fixture() == Fixture::GuiS05R1 => {
                 return gui_s02_setup::resume_s05_services(&env, workers);
             }
             [flag, name] if flag == "--phase" && name == "gui-s05-recipient-preflight" => {

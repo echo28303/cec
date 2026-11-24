@@ -1230,8 +1230,8 @@ fn check_selected_runtime_workers_with_custody(
     .map_err(|_| Error::Configuration)?;
     let selected_binding = &permit.manifest()["pndr_binding"];
     use cec_core::pndr_dpos_s06_binding::{
-        GUI_S04_R1_ROOT, GUI_S04_SERVICE_SECONDS, GUI_S05_R1_ROOT, GUI_S05_SERVICE_SECONDS,
-        gui_runtime_role_root, gui_s04_request_signer,
+        GUI_S04_R1_ROOT, GUI_S04_SERVICE_SECONDS, GUI_S05_SERVICE_SECONDS,
+        gui_runtime_role_root, gui_s04_request_signer, is_gui_s05_root,
     };
     if let Some(root) = gui_runtime_role_root(&selected_binding["schema_version"]).filter(|_| s06) {
         // Binding verification above authenticates the exact run and role
@@ -1273,7 +1273,7 @@ fn check_selected_runtime_workers_with_custody(
             (_, _, None) => true,
             _ => false,
         };
-        if root == Path::new(GUI_S05_R1_ROOT) {
+        if is_gui_s05_root(root) {
             let origin = crate::secret_store::read_private(&root.join("funding-origin"), 8)
                 .map_err(|_| Error::PrivateState)?;
             let origin = u64::from_be_bytes(origin.as_slice().try_into().map_err(|_| Error::PrivateState)?);

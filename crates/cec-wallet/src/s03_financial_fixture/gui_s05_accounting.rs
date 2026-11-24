@@ -77,15 +77,17 @@ fn checked_owner(
     env: &SetupEnvironment<'_>,
     role: Role,
 ) -> Result<()> {
-    use cec_core::pndr_dpos_s06_binding::{lifecycle_binding_schema, verify};
+    use cec_core::pndr_dpos_s06_binding::{gui_runtime_role_root, is_gui_s05_root, verify};
 
-    let root = Fixture::GuiS05R1.root();
     let selected = wallet.selected(session)?;
     let descriptor = env.genesis.ledger().descriptor();
     let permit = descriptor
         .local_pndr_authorization()
         .ok_or(WalletError::Network)?;
     let binding = &permit.manifest()["pndr_binding"];
+    let root = gui_runtime_role_root(&binding["schema_version"])
+        .filter(|root| is_gui_s05_root(root))
+        .ok_or(WalletError::Network)?;
     let index = match role {
         Role::Payer => 0,
         Role::Recipient => 1,
@@ -96,7 +98,6 @@ fn checked_owner(
             && selected.directory() == root.join("custody").join(role.name()).join("account")
             && env.history_blocks == root.join("history")
             && descriptor.dpos_s06_local()
-            && binding["schema_version"].as_str() == lifecycle_binding_schema(root)
             && verify(binding).is_ok_and(|binding| {
                 binding
                     .owners

@@ -25,7 +25,7 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(required_until.checked_sub(now()).unwrap());
 
-    let s05 = fixture() == Fixture::GuiS05R1;
+    let s05 = fixture().is_gui_s05();
     let receiving = |recipient: &Owner, filename: &str| {
         let details = recipient
             .wallet
@@ -95,9 +95,9 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
             .ok()
             .and_then(|raw| serde_json::from_slice(&raw).ok())
     });
-    let incoming_selection = matches!(
+    let incoming_selection = s05 || matches!(
         fixture(),
-        Fixture::GuiS03R1 | Fixture::GuiS04R1 | Fixture::GuiS05R1
+        Fixture::GuiS03R1 | Fixture::GuiS04R1
     );
     for (index, mut owner) in owners.into_iter().enumerate() {
         if index > 1 && !incoming_selection {
