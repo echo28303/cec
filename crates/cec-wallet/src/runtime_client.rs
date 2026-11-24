@@ -2162,19 +2162,6 @@ impl RuntimeClient {
             Err(_) => Err(ClientError::Io),
         }
     }
-    /// Contact payment DATA retention. Publish its immutable owning
-    /// route first, so interruption can resume only these exact bytes. Existing
-    /// historical originals with no full-context adjunct are never backfilled.
-    pub(crate) fn retain_bound(
-        self: &Arc<Self>,
-        binding: &crate::wallet_accounts::AccountBinding,
-        account: [u8; 32],
-        command: TypedRuntimeCommand,
-    ) -> Result<OriginalCommandRoute> {
-        self.check_live()?;
-        let command_id = bound_original_command_id(&command, binding.context)?;
-        if self.protection.is_none()
-            || account == [0; 32]
 
     fn has_original_delivery_lock(&self, id: &str) -> Result<bool> {
         if !identifier(id) {
@@ -2222,6 +2209,19 @@ impl RuntimeClient {
         self.check_live()?;
         Ok(false)
     }
+    /// Contact payment DATA retention. Publish its immutable owning
+    /// route first, so interruption can resume only these exact bytes. Existing
+    /// historical originals with no full-context adjunct are never backfilled.
+    pub(crate) fn retain_bound(
+        self: &Arc<Self>,
+        binding: &crate::wallet_accounts::AccountBinding,
+        account: [u8; 32],
+        command: TypedRuntimeCommand,
+    ) -> Result<OriginalCommandRoute> {
+        self.check_live()?;
+        let command_id = bound_original_command_id(&command, binding.context)?;
+        if self.protection.is_none()
+            || account == [0; 32]
             || binding.backend.version == 0
             || binding.backend.genesis != binding.context.genesis
             || binding.backend.configuration != binding.context.configuration
@@ -5536,102 +5536,6 @@ mod tests {
             },
         }
     }
-    /// Focused existing managed-authority harness, also called around the real
-    /// NativeNetwork selector by its owning test. No Confirm crosses IPC.
-    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
-    pub(super) fn network_route_grant_harness(switch: impl FnOnce()) {
-        use std::os::unix::net::UnixListener;
-        let a = Fixture::new();
-        let b = Fixture::new();
-        let authority_a = InteractiveAuthority::new([81; 32], true, [82; 32]).unwrap();
-        let session_a = authority_a
-            .open_session_if(&authority_a.authentication_stamp().unwrap())
-            .unwrap();
-        let authority_b = InteractiveAuthority::new([83; 32], true, [84; 32]).unwrap();
-        let session_b = authority_b
-            .open_session_if(&authority_b.authentication_stamp().unwrap())
-            .unwrap();
-        let client_a = Arc::new(
-            RuntimeClient::open_protected_managed(
-                &a.socket(),
-                &a.directory.join("state"),
-                protected_key(&a),
-                authority_a.clone(),
-                session_a.clone(),
-            )
-            .unwrap(),
-        );
-        let client_b = Arc::new(
-            RuntimeClient::open_protected_managed(
-                &b.socket(),
-                &b.directory.join("state"),
-                protected_key(&b),
-                authority_b.clone(),
-                session_b.clone(),
-            )
-            .unwrap(),
-        );
-        let binding_a = route_binding(10);
-        let command = route_confirmation(&binding_a);
-        let route = client_a
-            .retain_bound(&binding_a, [91; 32], command.clone())
-            .unwrap();
-        let retained = route.load_original().unwrap();
-        let request_path = client_a.request_file(&retained).unwrap();
-        let receipt_path = client_a.receipt_file(&retained).unwrap();
-        let original = fs::read(&request_path).unwrap();
-        let adjunct = fs::read(
-            client_a
-                .original_route_path(route.local_request_id())
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(serde_json::from_slice::<serde_json::Value>(&original).is_err());
-        assert!(serde_json::from_slice::<serde_json::Value>(&adjunct).is_err());
-        let preview = authority_a.preview_runtime(&session_a, &command).unwrap();
-        let grant_a = authority_a.approve_ordinary(&session_a, &preview).unwrap();
-        switch();
-        // Display changes preserve exact owning authority, expiry and identity.
-        authority_a.check_runtime_grant(&grant_a, &command).unwrap();
-        assert!(authority_b.check_runtime_grant(&grant_a, &command).is_err());
-        let grant_b = authority_b
-            .approve_ordinary(
-                &session_b,
-                &authority_b.preview_runtime(&session_b, &command).unwrap(),
-            )
-            .unwrap();
-        assert!(matches!(
-            route.deliver_with_client(&client_a, &grant_b),
-            Err(ClientError::Authorization)
-        ));
-        let wrong_sink = UnixListener::bind(b.socket()).unwrap();
-        fs::set_permissions(b.socket(), Permissions::from_mode(0o600)).unwrap();
-        wrong_sink.set_nonblocking(true).unwrap();
-        assert!(matches!(
-            route.deliver_with_client(&client_b, &grant_a),
-            Err(ClientError::Context)
-        ));
-        assert!(matches!(
-            route.query_with_client(&client_b),
-            Err(ClientError::Context)
-        ));
-        assert!(
-            matches!(wrong_sink.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
-        );
-        assert!(!receipt_path.exists());
-        assert!(
-            !client_a
-                .state
-                .join(format!("{}.delivery.lock", route.local_request_id()))
-                .exists()
-        );
-        // Bounded byte sink observes production route dispatch of Query only.
-        let sink = UnixListener::bind(a.socket()).unwrap();
-        fs::set_permissions(a.socket(), Permissions::from_mode(0o600)).unwrap();
-        let expected = route.local_request_id().to_owned();
-        let observed = std::thread::spawn(move || {
-            let (mut stream, _) = sink.accept().unwrap();
-            stream
 
     #[test]
     #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
@@ -5739,6 +5643,102 @@ mod tests {
         verify(open(&fixture.directory));
     }
 
+    /// Focused existing managed-authority harness, also called around the real
+    /// NativeNetwork selector by its owning test. No Confirm crosses IPC.
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    pub(super) fn network_route_grant_harness(switch: impl FnOnce()) {
+        use std::os::unix::net::UnixListener;
+        let a = Fixture::new();
+        let b = Fixture::new();
+        let authority_a = InteractiveAuthority::new([81; 32], true, [82; 32]).unwrap();
+        let session_a = authority_a
+            .open_session_if(&authority_a.authentication_stamp().unwrap())
+            .unwrap();
+        let authority_b = InteractiveAuthority::new([83; 32], true, [84; 32]).unwrap();
+        let session_b = authority_b
+            .open_session_if(&authority_b.authentication_stamp().unwrap())
+            .unwrap();
+        let client_a = Arc::new(
+            RuntimeClient::open_protected_managed(
+                &a.socket(),
+                &a.directory.join("state"),
+                protected_key(&a),
+                authority_a.clone(),
+                session_a.clone(),
+            )
+            .unwrap(),
+        );
+        let client_b = Arc::new(
+            RuntimeClient::open_protected_managed(
+                &b.socket(),
+                &b.directory.join("state"),
+                protected_key(&b),
+                authority_b.clone(),
+                session_b.clone(),
+            )
+            .unwrap(),
+        );
+        let binding_a = route_binding(10);
+        let command = route_confirmation(&binding_a);
+        let route = client_a
+            .retain_bound(&binding_a, [91; 32], command.clone())
+            .unwrap();
+        let retained = route.load_original().unwrap();
+        let request_path = client_a.request_file(&retained).unwrap();
+        let receipt_path = client_a.receipt_file(&retained).unwrap();
+        let original = fs::read(&request_path).unwrap();
+        let adjunct = fs::read(
+            client_a
+                .original_route_path(route.local_request_id())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(serde_json::from_slice::<serde_json::Value>(&original).is_err());
+        assert!(serde_json::from_slice::<serde_json::Value>(&adjunct).is_err());
+        let preview = authority_a.preview_runtime(&session_a, &command).unwrap();
+        let grant_a = authority_a.approve_ordinary(&session_a, &preview).unwrap();
+        switch();
+        // Display changes preserve exact owning authority, expiry and identity.
+        authority_a.check_runtime_grant(&grant_a, &command).unwrap();
+        assert!(authority_b.check_runtime_grant(&grant_a, &command).is_err());
+        let grant_b = authority_b
+            .approve_ordinary(
+                &session_b,
+                &authority_b.preview_runtime(&session_b, &command).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            route.deliver_with_client(&client_a, &grant_b),
+            Err(ClientError::Authorization)
+        ));
+        let wrong_sink = UnixListener::bind(b.socket()).unwrap();
+        fs::set_permissions(b.socket(), Permissions::from_mode(0o600)).unwrap();
+        wrong_sink.set_nonblocking(true).unwrap();
+        assert!(matches!(
+            route.deliver_with_client(&client_b, &grant_a),
+            Err(ClientError::Context)
+        ));
+        assert!(matches!(
+            route.query_with_client(&client_b),
+            Err(ClientError::Context)
+        ));
+        assert!(
+            matches!(wrong_sink.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        assert!(!receipt_path.exists());
+        assert!(
+            !client_a
+                .state
+                .join(format!("{}.delivery.lock", route.local_request_id()))
+                .exists()
+        );
+        // Bounded byte sink observes production route dispatch of Query only.
+        let sink = UnixListener::bind(a.socket()).unwrap();
+        fs::set_permissions(a.socket(), Permissions::from_mode(0o600)).unwrap();
+        let expected = route.local_request_id().to_owned();
+        let observed = std::thread::spawn(move || {
+            let (mut stream, _) = sink.accept().unwrap();
+            stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
             let mut length = [0; 4];
