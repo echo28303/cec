@@ -1151,7 +1151,11 @@ fn run_selected(
     );
     assert_eq!(leg.payment.asset_hex, hex::encode(NATIVE));
     assert_eq!(quote.fee, TARGET_FEE);
-    assert!(quote.memo.is_empty() && quote.request_id.is_none());
+    if s04.is_some() {
+        assert!(quote.request_id.is_some() && !quote.memo.is_empty());
+    } else {
+        assert!(quote.memo.is_empty() && quote.request_id.is_none());
+    }
     assert!(quote.admission.is_none());
     let receipt = route
         .recorded_response_with_client(&client)
@@ -1271,6 +1275,11 @@ fn run_selected(
         assert_eq!(
             quote.request_id.as_deref(),
             Some(hex::encode(correlation.issued.request_id).as_str())
+        );
+        assert_eq!(quote.memo.len(), correlation.issued.memo_bytes);
+        assert_eq!(
+            <Id>::from(Sha256::digest(quote.memo.as_bytes())),
+            correlation.issued.memo_sha256
         );
         let share = verify_issuer_share(env, &issuer_enrollment, &correlation, payer, input.share);
         json!({
