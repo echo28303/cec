@@ -153,7 +153,7 @@ pub enum Command {
         memo: String,
         valid_until: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
-        receiving_policy_commitment_hex: Option<String>,
+        receiving_bundle_id_hex: Option<String>,
     },
     /// Retain an authenticated incoming proposal, or query its same original.
     /// Reimport never approves, reserves or signs. Exact old imports survive expiry.
@@ -406,7 +406,7 @@ impl Command {
                 amount,
                 memo,
                 valid_until,
-                receiving_policy_commitment_hex,
+                receiving_bundle_id_hex,
             } => {
                 hex_id(command_id, 32)
                     && payer_rule.valid()
@@ -415,9 +415,9 @@ impl Command {
                     && memo_valid(memo)
                     && memo.len() <= 256
                     && *valid_until > 0
-                    && receiving_policy_commitment_hex
+                    && receiving_bundle_id_hex
                         .as_ref()
-                        .is_none_or(|commitment| hex_id(commitment, 64))
+                        .is_none_or(|bundle_id| hex_id(bundle_id, 64))
             }
             Self::ExportFixedRequest { command_id } => hex_id(command_id, 32),
             Self::FixedRequestHistory { after, limit } => {
@@ -2491,7 +2491,7 @@ impl Response {
                         amount,
                         memo,
                         valid_until,
-                        receiving_policy_commitment_hex,
+                        receiving_bundle_id_hex,
                     },
                 ) => {
                     request.creation_command_id == *command_id
@@ -2500,8 +2500,8 @@ impl Response {
                         && request.amount == *amount
                         && request.memo == *memo
                         && request.valid_until == *valid_until
-                        && receiving_policy_commitment_hex.as_ref().is_none_or(|commitment|
-                            request.receiving_policy_commitment_hex == *commitment)
+                        && receiving_bundle_id_hex.as_ref().is_none_or(|bundle_id|
+                            request.receiving_bundle_id_hex == *bundle_id)
                 }
                 (Self::FixedRequestHistory { requests, next }, Command::FixedRequestHistory { after, limit }) => {
                     requests.len() <= usize::from(*limit)
@@ -3279,7 +3279,7 @@ enum CommandWire {
         memo: String,
         valid_until: u64,
         #[serde(default)]
-        receiving_policy_commitment_hex: Option<String>,
+        receiving_bundle_id_hex: Option<String>,
     },
     /// Retain an authenticated incoming proposal, or query its same original.
     /// Reimport never approves, reserves or signs. Exact old imports survive expiry.
@@ -3457,7 +3457,7 @@ impl<'de> Deserialize<'de> for Command {
                 amount,
                 memo,
                 valid_until,
-                receiving_policy_commitment_hex,
+                receiving_bundle_id_hex,
             } => Self::CreateFixedRequest {
                 command_id,
                 payer_rule,
@@ -3465,7 +3465,7 @@ impl<'de> Deserialize<'de> for Command {
                 amount,
                 memo,
                 valid_until,
-                receiving_policy_commitment_hex,
+                receiving_bundle_id_hex,
             },
             CommandWire::ImportFixedRequest { signed_request_b64 } => {
                 Self::ImportFixedRequest { signed_request_b64 }
@@ -3807,9 +3807,10 @@ mod s08_fixed_request_tests {
             amount: 42,
             memo: "shared terms".into(),
             valid_until: 200,
-            receiving_policy_commitment_hex: None,
+            receiving_bundle_id_hex: None,
         };
         let encoded = serde_json::to_value(&command).unwrap();
+        assert!(encoded.get("receiving_bundle_id_hex").is_none());
         let decoded: Command =
             serde_json::from_slice(&serde_json::to_vec(&encoded).unwrap()).unwrap();
         assert!(decoded == command && decoded.valid());
@@ -3904,5 +3905,31 @@ mod s08_fixed_request_tests {
             }
             .valid()
         );
+    }
+
+    #[test]
+    fn s04_origin_reply_checks_full_reviewed_bundle_and_exact_terms() {
+        let (_, Response::FixedRequestExport { request, .. }) = signed_export() else {
+            unreachable!()
+        };
+        let reply = Response::FixedRequest { request: request.clone() };
+        let command = Command::CreateFixedRequest {
+            command_id: request.creation_command_id.clone(),
+            payer_rule: request.payer_rule.clone(),
+            asset_hex: request.asset_hex.clone(),
+            amount: request.amount,
+            memo: request.memo.clone(),
+            valid_until: request.valid_until,
+            receiving_bundle_id_hex: Some(request.receiving_bundle_id_hex),
+        };
+        assert!(reply.valid_for(&command));
+        let mut different = serde_json::to_value(&command).unwrap();
+        different["receiving_bundle_id_hex"] = serde_json::Value::String("80".repeat(32));
+        let changed_bundle = serde_json::from_value::<Command>(different.clone()).unwrap();
+        assert!(!reply.valid_for(&changed_bundle));
+        different["receiving_bundle_id_hex"] = serde_json::to_value(&command).unwrap()["receiving_bundle_id_hex"].clone();
+        different["memo"] = serde_json::Value::String("other terms".into());
+        let changed_memo = serde_json::from_value::<Command>(different).unwrap();
+        assert!(!reply.valid_for(&changed_memo));
     }
 }

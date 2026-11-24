@@ -91,12 +91,19 @@ impl<'a> ReceivingSendRoute<'a> {
         )
     }
 
-    fn actor_request_original(&self, client: &RuntimeClient) -> Result<Option<String>> {
+    fn actor_request_original(
+        &self,
+        client: &RuntimeClient,
+        require_imported: bool,
+    ) -> Result<Option<String>> {
         let Some((issuer, request_id, content_id)) = self.request else {
             return Ok(None);
         };
         let (content, original) = issuer_request_original(client, issuer, request_id)?;
-        require(content.is_none_or(|content| content == hex::encode(content_id)))?;
+        require(match content {
+            Some(content) => content == hex::encode(content_id),
+            None => !require_imported,
+        })?;
         Ok(original)
     }
 
@@ -218,14 +225,14 @@ impl NativeNetwork {
                 !client
                     .check_original_route_exists(&route.id)
                     .map_err(refused)?
-                    && route.actor_request_original(client)?.is_none(),
+                    && route.actor_request_original(client, false)?.is_none(),
             )?;
         }
         Ok(())
     }
 
-    /// The exclusive store lease covers native approval and exact immutable
-    /// route retention only. Release and actor I/O happen after it drops.
+    /// The exclusive store lease covers original lookup, native approval and
+    /// immutable route retention. Financial dispatch takes a separate grant.
     pub(crate) fn begin_receiving_send_retention(
         &self,
         token: &ViewToken,
@@ -249,7 +256,7 @@ impl NativeNetwork {
             !client
                 .check_original_route_exists(&route.id)
                 .map_err(refused)?
-                && route.actor_request_original(client)?.is_none(),
+                && route.actor_request_original(client, true)?.is_none(),
         )?;
         Ok(Some(lease))
     }
@@ -301,11 +308,16 @@ impl NativeNetwork {
             .check_original_route_exists(&route.id)
             .map_err(refused)?
         {
+            require(
+                route
+                    .actor_request_original(client, true)?
+                    .is_none_or(|original| original == route.id),
+            )?;
             Some(self.open_original_with_client(wallet, session, account, client, &route.id)?)
         } else {
             route.require_absent()?;
             route
-                .actor_request_original(client)?
+                .actor_request_original(client, false)?
                 .map(|id| self.open_original_with_client(wallet, session, account, client, &id))
                 .transpose()?
         };
@@ -341,7 +353,7 @@ impl NativeNetwork {
         route.check_client(client)?;
         route.check_resolved_request(original, client)?;
         if route.request.is_some() {
-            require(route.actor_request_original(client)?.as_deref() == Some(&route.id))?;
+            require(route.actor_request_original(client, true)?.as_deref() == Some(&route.id))?;
         }
         let observed = self.check_original_status(wallet, session, account, client, original)?;
         require(observed.can_finish_confirmed_send())?;

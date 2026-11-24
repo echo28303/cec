@@ -120,6 +120,26 @@ fn parse_id<const N: usize>(s: &str) -> Result<[u8; N]> {
         .try_into()
         .map_err(|_| WalletError::Request)
 }
+
+fn s04_fixed_request_term(services: &crate::pndr_owner_services::PndrOwnerServices) -> Option<u64> {
+    #[cfg(feature = "pndr-local-network-candidate")]
+    {
+        use cec_core::pndr_dpos_s06_binding::GUI_S04_R1_BINDING_SCHEMA;
+        let descriptor = services.genesis.ledger().descriptor();
+        if descriptor.local_pndr_authorization().is_some_and(|permit| {
+            permit.manifest()["pndr_binding"]["schema_version"] == GUI_S04_R1_BINDING_SCHEMA
+        }) {
+            return Some(services.config.required_until);
+        }
+    }
+    let _ = services;
+    None
+}
+
+fn valid_s04_fixed_terms(term: Option<u64>, asset: Id, expires: u64) -> bool {
+    term.is_none_or(|term| asset == cec_nam::note::NATIVE && expires <= term)
+}
+
 impl RequestRuntime {
     pub(crate) fn new(config: RequestRuntimeConfig) -> Result<Self> {
         if config.timeout.is_zero()
@@ -217,7 +237,7 @@ impl RequestRuntime {
         amount: u64,
         memo: &str,
         until: u64,
-        expected_policy_commitment: Option<Id>,
+        expected_bundle_id: Option<Id>,
         now: u64,
     ) -> Result<FixedRequestView> {
         let cmd = parse_id(command)?;
@@ -228,9 +248,15 @@ impl RequestRuntime {
             amount,
             memo: memo.into(),
             valid_until: until,
-            receiving_policy_commitment_hex: expected_policy_commitment.map(hex::encode),
+            receiving_bundle_id_hex: expected_bundle_id.map(hex::encode),
         })
         .valid()
+        {
+            return Err(WalletError::Request);
+        }
+        let term = s04_fixed_request_term(services);
+        if !valid_s04_fixed_terms(term, asset, until)
+            || term.is_some() && expected_bundle_id.is_none()
         {
             return Err(WalletError::Request);
         }
@@ -241,8 +267,7 @@ impl RequestRuntime {
                 || body.amount != amount
                 || body.memo != memo.as_bytes()
                 || body.expires_at != until
-                || expected_policy_commitment
-                    .is_some_and(|commitment| body.receiving_policy_commitment != commitment)
+                || expected_bundle_id.is_some_and(|bundle_id| body.receiving_bundle_id != bundle_id)
             {
                 return Err(WalletError::Request);
             }
@@ -257,11 +282,32 @@ impl RequestRuntime {
             })?;
         if now >= until
             || until > own.valid_until()
-            || expected_policy_commitment.is_some_and(|commitment|
-                own.policy_commitment() != commitment || until > services.config.required_until)
+            || expected_bundle_id.is_some_and(|bundle_id| own.bundle_id() != bundle_id)
         {
             eprintln!("PNDR_FIXED_REQUEST_DEFER stage=VALIDITY_WINDOW");
             return Err(WalletError::Request);
+        }
+        if term.is_some() {
+            // The actor knows originals even when the local reconnect record
+            // is unavailable. A possibly dispatched request cannot be replaced
+            // by changing its exact terms or generating a different command ID.
+            let mut after = None;
+            loop {
+                let (commands, next) = wallet
+                    .store
+                    .fixed_request_creation_page(after, FIXED_REQUEST_PAGE_LIMIT)?;
+                for original in commands {
+                    let previous = self.query_fixed(wallet, &hex::encode(original))?;
+                    if previous.state != FixedRequestState::Retained
+                        && !(previous.state == FixedRequestState::Pending
+                            && now >= previous.valid_until)
+                    {
+                        return Err(WalletError::RecoveryGuarded);
+                    }
+                }
+                let Some(next) = next else { break };
+                after = Some(next);
+            }
         }
         let body = FixedRequestBody {
             context: contact.context.clone(),
@@ -382,7 +428,14 @@ impl RequestRuntime {
             return Ok(None);
         }
         if let Some(body) = wallet.store.pndr_workflow_fixed_request_draft(&cmd)? {
-            if now >= body.expires_at || body.context != contact.context {
+            if now >= body.expires_at
+                || body.context != contact.context
+                || !valid_s04_fixed_terms(
+                    s04_fixed_request_term(services),
+                    body.asset,
+                    body.expires_at,
+                )
+            {
                 return Err(WalletError::Request);
             }
             let own = contact.native_own_receiving_for_request(wallet, services, now)?;
@@ -571,8 +624,11 @@ impl RequestRuntime {
                 authority,
                 body,
                 timeout,
-            } => RequestResult::FixedSigned(
-                crypto::sign_fixed(&worker, &authority, &body, timeout).map_err(|error| {
+            } => {
+                // This branch runs only after the owner durably admitted the
+                // exact dispatch. Diagnostics contain no request or key data.
+                eprintln!("PNDR_FIXED_REQUEST_SIGNER stage=DISPATCH");
+                RequestResult::FixedSigned(crypto::sign_fixed(&worker, &authority, &body, timeout).map_err(|error| {
                     // Closed error categories only; never emit captured worker
                     // bytes, secrets, request terms or private paths.
                     eprintln!(
@@ -580,8 +636,8 @@ impl RequestRuntime {
                         error.kind(), error.transport_kind(), error.exit_code(), error.signal()
                     );
                     WalletError::RecoveryGuarded
-                })?,
-            ),
+                })?)
+            }
             RequestJob::Sign {
                 worker,
                 authority,
@@ -741,10 +797,13 @@ impl RequestRuntime {
     ) -> Result<u16> {
         match result {
             RequestResult::FixedSigned(signed) => {
-                wallet.store.pndr_workflow_create_fixed_request(
+                let (_, fresh) = wallet.store.pndr_workflow_create_fixed_request(
                     cmd.ok_or(WalletError::Artifact)?,
                     &signed,
                 )?;
+                if fresh {
+                    eprintln!("PNDR_FIXED_REQUEST_SIGNER stage=RETAIN");
+                }
             }
             RequestResult::Signed(value) => {
                 let cmd = cmd.ok_or(WalletError::Artifact)?;

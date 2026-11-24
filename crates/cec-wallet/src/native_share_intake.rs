@@ -415,7 +415,7 @@ impl NativeNetwork {
         Ok(())
     }
 
-    fn share_draft_id(account: &AccountRoute) -> Result<Id> {
+    pub(super) fn share_draft_id(account: &AccountRoute) -> Result<Id> {
         Ok(hash(
             &[b"CEC-S10-DRAFT-v1\0".as_slice(), &account.digest()?].concat(),
         ))

@@ -948,6 +948,7 @@ fn exclusive_contact_response_valid(
                 | C::ObserveOriginal { .. }
                 | C::Protection { .. }
                 | C::PassiveActivity { .. }
+                | C::FixedRequestHistory { .. }
                 | C::IncomingActivity { .. },
         }
     );
@@ -957,7 +958,6 @@ fn exclusive_contact_response_valid(
             TypedRuntimeCommand::ContactPayment {
                 operation: C::CreateFixedRequest { .. }
                     | C::InspectFixedRequest { .. }
-                    | C::FixedRequestHistory { .. }
                     | C::ImportFixedRequest { .. }
                     | C::RequestOriginal { .. }
                     | C::IssuerRequestOriginal { .. }
@@ -5000,7 +5000,7 @@ mod s08_fixed_response_tests {
             amount: 42,
             memo: String::new(),
             valid_until: 200,
-            receiving_policy_commitment_hex: None,
+            receiving_bundle_id_hex: None,
         };
         let command = TypedRuntimeCommand::ContactPayment {
             operation: operation.clone(),

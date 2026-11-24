@@ -599,6 +599,15 @@ mod tests {
         let fixture = Fixture::new();
         snapshot(fixture.rows(), |data| {
             assert_eq!(
+                data.fixed_request_creation_page(None, 1).unwrap(),
+                (vec![fixture.command], None)
+            );
+            assert_eq!(
+                data.fixed_request_creation_page(Some(fixture.command), 1)
+                    .unwrap(),
+                (vec![], None)
+            );
+            assert_eq!(
                 data.pndr_workflow_fixed_request_draft(&fixture.command)
                     .unwrap()
                     .unwrap(),

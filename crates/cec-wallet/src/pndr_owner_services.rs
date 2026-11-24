@@ -3930,7 +3930,7 @@ impl PndrOwnerServices {
         if [
             cec_core::pndr_dpos_s06_binding::GUI_S03_R1_ROOT,
             cec_core::pndr_dpos_s06_binding::GUI_S04_R1_ROOT,
-        ].contains(run_root)
+        ].contains(&run_root)
             && self.config.required_until > authority.max_funded_until
         {
             return Err(WalletError::RecoveryGuarded);

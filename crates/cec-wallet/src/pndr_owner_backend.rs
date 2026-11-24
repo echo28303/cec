@@ -5377,7 +5377,7 @@ impl PndrOwnerBackend {
                         amount,
                         memo,
                         valid_until,
-                        receiving_policy_commitment_hex,
+                        receiving_bundle_id_hex,
                     } => {
                         let asset = full_id(&asset_hex)?;
                         let id = local(&command_id)?;
@@ -5417,7 +5417,7 @@ impl PndrOwnerBackend {
                                 amount,
                                 &memo,
                                 valid_until,
-                                receiving_policy_commitment_hex.as_deref().map(full_id).transpose()?,
+                                receiving_bundle_id_hex.as_deref().map(full_id).transpose()?,
                                 now,
                             )
                             .map_err(|error| {

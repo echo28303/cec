@@ -3050,6 +3050,7 @@ impl RuntimeClient {
                     | crate::pndr_api::Command::FeeFacts { .. }
                     | crate::pndr_api::Command::ObserveOriginal { .. }
                     | crate::pndr_api::Command::Protection { .. }
+                    | crate::pndr_api::Command::FixedRequestHistory { .. }
                     | crate::pndr_api::Command::PassiveActivity { .. },
             } | TypedRuntimeCommand::OrdinaryBalances
                 | TypedRuntimeCommand::Swap { operation: crate::swap_owner::Command::Timeline { .. }
@@ -3180,6 +3181,7 @@ impl RuntimeClient {
                     | crate::pndr_api::Command::FeeFacts { .. }
                     | crate::pndr_api::Command::ObserveOriginal { .. }
                     | crate::pndr_api::Command::Protection { .. }
+                    | crate::pndr_api::Command::FixedRequestHistory { .. }
                     | crate::pndr_api::Command::PassiveActivity { .. },
             } | TypedRuntimeCommand::OrdinaryBalances
                 | TypedRuntimeCommand::Swap { operation: crate::swap_owner::Command::Timeline { .. }
@@ -5284,7 +5286,7 @@ impl RuntimeClient {
         )
     }
 
-    /// The exact native receiving commitment reviewed by the issuer must still
+    /// The exact native receiving bundle reviewed by the issuer must still
     /// own this request when the actor admits it.
     #[cfg(feature = "pndr-send-candidate")]
     #[allow(clippy::too_many_arguments)]
@@ -5296,7 +5298,7 @@ impl RuntimeClient {
         amount: u64,
         memo: String,
         valid_until: u64,
-        receiving_policy_commitment_hex: Option<String>,
+        receiving_bundle_id_hex: Option<String>,
     ) -> Result<RetainedCommand> {
         self.retain(TypedRuntimeCommand::ContactPayment {
             operation: crate::pndr_api::Command::CreateFixedRequest {
@@ -5306,7 +5308,7 @@ impl RuntimeClient {
                 amount,
                 memo,
                 valid_until,
-                receiving_policy_commitment_hex,
+                receiving_bundle_id_hex,
             },
         })
     }
@@ -5321,6 +5323,7 @@ impl RuntimeClient {
     ) -> Result<(Vec<RetainedCommand>, Option<String>)> {
         use crate::pndr_api::{Command, FIXED_REQUEST_PAGE_LIMIT, hex_id};
         self.managed_identity()?;
+        private_directory(&self.state)?;
         if !after.is_none_or(|after| hex_id(after, 32))
             || !(1..=FIXED_REQUEST_PAGE_LIMIT).contains(&limit)
         {
@@ -5361,6 +5364,7 @@ impl RuntimeClient {
     pub fn fixed_request_reconnect(&self, id: &str) -> Result<Option<RetainedCommand>> {
         use crate::pndr_api::{Command, hex_id};
         self.managed_identity()?;
+        private_directory(&self.state)?;
         if !hex_id(id, 32) {
             return Err(ClientError::Invalid);
         }

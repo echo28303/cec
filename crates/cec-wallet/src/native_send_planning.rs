@@ -263,7 +263,7 @@ impl NativeSendPlan {
                 "native_observation_at_owner_cut_requires_current_spending_review"
             },
             message_audience: if self.request.request_id.is_some() {
-                "Signed by the requester for the selected payer audience. This payment does not deliver the requester memo."
+                "Anyone with the signed request can read this memo. It is not delivered with the payment."
             } else {
                 "Message intended for the recipient. This payment cannot deliver message text. The private note stays in the local encrypted draft."
             },
@@ -364,10 +364,10 @@ impl NativeNetwork {
     }
 
     /// Acquire one complete financial review from the actual managed current
-    /// owner. A saved-cut plan cannot enter this route. The sole original ID is
-    /// fixed by the protected draft revision and full source account, and is
-    /// part of the full native command preview. Reacquisition cannot mint a
-    /// second original for the same revision, even after cold reopening.
+    /// owner. A saved-cut plan cannot enter this route. The preview commits the
+    /// original ID for the exact ordinary draft revision or the issuer-qualified
+    /// fixed request, scoped to the protected source account. Reacquisition
+    /// cannot mint a second original after cold reopening.
     #[allow(clippy::too_many_arguments)]
     pub fn review_send(
         &self,
@@ -442,7 +442,7 @@ impl NativeNetwork {
                 request.request().body(),
             )?);
             view.message_audience =
-                "Signed by the requester for the selected payer audience. This payment does not deliver the requester memo."
+                "Anyone with the signed request can read this memo. It is not delivered with the payment."
                     .into();
         }
         let quote = plan

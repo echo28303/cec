@@ -327,7 +327,7 @@ fn query_existing_creation(
         amount,
         memo: memo.into(),
         valid_until: expires,
-        receiving_policy_commitment_hex: None,
+        receiving_bundle_id_hex: None,
     });
     assert!(
         serde_json::to_vec(retained.command()).unwrap() == serde_json::to_vec(&expected).unwrap(),
