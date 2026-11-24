@@ -1865,6 +1865,11 @@ pub(super) fn run(workers: &Workers) {
             [flag, name, evidence, sha256] if flag == "--phase" && name == "gui-s05-accounting" => {
                 return gui_s02_accounting::s05_accounting(&env, Path::new(evidence), sha256);
             }
+            [flag, name, evidence, sha256]
+                if flag == "--phase" && name == "gui-s05-stopped-accounting" && fixture() == Fixture::GuiS05R2 =>
+            {
+                return gui_s02_accounting::s05_stopped_accounting(&env, Path::new(evidence), sha256);
+            }
             [flag, name, original, request_sha256]
                 if flag == "--phase" && name == "gui-s05-audit-original" && fixture() == Fixture::GuiS05R1 =>
             {

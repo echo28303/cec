@@ -145,16 +145,40 @@ impl NativeWallet {
         }))
     }
 
-    /// Authenticate the three actual originals from the stopped encrypted
+    /// Authenticate the actual settled originals from the stopped encrypted
     /// payer store. No runtime starts and no request is retained or delivered.
     #[doc(hidden)]
     pub fn fixture_guarded_gui_s05_accounting(
         &self,
         session: &Session,
         env: &SetupEnvironment<'_>,
-        originals: &[[u8; 16]; 3],
+        originals: &[[u8; 16]],
+    ) -> Result<GuiS05Accounting> {
+        self.gui_s05_accounting(session, env, originals, true)
+    }
+
+    /// The R2 cut can precede the payer's independent confirmation read. The
+    /// native outbox and input restrictions remain authenticated at that cut.
+    #[doc(hidden)]
+    pub fn fixture_guarded_gui_s05_stopped_partial(
+        &self,
+        session: &Session,
+        env: &SetupEnvironment<'_>,
+        originals: &[[u8; 16]; 2],
+    ) -> Result<GuiS05Accounting> {
+        require(env.history_blocks == Fixture::GuiS05R2.root().join("history"))?;
+        self.gui_s05_accounting(session, env, originals, false)
+    }
+
+    fn gui_s05_accounting(
+        &self,
+        session: &Session,
+        env: &SetupEnvironment<'_>,
+        originals: &[[u8; 16]],
+        require_settled: bool,
     ) -> Result<GuiS05Accounting> {
         checked_owner(self, session, env, Role::Payer)?;
+        require((2..=3).contains(&originals.len()))?;
         require(originals.iter().copied().collect::<BTreeSet<_>>().len() == originals.len())?;
         let selected = self.selected(session)?;
         let _lease = selected.setup_lease()?;
@@ -210,6 +234,11 @@ impl NativeWallet {
             let intent = wallet.store.intent_data(&command)?;
             let candidate = Candidate::decode(&outbox.bytes).map_err(|_| WalletError::Artifact)?;
             let candidate_id = candidate.identity().map_err(|_| WalletError::Artifact)?;
+            let included = view
+                .applied(&candidate_id)
+                .map_err(|_| WalletError::History)?
+                .is_some();
+            require(included || !require_settled)?;
             require(
                 outbox.command == command
                     && outbox.tx == candidate_id
@@ -240,8 +269,8 @@ impl NativeWallet {
                         .map_err(|_| WalletError::History)?
                         == note.commitment
                         && view.spend(nullifier).map_err(|_| WalletError::History)?
-                            == Some(candidate_id)
-                        && wallet.store.lock_data(nullifier)?.is_none(),
+                            == included.then_some(candidate_id)
+                        && (!require_settled || wallet.store.lock_data(nullifier)?.is_none()),
                 )?;
                 inputs.push(checked_input(note)?);
             }
@@ -282,14 +311,18 @@ impl NativeWallet {
                         )?;
                         let note = notes
                             .iter()
-                            .find(|note| note.commitment == commitment.bytes())
-                            .ok_or(WalletError::Note)?;
-                        require(
-                            note.internal
-                                && note.origin == candidate_id
-                                && note.output_index == payload.output_index
-                                && wallet.store.lock_data(&note.nullifier)?.is_none(),
-                        )?;
+                            .find(|note| note.commitment == commitment.bytes());
+                        if let Some(note) = note {
+                            require(
+                                note.internal
+                                    && note.origin == candidate_id
+                                    && note.output_index == payload.output_index
+                                    && (!require_settled
+                                        || wallet.store.lock_data(&note.nullifier)?.is_none()),
+                            )?;
+                        } else {
+                            require(!require_settled)?;
+                        }
                         None
                     }
                     _ => return Err(WalletError::Artifact),
@@ -306,7 +339,8 @@ impl NativeWallet {
             let observation =
                 passive_original_at_cut(&mut wallet, &mut view, operation, observed_at)?;
             require(
-                observation.activity.financial == FinancialState::VerifiedFinal
+                (observation.activity.financial == FinancialState::VerifiedFinal
+                    || !require_settled)
                     && observation.activity.initial_protection == InitialProtection::Established
                     && observation.proof_dispatched
                     && observation.submitted
@@ -317,8 +351,8 @@ impl NativeWallet {
             require(
                 fees.valid_for_original(&operation.fee_original()?)
                     && fees.context.cut == balance.cut
-                    && fees.collected.is_some()
-                    && fees.locked_funding.is_none()
+                    && (!require_settled
+                        || (fees.collected.is_some() && fees.locked_funding.is_none()))
                     && fees.released_uncollected.is_none()
                     && fees.transaction_id_hex.as_deref() == Some(&hex::encode(candidate_id)),
             )?;
@@ -353,9 +387,10 @@ impl NativeWallet {
         session: &Session,
         env: &SetupEnvironment<'_>,
         role: Role,
-        candidates: &[Id; 3],
+        candidates: &[Id],
     ) -> Result<GuiS05Incoming> {
         require(matches!(role, Role::Recipient | Role::Onward))?;
+        require((2..=3).contains(&candidates.len()))?;
         checked_owner(self, session, env, role)?;
         let selected = self.selected(session)?;
         let _lease = selected.setup_lease()?;

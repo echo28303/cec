@@ -24,7 +24,9 @@ use cec_wallet::{
 
 #[path = "gui_s05_accounting.rs"]
 mod gui_s05_accounting;
-pub(super) use gui_s05_accounting::{s05_accounting, s05_recipient_preflight};
+pub(super) use gui_s05_accounting::{
+    s05_accounting, s05_recipient_preflight, s05_stopped_accounting,
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum GuiSelection {
