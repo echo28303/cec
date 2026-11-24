@@ -338,9 +338,9 @@ fn batch_cold_candidate_recovery_binds_exact_owner_and_finish() {
     use crate::protected_setup::network_store::{BatchRecord, fail_after_next_candidate};
 
     let (fixture, mut custody) = Fixture::new();
+    let mut network = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();
     let account = AccountRoute::authenticate(&custody, &binding(10)).unwrap();
     let other = AccountRoute::authenticate(&custody, &binding(20)).unwrap();
-    let mut network = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();
     drop(custody);
     let (wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
         .unwrap()
@@ -458,6 +458,10 @@ fn batch_cold_candidate_recovery_binds_exact_owner_and_finish() {
     };
     let network = reopen();
     let token = network.token().unwrap();
+    assert_eq!(
+        network.draft(&token, &account, draft_id).unwrap().revision,
+        revision
+    );
     assert!(
         network
             .require_batch_unhanded(&account, draft_id, revision)
