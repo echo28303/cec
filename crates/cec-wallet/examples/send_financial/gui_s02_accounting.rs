@@ -27,7 +27,7 @@ mod gui_s05_accounting;
 pub(super) use gui_s05_accounting::{s05_accounting, s05_recipient_preflight};
 
 #[derive(Clone, Copy)]
-enum GuiSelection {
+pub(super) enum GuiSelection {
     S02,
     S03,
     S04,
@@ -38,7 +38,7 @@ fn selected_live_manifest(env: &SetupEnvironment<'_>) -> Value {
     selected_manifest(env, GuiSelection::S02)
 }
 
-fn selected_manifest(env: &SetupEnvironment<'_>, selection: GuiSelection) -> Value {
+pub(super) fn selected_manifest(env: &SetupEnvironment<'_>, selection: GuiSelection) -> Value {
     let (env_prefix, file_prefix, schema) = match selection {
         GuiSelection::S02 => ("CEC_S02", "gui-s02-selection-", "cec-tauri-s02-live-v1"),
         GuiSelection::S03 => ("CEC_S03", "gui-s03-selection-", "cec-tauri-s03-live-r1-v1"),
@@ -94,7 +94,7 @@ fn selected_manifest(env: &SetupEnvironment<'_>, selection: GuiSelection) -> Val
     manifest
 }
 
-fn check_owner_files(manifest: &Value, role: &str) {
+pub(super) fn check_owner_files(manifest: &Value, role: &str) {
     for (file, field) in [
         (format!("owner-{role}.json"), "opening_sha256"),
         (format!("{role}-runtime.json"), "runtime_sha256"),

@@ -13,6 +13,8 @@ mod integrated_managed;
 mod gui_s02_accounting;
 #[path = "gui_s02_setup.rs"]
 mod gui_s02_setup;
+#[path = "gui_s05_original_audit.rs"]
+mod gui_s05_original_audit;
 use cec_abci::{cli::NamProfileFiles, client_trust::GuardMode};
 use cec_api::{Code, Request};
 use cec_core::{conditional::FeeGroup, pndr_s28_capacity::DposS06Local};
@@ -1862,6 +1864,11 @@ pub(super) fn run(workers: &Workers) {
             }
             [flag, name, evidence, sha256] if flag == "--phase" && name == "gui-s05-accounting" => {
                 return gui_s02_accounting::s05_accounting(&env, Path::new(evidence), sha256);
+            }
+            [flag, name, original, request_sha256]
+                if flag == "--phase" && name == "gui-s05-audit-original" && fixture() == Fixture::GuiS05R1 =>
+            {
+                return gui_s05_original_audit::audit(&env, original, request_sha256);
             }
             _ => panic!("unsupported GUI S05 phase"),
         }
