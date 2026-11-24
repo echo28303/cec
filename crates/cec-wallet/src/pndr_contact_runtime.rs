@@ -321,7 +321,12 @@ impl ContactRuntime {
             None => ContactAcceptanceState::Unaccepted,
             Some(trusted) => match trusted.exact {
                 None => ContactAcceptanceState::RequiresNewAcceptance,
-                Some(exact) if exact.destination == policy.destination() => {
+                Some(exact)
+                    if exact.destination == policy.destination()
+                        && exact.bundle_id == policy.bundle_id()
+                        && exact.bundle_generation == policy.generation()
+                        && exact.policy_commitment == policy.policy_commitment() =>
+                {
                     ContactAcceptanceState::CurrentAccepted
                 }
                 Some(_) => ContactAcceptanceState::RequiresNewAcceptance,
@@ -347,6 +352,34 @@ impl ContactRuntime {
             now,
             |commit| commit(),
         )
+    }
+    /// Read only the committed exact result. Its original policy can be
+    /// reported after expiration or a change in the currently trusted policy.
+    pub(crate) fn lookup_contact_acceptance(
+        &self,
+        wallet: &mut WalletV2,
+        acceptance_id_hex: &str,
+        request_digest_hex: &str,
+    ) -> Result<Option<ContactReview>> {
+        let Some(original) = wallet.store.pndr_workflow_acceptance(&id(acceptance_id_hex)?)? else {
+            return Ok(None);
+        };
+        let exact = original.exact.as_ref().ok_or(WalletError::Artifact)?;
+        if exact.request_hash != id(request_digest_hex)? {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let policy = crate::pndr_send_contact::accepted_policy(original.root, exact)?;
+        let review = self.review(&policy, &exact.history)?;
+        let command = Command::AcceptContact {
+            acceptance_id_hex: acceptance_id_hex.into(),
+            review: review.clone(),
+            label: original.label,
+            history_b64: exact.history.iter().map(|record| cec_api::encode(record)).collect(),
+        };
+        if command.contact_acceptance_digest()? != exact.request_hash {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(Some(review))
     }
     pub(crate) fn accept_contact_guarded(
         &self,
@@ -375,10 +408,7 @@ impl ContactRuntime {
         }
         let (root, history) = Self::offered_history(&expected.root_hex, label, history_b64)?;
         let request_id = id(acceptance_id_hex)?;
-        let mut digest = Sha256::new();
-        digest.update(b"CEC-EXACT-RECIPIENT-ACCEPTANCE-REQUEST\x01");
-        digest.update(serde_json::to_vec(&command).map_err(|_| WalletError::Artifact)?);
-        let request_hash: Id = digest.finalize().into();
+        let request_hash = command.contact_acceptance_digest()?;
         let context = self.context(if root == self.change_root { 2 } else { 1 })?;
         wallet.pndr_accept_contact_history_guarded(
             &self.worker,

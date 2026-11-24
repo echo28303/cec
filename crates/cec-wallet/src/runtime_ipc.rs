@@ -133,6 +133,7 @@ pub(crate) fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, D
             TypedRuntimeCommand::ContactPayment {
                 operation: crate::pndr_api::Command::PreviewContact { .. }
                     | crate::pndr_api::Command::AcceptContact { .. }
+                    | crate::pndr_api::Command::LookupContactAcceptance { .. }
                     | crate::pndr_api::Command::VerifyContact { .. }
                     | crate::pndr_api::Command::Contact { .. }
                     | crate::pndr_api::Command::RepeatRecipient { .. }

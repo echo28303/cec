@@ -4473,7 +4473,9 @@ impl PndrOwnerBackend {
                 // cannot independently qualify fresh eligibility.
                 let now = if matches!(
                     &operation,
-                    Command::IncomingActivity { .. } | Command::PassiveActivity { .. }
+                    Command::IncomingActivity { .. }
+                        | Command::PassiveActivity { .. }
+                        | Command::LookupContactAcceptance { .. }
                 ) {
                     0
                 } else {
@@ -4542,6 +4544,25 @@ impl PndrOwnerBackend {
                             ResponseStatus::Observed,
                             Response::ContactAccepted {
                                 acceptance_id_hex,
+                                review,
+                            },
+                            None,
+                        )
+                    }
+                    Command::LookupContactAcceptance {
+                        acceptance_id_hex,
+                        request_digest_hex,
+                    } => {
+                        let review = self.contact.lookup_contact_acceptance(
+                            &mut self.wallet,
+                            &acceptance_id_hex,
+                            &request_digest_hex,
+                        )?;
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::ContactAcceptanceLookup {
+                                acceptance_id_hex,
+                                request_digest_hex,
                                 review,
                             },
                             None,

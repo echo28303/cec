@@ -23,6 +23,11 @@ pub enum Command {
         label: String,
         history_b64: Vec<String>,
     },
+    /// Passive lookup of one exact protected acceptance.
+    LookupContactAcceptance {
+        acceptance_id_hex: String,
+        request_digest_hex: String,
+    },
     /// Routine signed maintenance of an already exactly accepted destination.
     VerifyContact {
         root_hex: String,
@@ -209,6 +214,17 @@ fn request_id_valid(value: &Option<String>) -> bool {
     value.as_ref().is_none_or(|v| hex_id(v, 64))
 }
 impl Command {
+    pub(crate) fn contact_acceptance_digest(&self) -> crate::Result<crate::Id> {
+        use sha2::{Digest, Sha256};
+        if !matches!(self, Self::AcceptContact { .. }) || !self.valid() {
+            return Err(crate::WalletError::Request);
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"CEC-EXACT-RECIPIENT-ACCEPTANCE-REQUEST\x01");
+        digest.update(serde_json::to_vec(self).map_err(|_| crate::WalletError::Artifact)?);
+        Ok(digest.finalize().into())
+    }
+
     pub fn command_id(&self) -> Option<&str> {
         match self {
             Self::Confirm { command_id, .. }
@@ -246,6 +262,10 @@ impl Command {
                     }
                     .valid()
             }
+            Self::LookupContactAcceptance {
+                acceptance_id_hex,
+                request_digest_hex,
+            } => hex_id(acceptance_id_hex, 64) && hex_id(request_digest_hex, 64),
             Self::PreviewContact {
                 root_hex,
                 label,
@@ -2111,6 +2131,11 @@ pub enum Response {
         acceptance_id_hex: String,
         review: ContactReview,
     },
+    ContactAcceptanceLookup {
+        acceptance_id_hex: String,
+        request_digest_hex: String,
+        review: Option<ContactReview>,
+    },
     Contact {
         contact: ContactView,
     },
@@ -2251,6 +2276,17 @@ impl Response {
                         ..
                     },
                 ) => observed == acceptance_id_hex && accepted == review,
+                (
+                    Self::ContactAcceptanceLookup {
+                        acceptance_id_hex: observed_id,
+                        request_digest_hex: observed_digest,
+                        ..
+                    },
+                    Command::LookupContactAcceptance {
+                        acceptance_id_hex,
+                        request_digest_hex,
+                    },
+                ) => observed_id == acceptance_id_hex && observed_digest == request_digest_hex,
                 (Self::ContactAbsent { root_hex: observed }, Command::Contact { root_hex }) => {
                     observed == root_hex
                 }
@@ -2495,6 +2531,15 @@ impl Response {
                 acceptance_id_hex,
                 review,
             } => hex_id(acceptance_id_hex, 64) && review.valid(),
+            Self::ContactAcceptanceLookup {
+                acceptance_id_hex,
+                request_digest_hex,
+                review,
+            } => {
+                hex_id(acceptance_id_hex, 64)
+                    && hex_id(request_digest_hex, 64)
+                    && review.as_ref().is_none_or(ContactReview::valid)
+            }
             Self::ContactAbsent { root_hex } => hex_id(root_hex, 64),
             Self::Contact { contact: c } => {
                 hex_id(&c.root_hex, 64)
@@ -2629,6 +2674,33 @@ mod tests {
         assert!(!funding.valid(100));
         funding.inputs[0].amount = 99;
         assert!(!funding.valid(1));
+    }
+
+    #[test]
+    fn acceptance_lookup_data_binds_the_exact_original_id_and_digest() {
+        let acceptance_id_hex = "11".repeat(32);
+        let request_digest_hex = "22".repeat(32);
+        let lookup = Command::LookupContactAcceptance {
+            acceptance_id_hex: acceptance_id_hex.clone(),
+            request_digest_hex: request_digest_hex.clone(),
+        };
+        let wire = serde_json::to_vec(&lookup).unwrap();
+        let parsed = serde_json::from_slice::<Command>(&wire).unwrap();
+        assert!(parsed == lookup);
+        let absent = Response::ContactAcceptanceLookup {
+            acceptance_id_hex: acceptance_id_hex.clone(),
+            request_digest_hex: request_digest_hex.clone(),
+            review: None,
+        };
+        assert!(absent.valid_for(&lookup));
+        assert!(!absent.valid_for(&Command::LookupContactAcceptance {
+            acceptance_id_hex,
+            request_digest_hex: "33".repeat(32),
+        }));
+        assert!(!absent.valid_for(&Command::LookupContactAcceptance {
+            acceptance_id_hex: "44".repeat(32),
+            request_digest_hex,
+        }));
     }
 
     #[test]
@@ -3017,6 +3089,10 @@ enum CommandWire {
         label: String,
         history_b64: Vec<String>,
     },
+    LookupContactAcceptance {
+        acceptance_id_hex: String,
+        request_digest_hex: String,
+    },
     /// Routine signed maintenance of an already exactly accepted destination.
     VerifyContact {
         root_hex: String,
@@ -3183,6 +3259,13 @@ impl<'de> Deserialize<'de> for Command {
                 review,
                 label,
                 history_b64,
+            },
+            CommandWire::LookupContactAcceptance {
+                acceptance_id_hex,
+                request_digest_hex,
+            } => Self::LookupContactAcceptance {
+                acceptance_id_hex,
+                request_digest_hex,
             },
             CommandWire::VerifyContact {
                 root_hex,

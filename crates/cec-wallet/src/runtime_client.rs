@@ -1812,6 +1812,19 @@ fn identifier(value: &str) -> bool {
 fn hash(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
+
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+fn recipient_acceptance_local_id(operation: &crate::pndr_api::Command) -> Result<String> {
+    let crate::pndr_api::Command::AcceptContact { acceptance_id_hex, .. } = operation else {
+        return Err(ClientError::Invalid);
+    };
+    if !operation.valid() {
+        return Err(ClientError::Invalid);
+    }
+    let mut bytes = b"CEC-RECIPIENT-ACCEPTANCE-LOCAL-ID-v1\0".to_vec();
+    bytes.extend_from_slice(acceptance_id_hex.as_bytes());
+    Ok(hex::encode(&Sha256::digest(bytes)[..16]))
+}
 fn random_id() -> Result<String> {
     let mut bytes = [0; 16];
     OsRng
@@ -2987,12 +3000,33 @@ impl RuntimeClient {
     }
 
     pub fn retain(&self, command: TypedRuntimeCommand) -> Result<RetainedCommand> {
+        self.retain_with_id(command, None)
+    }
+
+    /// Retain an exact contact acceptance with a stable reconnect identity.
+    /// Earlier callers using `retain` keep their original local ID grammar.
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub fn retain_recipient_acceptance(
+        &self,
+        operation: crate::pndr_api::Command,
+    ) -> Result<RetainedCommand> {
+        self.managed_identity()?;
+        let local_id = recipient_acceptance_local_id(&operation)?;
+        self.retain_with_id(TypedRuntimeCommand::ContactPayment { operation }, Some(local_id))
+    }
+
+    fn retain_with_id(
+        &self,
+        command: TypedRuntimeCommand,
+        explicit_id: Option<String>,
+    ) -> Result<RetainedCommand> {
         self.check_live()?;
         #[cfg(feature = "pndr-send-candidate")]
         if matches!(
             &command,
             TypedRuntimeCommand::ContactPayment {
                 operation: crate::pndr_api::Command::PreviewContribution { .. }
+                    | crate::pndr_api::Command::LookupContactAcceptance { .. }
                     | crate::pndr_api::Command::RepeatRecipient { .. }
                     | crate::pndr_api::Command::PreviewBudgetedContribution { .. }
                     | crate::pndr_api::Command::FeeFacts { .. }
@@ -3030,7 +3064,7 @@ impl RuntimeClient {
         // exactly the same request before any delivery attempt. This file is
         // reconnect data; the actor's encrypted journal remains authoritative.
         #[cfg(feature = "pndr-send-candidate")]
-        let stable_id = match &request.command {
+        let stable_id = explicit_id.or_else(|| match &request.command {
             TypedRuntimeCommand::ContactPayment {
                 operation:
                     operation @ (crate::pndr_api::Command::Confirm { .. }
@@ -3051,10 +3085,9 @@ impl RuntimeClient {
                     | crate::swap_owner::Command::Refund { command_id, .. },
             } => Some(command_id.as_str()),
             _ => None,
-        }
-        .map(str::to_owned);
+        }.map(str::to_owned));
         #[cfg(not(feature = "pndr-send-candidate"))]
-        let stable_id: Option<String> = None;
+        let stable_id = explicit_id;
         let local_request_id = stable_id.clone().map(Ok).unwrap_or_else(random_id)?;
         if stable_id.is_some() {
             match fs::symlink_metadata(self.request_path(&local_request_id)?) {
@@ -4459,6 +4492,69 @@ impl RuntimeClient {
             return Err(ClientError::Invalid);
         }
         self.contact_payment_observation(operation)
+    }
+
+    /// Reopen the exact contact acceptance from the managed owner. Absence
+    /// does not grant a new attempt if the local original has crossed the
+    /// attempt boundary or its protected record is unavailable.
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub fn recipient_acceptance_status(
+        &self,
+        acceptance: &crate::pndr_api::Command,
+    ) -> Result<Option<crate::pndr_api::ContactReview>> {
+        use crate::pndr_api::{Command, Response};
+        let Command::AcceptContact {
+            acceptance_id_hex,
+            review: expected,
+            ..
+        } = acceptance
+        else {
+            return Err(ClientError::Invalid);
+        };
+        let digest = acceptance.contact_acceptance_digest().map_err(|_| ClientError::Invalid)?;
+        self.managed_identity()?;
+        let operation = Command::LookupContactAcceptance {
+            acceptance_id_hex: acceptance_id_hex.clone(),
+            request_digest_hex: hex::encode(digest),
+        };
+        let Response::ContactAcceptanceLookup { review, .. } = self.contact_payment(operation)? else {
+            return Err(ClientError::Invalid);
+        };
+        if let Some(review) = review {
+            return if &review == expected {
+                Ok(Some(review))
+            } else {
+                Err(ClientError::Context)
+            };
+        }
+        let local_id = recipient_acceptance_local_id(acceptance)?;
+        match fs::symlink_metadata(self.request_path(&local_id)?) {
+            Ok(_) => {
+                let retained = self.load(&local_id)?;
+                if !matches!(retained.command(), TypedRuntimeCommand::ContactPayment { operation }
+                    if operation.contact_acceptance_digest().is_ok_and(|prior| prior == digest))
+                {
+                    return Err(ClientError::Context);
+                }
+                if self.recorded_response(&retained)?.is_some() {
+                    return Err(ClientError::UnknownQueryOriginal);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                for path in [
+                    self.receipt_path(&local_id)?,
+                    self.state.join(format!("{local_id}.delivery.lock")),
+                ] {
+                    match fs::symlink_metadata(path) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                        _ => return Err(ClientError::UnknownQueryOriginal),
+                    }
+                }
+            }
+            Err(_) => return Err(ClientError::Io),
+        }
+        self.check_live()?;
+        Ok(None)
     }
 
     #[cfg(feature = "pndr-send-candidate")]

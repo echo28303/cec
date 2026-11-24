@@ -449,7 +449,7 @@ pub(crate) fn contact_history_id(records: &[Vec<u8>]) -> Result<Id> {
     }
     Ok(hash.finalize().into())
 }
-fn accepted_policy(
+pub(crate) fn accepted_policy(
     root: Id,
     exact: &crate::wallet_store::pndr_workflow_store::ExactContactAcceptance,
 ) -> Result<CheckedReceivingPolicy> {

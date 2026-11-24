@@ -1793,6 +1793,7 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
                     Cleanup | Read | Sensitive | Denied => Denied,
                 },
                 C::PreviewContact { .. }
+                | C::LookupContactAcceptance { .. }
                 | C::Contact { .. }
                 | C::RepeatRecipient { .. }
                 | C::PlanSend { .. }
