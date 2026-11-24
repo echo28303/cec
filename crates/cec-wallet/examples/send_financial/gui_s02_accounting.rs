@@ -524,6 +524,48 @@ pub(super) fn audit_attempt(env: &SetupEnvironment<'_>, original: &str, request_
         .wallet
         .fixture_gui_s02_guarded_reservation_count(&sender.session)
         .unwrap();
+    let owner_observation = sender
+        .wallet
+        .fixture_gui_s02_retained_observation(&sender.session, env, original, request_sha256)
+        .unwrap();
+    assert_eq!(owner_observation.is_some(), disposition.workflow_present);
+    let owner_status = owner_observation.as_ref().map(|data| {
+        let activity = &data.activity;
+        assert_eq!(activity.command_id.as_deref(), Some(original));
+        assert_eq!(
+            activity.original_request_sha256_hex.as_deref(),
+            Some(request_sha256)
+        );
+        json!({
+            "financial":activity.financial, "delivery":activity.delivery,
+            "protection":activity.protection, "initial_protection":activity.initial_protection,
+            "freshness":activity.freshness, "submitted":data.submitted,
+            "proof_dispatched":data.proof_dispatched, "candidate":activity.transaction_id_hex,
+            "observation":data.observation, "inclusion":data.inclusion,
+        })
+    });
+    let [leg] = quote.legs.as_slice() else {
+        panic!("expected a single approved recipient");
+    };
+    let enrollment: Value = load("receiving-evidence.json");
+    let receiver = cec_crypto::pndr_contacts::ContactPublicKey::parse(
+        cec_api::id(&leg.payment.root_hex).unwrap(),
+    )
+    .unwrap();
+    let package = cec_wallet::receiving_package::ReceivingPackage::verify(
+        &fs::read(root().join("q-receive.public")).unwrap(),
+        receiver,
+        &payment_input_context(&sender),
+        cec_api::id(enrollment["destination"].as_str().unwrap()).unwrap(),
+        quote.valid_until.checked_sub(1).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(hex::encode(package.bundle_id()), leg.bundle_id_hex);
+    assert_eq!(
+        hex::encode(package.policy_commitment()),
+        leg.policy_commitment_hex
+    );
+    assert_eq!(package.generation(), leg.bundle_generation);
     assert_eq!(client.financial_dispatch_counts(), (0, 0));
     let observed = now();
     let funded_until = manifest["funded_until"].as_u64().unwrap();
@@ -540,6 +582,9 @@ pub(super) fn audit_attempt(env: &SetupEnvironment<'_>, original: &str, request_
         "historical_transport":receipt.as_ref().map(|value|value.status),
         "historical_transport_code":receipt.as_ref().and_then(|value|value.error_code),
         "delivery":delivery,
+        "recipient_policy_valid_until":package.valid_until(),
+        "recipient_policy_expired":observed >= package.valid_until(),
+        "authenticated_actor_status":owner_status,
         "actor_store":disposition,
         "protected_account_reservation_count":reservation_count,
         "readback_dispatch_counts":[0,0],

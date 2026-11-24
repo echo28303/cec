@@ -1050,6 +1050,23 @@ impl NativeWallet {
         Ok(count)
     }
 
+    /// Authenticate a stopped disposable payer's exact original through the
+    /// same projection used by the live owner, without opening an actor.
+    #[doc(hidden)]
+    pub fn fixture_gui_s02_retained_observation(
+        &self,
+        session: &Session,
+        env: &SetupEnvironment<'_>,
+        original: &str,
+        request_sha256: &str,
+    ) -> Result<Option<crate::pndr_api::PassiveOriginalObservation>> {
+        require(
+            self.selected(session)?.directory() == Fixture::GuiS02.root().join("custody/p/account"),
+        )?;
+        self.open_retained_activity_owner(session, &env.genesis)?
+            .with_read(|reader| reader.observe_original(original, request_sha256))
+    }
+
     /// Read one settled S02 disposable payment from the authenticated stopped
     /// store. Only accounting facts leave this method, never payload openings,
     /// frames, proof bytes or a live owner handle.
