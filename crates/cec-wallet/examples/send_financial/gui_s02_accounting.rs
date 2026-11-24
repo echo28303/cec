@@ -478,3 +478,74 @@ pub(super) fn run(env: &SetupEnvironment<'_>, original: &str, request_sha256: &s
     });
     println!("{result}");
 }
+
+/// Authenticate the attempted original and the stopped actor store without
+/// starting a network/runtime worker or attempting delivery.
+pub(super) fn audit_attempt(env: &SetupEnvironment<'_>, original: &str, request_sha256: &str) {
+    let id: [u8; 16] = hex::decode(original).unwrap().try_into().unwrap();
+    assert_eq!(hex::encode(id), original);
+    let manifest = selected_live_manifest(env);
+    check_owner_files(&manifest, "p");
+    let sender = open_retained_owner(env);
+    let socket = sender.request.directory.join("actor.sock");
+    assert!(!socket.exists(), "Payer actor must be stopped");
+    let state = sender.request.directory.join("runtime-client");
+    let client = Arc::new(
+        sender
+            .wallet
+            .runtime_client(&sender.session, &socket, &state)
+            .unwrap(),
+    );
+    let route = sender
+        .network
+        .open_original_with_client(
+            &sender.wallet,
+            &sender.session,
+            &sender.account,
+            &client,
+            original,
+        )
+        .unwrap();
+    assert_eq!(route.request_sha256_hex(), request_sha256);
+    let request = route.load_original().unwrap();
+    let TypedRuntimeCommand::ContactPayment {
+        operation: WalletCommand::Confirm { quote, .. },
+    } = request.command()
+    else {
+        panic!("expected the retained original payment Confirm");
+    };
+    let receipt = route.recorded_response_with_client(&client).unwrap();
+    let delivery = route.delivery_evidence().unwrap();
+    let disposition = sender
+        .wallet
+        .fixture_guarded_original_disposition(&sender.session, Fixture::GuiS02, Role::Payer, id)
+        .unwrap();
+    let reservation_count = sender
+        .wallet
+        .fixture_gui_s02_guarded_reservation_count(&sender.session)
+        .unwrap();
+    assert_eq!(client.financial_dispatch_counts(), (0, 0));
+    let observed = now();
+    let funded_until = manifest["funded_until"].as_u64().unwrap();
+    let record = json!({
+        "schema":"cec-wallet-gui-s02-original-attempt-audit-v1",
+        "original_id":original,
+        "request_sha256":request_sha256,
+        "quote_id":quote.quote_id,
+        "quote_valid_until":quote.valid_until,
+        "quote_expired":observed >= quote.valid_until,
+        "selected_funding_deadline":funded_until,
+        "funded_window_expired":observed >= funded_until,
+        "observed_at":observed,
+        "historical_transport":receipt.as_ref().map(|value|value.status),
+        "historical_transport_code":receipt.as_ref().and_then(|value|value.error_code),
+        "delivery":delivery,
+        "actor_store":disposition,
+        "protected_account_reservation_count":reservation_count,
+        "readback_dispatch_counts":[0,0],
+    });
+    drop(route);
+    drop(client);
+    assert!(sender.wallet.close().unwrap().is_none());
+    println!("{record}");
+}

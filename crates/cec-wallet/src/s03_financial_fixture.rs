@@ -1032,6 +1032,24 @@ impl NativeWallet {
             }),
         })
     }
+    #[doc(hidden)]
+    pub fn fixture_gui_s02_guarded_reservation_count(&self, session: &Session) -> Result<usize> {
+        let owner = self.selected(session)?;
+        require(
+            self.runtime_is_finished()
+                && owner.directory() == Fixture::GuiS02.root().join("custody/p/account"),
+        )?;
+        let _lease = owner.setup_lease()?;
+        let mut store = owner.open_guarded_financial_store()?;
+        let count = store.inspection_locks()?.len();
+        require(matches!(
+            store.check_native_writable(),
+            Err(WalletError::PersistenceUncertain)
+        ))?;
+        self.selected(session)?;
+        Ok(count)
+    }
+
     /// Read one settled S02 disposable payment from the authenticated stopped
     /// store. Only accounting facts leave this method, never payload openings,
     /// frames, proof bytes or a live owner handle.

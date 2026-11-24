@@ -1858,7 +1858,12 @@ pub(super) fn run(workers: &Workers) {
             {
                 return gui_s02_accounting::run(&env, original, request_sha256);
             }
-            _ => panic!("expected S02 setup or exact original accounting"),
+            [flag, name, original, request_sha256]
+                if flag == "--phase" && name == "gui-s02-audit-attempt" =>
+            {
+                return gui_s02_accounting::audit_attempt(&env, original, request_sha256);
+            }
+            _ => panic!("expected S02 setup or an exact original read"),
         }
     }
     let managed_schema = match fixture() {
