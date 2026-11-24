@@ -223,14 +223,14 @@ def observe_activity(lab, controller, history, handovers, executable, selection,
         lab.require(process.returncode == 0, f"{label}_MANAGED_FAILED")
 
 
-def prepare(lab, controller, selection, selected, label, runtime_roles=None):
+def prepare(lab, controller, selection, selected, label, runtime_roles=None, request_signer=None):
     executable = controller.pin(lab, selected["executable"])
     wallet = controller.pin(lab, selected["wallet"])
     guard = Path(selected["guard_candidate"])
     lab.require(lab.digest(guard) == selected["guard_candidate_sha256_hex"], f"{label}_GUARD_CANDIDATE_PIN")
     controller.invoke(lab, [executable, selection, "--phase", "identity"], "protected-identities", 180)
     plan = controller.make_plan(lab, selected, wallet=wallet, binding_schema=BINDING_SCHEMA,
-                                runtime_roles=runtime_roles)
+                                runtime_roles=runtime_roles, request_signer=request_signer)
     controller.invoke(
         lab,
         [sys.executable, "-B", SOURCE / "scripts/cec-lab", "init", "--run", NATIVE,
@@ -243,8 +243,9 @@ def prepare(lab, controller, selection, selected, label, runtime_roles=None):
 
 
 def run(lab, controller, selection, selected, *, phase, label, startup_budget, monetary_gate,
-        live_height, expected_ordinary_admissions, observe=observe_activity, runtime_roles=None):
-    executable = prepare(lab, controller, selection, selected, label, runtime_roles)
+        live_height, expected_ordinary_admissions, observe=observe_activity, runtime_roles=None,
+        request_signer=None):
+    executable = prepare(lab, controller, selection, selected, label, runtime_roles, request_signer)
     driver = NATIVE / "bin/cec-lab-driver.py"
     lab = controller.load("w16_w20_frozen_cec_lab", driver)
     native = lab.Run(NATIVE)
@@ -256,7 +257,8 @@ def run(lab, controller, selection, selected, *, phase, label, startup_budget, m
         and manifest["resources"]["checkpoint_interval_ms"] == controller.BLOCK_INTERVAL_MS
         and permit["local_profile_hex"] == controller.LOCAL_PROFILE
         and permit["pndr_binding"]["schema_version"] == BINDING_SCHEMA
-        and (runtime_roles is None or permit["pndr_binding"].get("runtime_roles") == runtime_roles),
+        and (runtime_roles is None or permit["pndr_binding"].get("runtime_roles") == runtime_roles)
+        and permit["pndr_binding"].get("request_signer") == request_signer,
         f"{label}_NATIVE_SELECTION_BINDING",
     )
     controller.save(lab, ROOT / "proof-bindings.json", {

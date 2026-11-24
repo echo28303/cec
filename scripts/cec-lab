@@ -59,6 +59,11 @@ GUI_S03_RUNTIME_ROLES = {"p": "ordinary", "q": "ordinary", "r": "receive_only"}
 GUI_S03_NAMESPACE = (ROOT == GUI_S03_NATIVE.parents[3]
                      and os.environ.get("CEC_LAB_GUI_S03_NATIVE") == str(GUI_S03_NATIVE))
 
+GUI_S04_NATIVE = GUI_S03_NATIVE.parents[2] / "gui-s04/r1/native"
+GUI_S04_BINDING = "cec-wallet-gui-s04-requests-r1-binding-v1"
+GUI_S04_NAMESPACE = (ROOT == GUI_S04_NATIVE.parents[3]
+                     and os.environ.get("CEC_LAB_GUI_S04_NATIVE") == str(GUI_S04_NATIVE))
+
 W21_SWAP_NATIVE = Path("/media/echo/WD4TB1/privacy_coin/cec/.local/w21-swap/s09-v1/native")
 W21_SWAP_TOPIC = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/w21-w27-foundation/cec")
 
@@ -68,7 +73,7 @@ def w21_swap_worktree_run(path: Path) -> bool:
 
 
 def support_directory() -> Path:
-    if GUI_S03_NAMESPACE:
+    if GUI_S03_NAMESPACE or GUI_S04_NAMESPACE:
         # The isolated GUI launch binds the selected public policy file and
         # records the source checkout before entering the namespace.
         return ROOT.parent / "cec-support"
@@ -4052,7 +4057,7 @@ def dpos_s06_run_path(path):
                           Path("/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s02/r1/native"),
                           Path("/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s02/r2/native"),
                           Path("/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s02/r3/native"),
-                          GUI_S03_NATIVE,
+                          GUI_S03_NATIVE, GUI_S04_NATIVE,
                           wallet_w03_s08 / "r1/native",
                           wallet_w03_s07 / "r1/native", wallet_w03_s07 / "r2/native",
                           wallet_w03_s05 / "r1/native", wallet_w03_s05 / "r2/native",
@@ -4089,7 +4094,10 @@ def validate_owner_worker_files(binding, *, swaps_s04=False, swaps_s05=False, sw
             "DPOS_OWNER_WORKER_ROLES")
     if swaps_s04 or swaps_s05 or swaps_s06 or swaps_s08 or swaps_s18 or swaps_s09 or swaps_s07:
         require(type(binding["workers"]["escrow"]) is dict and binding["workers"]["escrow"].get("abi") == "pndr-s04-escrow-stdio-v1", "SWAPS_S08_ESCROW_WORKER_ABI" if swaps_s08 else "SWAPS_S18_ESCROW_WORKER_ABI" if swaps_s18 else "SWAPS_S09_ESCROW_WORKER_ABI" if swaps_s09 else "SWAPS_S07_ESCROW_WORKER_ABI" if swaps_s07 else "SWAPS_S06_ESCROW_WORKER_ABI" if swaps_s06 else "SWAPS_S05_ESCROW_WORKER_ABI" if swaps_s05 else "SWAPS_S04_ESCROW_WORKER_ABI")
-    for row in binding["workers"].values():
+    rows = list(binding["workers"].values())
+    if binding.get("schema_version") == GUI_S04_BINDING:
+        rows.append(gui_s04_signer_worker(binding))
+    for row in rows:
         require(type(row) is dict and set(row) == {"path", "sha256_hex", "abi"}, "DPOS_OWNER_WORKER_FIELDS")
         path = Path(row["path"])
         require(path.is_absolute() and not path.is_symlink() and path.is_file()
@@ -4149,9 +4157,27 @@ def bind_dpos_native_initial_powers(genesis, generated, plan):
         validator["power"] = power
 
 
-def require_gui_s03_plan(run: Path, plan: dict) -> None:
+def gui_s04_signer_worker(binding):
+    signer = binding.get("request_signer")
+    require(type(signer) is dict and set(signer) == {"role", "worker", "service_seconds"}
+            and signer["role"] == "q" and type(signer["service_seconds"]) is int
+            and signer["service_seconds"] == 3600, "GUI_S04_REQUEST_SIGNER_ROLE_OR_TERM")
+    worker = signer["worker"]
+    require(type(worker) is dict and set(worker) == {"path", "sha256_hex", "abi"}
+            and worker["abi"] == "pndr-fixed-request-stdio-v1", "GUI_S04_REQUEST_SIGNER_WORKER")
+    return worker
+
+
+def require_gui_plan(run: Path, plan: dict) -> None:
+    binding = plan.get("dpos_s06_binding")
+    if run == GUI_S04_NATIVE or isinstance(binding, dict) and (
+            binding.get("schema_version") == GUI_S04_BINDING or "request_signer" in binding):
+        require(run == GUI_S04_NATIVE and GUI_S04_NAMESPACE and type(plan.get("dpos_s06")) is dict
+                and type(binding) is dict and binding.get("schema_version") == GUI_S04_BINDING
+                and binding.get("runtime_roles") == GUI_S03_RUNTIME_ROLES,
+                "GUI_S04_EXACT_PLAN_AND_NAMESPACE")
+        gui_s04_signer_worker(binding)
     if run == GUI_S03_NATIVE:
-        binding = plan.get("dpos_s06_binding")
         require(GUI_S03_NAMESPACE and type(plan.get("dpos_s06")) is dict
                 and type(binding) is dict and binding.get("schema_version") == GUI_S03_BINDING
                 and binding.get("runtime_roles") == GUI_S03_RUNTIME_ROLES,
@@ -4163,7 +4189,7 @@ def _finish_initialization_tail(run, plan, generated, native_roster, nodes, bina
                                 native_proxies=None, private_api_root=None,
                                 initialization_correction=None, completion_deadline=None):
     """One permit/manifest tail for the shared fresh initializer."""
-    require_gui_s03_plan(run, plan)
+    require_gui_plan(run, plan)
     run_id = read_json(run / "RUN-SENTINEL.json")["run_id"]
     pndr_local = plan.get("pndr_local_authorization") is True
     dpos_i5 = type(plan.get("dpos_i5")) is dict
@@ -4264,7 +4290,7 @@ def _finish_initialization_tail(run, plan, generated, native_roster, nodes, bina
     if initialization_correction is not None:
         immutable.append("initialization-correction.json")
         immutable.extend(row["file"] for row in initialization_correction["retained_native_templates"].values())
-    if GUI_S03_NAMESPACE and run == GUI_S03_NATIVE:
+    if (GUI_S03_NAMESPACE and run == GUI_S03_NATIVE) or (GUI_S04_NAMESPACE and run == GUI_S04_NATIVE):
         # The supervisor commits and seals source provenance on the host.
         # The fixture namespace has no access to the source repository's Git DB.
         binding = read_json(run / "artifact-build.json")
@@ -4911,7 +4937,7 @@ def initialize(args) -> dict:
     input_bytes = source.read_bytes()
     plan, plan_command = validated_local_plan(Path(args.generator), profile_command["binary_sha256"],
                                               source, input_bytes)
-    require_gui_s03_plan(Path(args.run_dir).absolute(), plan)
+    require_gui_plan(Path(args.run_dir).absolute(), plan)
     dpos_i5 = type(plan.get("dpos_i5")) is dict
     dpos_p3 = type(plan.get("dpos_p3")) is dict
     dpos_p5 = type(plan.get("dpos_p5")) is dict

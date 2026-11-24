@@ -71,7 +71,7 @@ def invoke(lab, argv, label, timeout, *, worker_threads="4"):
 
 
 def make_plan(lab, selected, build=None, artifacts=None, retained_r1=False, *,
-              wallet=None, binding_schema=BINDING_SCHEMA, runtime_roles=None):
+              wallet=None, binding_schema=BINDING_SCHEMA, runtime_roles=None, request_signer=None):
     identities = ROOT / "identities.json"
     if not retained_r1:
         if wallet is None:
@@ -125,6 +125,8 @@ def make_plan(lab, selected, build=None, artifacts=None, retained_r1=False, *,
     plan["dpos_s06_binding"] = dict(schema_version=binding_schema, owners=owners, workers=workers,
                                     restored_owner_root=str(ROOT / "restored/bob"),
                                     capacity_id_hex=SERVICE_CAPACITY)
+    if request_signer is not None:
+        plan["dpos_s06_binding"]["request_signer"] = request_signer
     if runtime_roles is not None:
         plan["dpos_s06_binding"]["runtime_roles"] = runtime_roles
     plan["consensus_limits"].update(max_transaction_bytes=67000, max_frame_bytes=131072,
