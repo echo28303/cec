@@ -59,6 +59,7 @@ pub(super) fn selected_manifest(env: &SetupEnvironment<'_>, selection: GuiSelect
             let schema = match fixture() {
                 Fixture::GuiS07R1 => "cec-tauri-s07-live-r1-v1",
                 Fixture::GuiS07R2 => "cec-tauri-s07-live-r2-v1",
+                Fixture::GuiS07R3 => "cec-tauri-s07-live-r3-v1",
                 _ => panic!("unexpected S07 owner fixture"),
             };
             ("CEC_S07", "gui-s07-selection-", schema)
@@ -1125,6 +1126,104 @@ pub(super) fn s07_accounting(
     request_sha256: &str,
 ) {
     run_selected(env, original, request_sha256, GuiSelection::S07, false, None);
+}
+
+pub(super) fn s07_zero_accounting(env: &SetupEnvironment<'_>) {
+    let started = Instant::now();
+    assert_eq!(fixture(), Fixture::GuiS07R3);
+    let manifest = selected_manifest(env, GuiSelection::S07);
+    let pin_path = Path::new(manifest["pin"]["path"].as_str().unwrap());
+    assert_eq!(hex::encode(sha(pin_path)), manifest["pin"]["sha256"]);
+    let pin: Value = serde_json::from_slice(&fs::read(pin_path).unwrap()).unwrap();
+    let height = pin["header_height"].as_u64().unwrap();
+    let deadline = manifest["funded_until"].as_u64().unwrap();
+    let replay = VerifiedReplay::replay(
+        &env.genesis,
+        env.history_helper,
+        env.engine_genesis,
+        env.history_blocks,
+        height,
+    )
+    .unwrap();
+    let successor = replay
+        .verify_follow_on_until(
+            &env.genesis,
+            env.history_helper,
+            env.engine_genesis,
+            env.history_blocks,
+            Instant::now() + Duration::from_secs(deadline.checked_sub(now()).unwrap().min(180)),
+        )
+        .unwrap();
+    assert_eq!(hex::encode(replay.native_tip()), pin["header_hash"]);
+    assert_eq!(successor.height, height + 1);
+    let ledger = replay.ledger();
+    let staking = ledger.staking().unwrap();
+    assert!(ledger.committed_payments().is_empty());
+    assert!(ledger.spends().is_empty());
+    assert_eq!(ledger.collected_fees(), 0);
+    assert_eq!(staking.funded_fee_atoms(), 0);
+
+    let before_counts: Value = load("validator-before.json");
+    assert_eq!(monetary_counts(&env.genesis), before_counts);
+    for row in before_counts.as_array().unwrap() {
+        assert_eq!(row["ordinary"], 0);
+        assert!(row["fee_market"].as_object().unwrap().values().all(|value| value == 0));
+    }
+    let (mut payer, client, _) = open_managed_role(env, &manifest, Role::Payer, false, None);
+    sync(&payer, &client, env);
+    let balances = client.ordinary_balances().unwrap();
+    let funding: OrdinaryBalances = load("sender-before.json");
+    assert!(balances.valid());
+    assert_eq!(balances.wallet_id, funding.wallet_id);
+    assert_eq!(balances.assets, funding.assets);
+    assert_eq!(balances.coverage, funding.coverage);
+    assert!(balances.cut.verified_height >= height);
+    assert_eq!(activity_fixture::cec_funding(&balances), (1070, 0, 1070));
+    assert_eq!(balances.assets.len(), 2);
+    let token = &balances.assets[1];
+    assert_eq!(token.asset, [1; 32]);
+    assert_eq!(token.precision, Some(2));
+    assert_eq!(token.available_at_cut.atomic().0, 85);
+    assert_eq!(token.reserved_inputs.atomic().0, 0);
+    assert_eq!(balances.coverage.retained_delivered, 0);
+    assert_eq!(balances.coverage.retained_reconciled, 0);
+    assert_eq!(balances.coverage.retained_completed, 0);
+    assert_eq!(client.financial_dispatch_counts(), (0, 0));
+    drop(client);
+    let stopped = payer.wallet.close().unwrap().unwrap();
+    assert_eq!(stopped.proof_jobs_started, 0);
+    assert_eq!(stopped.worker_failures, 0);
+    assert_eq!(stopped.unfinished_workers, 0);
+    assert!(stopped.terminal_error.is_none());
+    let after_counts = monetary_counts(&env.genesis);
+    assert_eq!(after_counts, before_counts);
+    println!(
+        "{}",
+        json!({
+            "schema": "cec-wallet-gui-s07-zero-accounting-v1",
+            "funded_until": deadline,
+            "signed_tip": {
+                "height": height,
+                "hash": hex::encode(replay.native_tip()),
+                "successor_height": successor.height,
+                "successor_hash": hex::encode(successor.block_hash),
+            },
+            "monetary": {
+                "wallet_id": balances.wallet_id,
+                "assets": balances.assets,
+                "coverage": balances.coverage,
+                "ordinary_payments": ledger.committed_payments().len(),
+                "spent_nullifiers": ledger.spends().len(),
+                "funded_fee_atoms": staking.funded_fee_atoms(),
+                "residual_fee_holding_atoms": ledger.collected_fees(),
+                "financial_dispatch_counts": [0, 0],
+                "proof_jobs_started": stopped.proof_jobs_started,
+                "validator_counts": after_counts,
+            },
+            "payer_balance_height": balances.cut.verified_height,
+            "helper_elapsed_seconds": started.elapsed().as_secs_f64(),
+        })
+    );
 }
 
 struct S04RequestInputs<'a> {

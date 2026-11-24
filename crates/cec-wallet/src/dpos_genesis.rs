@@ -1550,7 +1550,7 @@ mod p3 {
                     amount: 85,
                     owner: owners[0],
                 });
-                if root == Path::new(cec_core::pndr_dpos_s06_binding::GUI_S07_R2_ROOT) {
+                if root != Path::new(cec_core::pndr_dpos_s06_binding::GUI_S07_R1_ROOT) {
                     // The DposS06 declaration binds four token rows. Only
                     // the one note above is owned by the payer.
                     allocations.extend((1..4).map(|ordinal| Allocation {
@@ -1869,7 +1869,7 @@ mod p3 {
         // Use the common 200T initializer. No extra token or duplicated bonded allocations.
         let gui_batch = cec_core::pndr_dpos_s06_binding::is_gui_s05_root(root);
         let gui_repeat = cec_core::pndr_dpos_s06_binding::is_gui_s07_root(root);
-        let corrected_repeat = root == Path::new(cec_core::pndr_dpos_s06_binding::GUI_S07_R2_ROOT);
+        let corrected_repeat = gui_repeat && root != Path::new(cec_core::pndr_dpos_s06_binding::GUI_S07_R1_ROOT);
         let registry = ck(
             supply::encode_registry(
                 &NativeSupply {
@@ -3277,7 +3277,7 @@ mod p3 {
 
         #[test]
         fn gui_s07_r2_allocations_match_signed_classes() {
-            use cec_core::pndr_dpos_s06_binding::{GUI_S07_R1_ROOT, GUI_S07_R2_ROOT};
+            use cec_core::pndr_dpos_s06_binding::{GUI_S07_R1_ROOT, GUI_S07_R2_ROOT, GUI_S07_R3_ROOT};
 
             let owner = |n| {
                 let mut bytes = [0; 32];
@@ -3295,6 +3295,7 @@ mod p3 {
             let plan = genesis_plan(&selected, [1; 32]).unwrap();
             let allocations = allocation_plan(root, &owners, reserve, None).unwrap();
             assert_eq!(allocations.len(), plan.config.classes.len());
+            assert!(allocations == allocation_plan(Path::new(GUI_S07_R3_ROOT), &owners, reserve, None).unwrap());
             let tokens: Vec<_> = allocations.iter().zip(plan.config.classes).filter_map(
                 |(row, class)| (class == gp::AllocationClass::Token).then_some((row.asset, row.amount, row.owner)),
             ).collect();

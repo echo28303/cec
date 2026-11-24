@@ -74,6 +74,7 @@ GUI_S05_NAMESPACE = next((path for path in GUI_S05_BINDINGS if ROOT == path.pare
 GUI_S07_BINDINGS = {
     GUI_S03_NATIVE.parents[2] / "gui-s07/r1/native": "cec-wallet-gui-s07-repeat-r1-binding-v1",
     GUI_S03_NATIVE.parents[2] / "gui-s07/r2/native": "cec-wallet-gui-s07-repeat-r2-binding-v1",
+    GUI_S03_NATIVE.parents[2] / "gui-s07/r3/native": "cec-wallet-gui-s07-composition-r3-binding-v1",
 }
 GUI_S07_NAMESPACE = next((path for path in GUI_S07_BINDINGS if ROOT == path.parents[3]
                          and os.environ.get("CEC_LAB_GUI_S07_NATIVE") == str(path)), None)

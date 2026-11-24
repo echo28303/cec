@@ -483,6 +483,7 @@ fn configuration(context: AccountContext) -> NetworkConfiguration {
             Fixture::GuiS05R3 => "Disposable S05 R3 guided split network",
             Fixture::GuiS07R1 => "Disposable S07 repeat and composition network",
             Fixture::GuiS07R2 => "Disposable S07 R2 repeat and composition network",
+            Fixture::GuiS07R3 => "Disposable S07 R3 composition network",
             _ => "S03 isolated signed monetary fixture",
         }
         .into(),
@@ -559,6 +560,7 @@ fn main() {
         Fixture::GuiS05R3,
         Fixture::GuiS07R1,
         Fixture::GuiS07R2,
+        Fixture::GuiS07R3,
         Fixture::W21ProtectionRepair,
     ]
     .into_iter()

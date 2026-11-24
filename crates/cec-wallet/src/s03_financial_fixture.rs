@@ -62,6 +62,7 @@ pub enum Fixture {
     GuiS05R3,
     GuiS07R1,
     GuiS07R2,
+    GuiS07R3,
     W21ProtectionRepair,
 }
 impl Fixture {
@@ -99,6 +100,7 @@ impl Fixture {
             Self::GuiS05R3 => cec_core::pndr_dpos_s06_binding::GUI_S05_R3_ROOT,
             Self::GuiS07R1 => cec_core::pndr_dpos_s06_binding::GUI_S07_R1_ROOT,
             Self::GuiS07R2 => cec_core::pndr_dpos_s06_binding::GUI_S07_R2_ROOT,
+            Self::GuiS07R3 => cec_core::pndr_dpos_s06_binding::GUI_S07_R3_ROOT,
             Self::W21ProtectionRepair => cec_core::pndr_s28_grant::WALLET_W21_W27_S04_ROOT,
         })
     }
@@ -123,6 +125,7 @@ impl Fixture {
             Self::GuiS05R3 => Some("cec-wallet-gui-s05-batch-r3-selection-v1"),
             Self::GuiS07R1 => Some("cec-wallet-gui-s07-repeat-r1-selection-v1"),
             Self::GuiS07R2 => Some("cec-wallet-gui-s07-repeat-r2-selection-v1"),
+            Self::GuiS07R3 => Some("cec-wallet-gui-s07-composition-r3-selection-v1"),
             _ => None,
         }
     }
@@ -133,7 +136,7 @@ impl Fixture {
             Self::GuiS02R3 | Self::GuiS03R1 => Some(3_600),
             Self::GuiS04R1 => Some(cec_core::pndr_dpos_s06_binding::GUI_S04_SERVICE_SECONDS),
             Self::GuiS05R1 | Self::GuiS05R2 | Self::GuiS05R3 => Some(cec_core::pndr_dpos_s06_binding::GUI_S05_SERVICE_SECONDS),
-            Self::GuiS07R1 | Self::GuiS07R2 => Some(cec_core::pndr_dpos_s06_binding::GUI_S07_SERVICE_SECONDS),
+            Self::GuiS07R1 | Self::GuiS07R2 | Self::GuiS07R3 => Some(cec_core::pndr_dpos_s06_binding::GUI_S07_SERVICE_SECONDS),
             _ => None,
         }
     }
@@ -143,7 +146,7 @@ impl Fixture {
     }
 
     pub fn is_gui_s07(self) -> bool {
-        matches!(self, Self::GuiS07R1 | Self::GuiS07R2)
+        matches!(self, Self::GuiS07R1 | Self::GuiS07R2 | Self::GuiS07R3)
     }
 
     pub fn is_direct_fixture(self) -> bool {

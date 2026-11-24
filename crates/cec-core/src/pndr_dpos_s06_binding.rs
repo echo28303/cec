@@ -52,8 +52,10 @@ pub const GUI_S07_R1_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S07_R1_ROOT;
 pub const GUI_S07_R1_BINDING_SCHEMA: &str = "cec-wallet-gui-s07-repeat-r1-binding-v1";
 pub const GUI_S07_R2_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S07_R2_ROOT;
 pub const GUI_S07_R2_BINDING_SCHEMA: &str = "cec-wallet-gui-s07-repeat-r2-binding-v1";
+pub const GUI_S07_R3_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S07_R3_ROOT;
+pub const GUI_S07_R3_BINDING_SCHEMA: &str = "cec-wallet-gui-s07-composition-r3-binding-v1";
 pub const GUI_S07_SERVICE_SECONDS: u64 = 7_200;
-pub const GUI_PAYMENT_BINDINGS: [(&str, &str); 10] = [
+pub const GUI_PAYMENT_BINDINGS: [(&str, &str); 11] = [
     (GUI_S02_ROOT, GUI_S02_BINDING_SCHEMA),
     (GUI_S02_R2_ROOT, GUI_S02_R2_BINDING_SCHEMA),
     (GUI_S02_R3_ROOT, GUI_S02_R3_BINDING_SCHEMA),
@@ -64,6 +66,7 @@ pub const GUI_PAYMENT_BINDINGS: [(&str, &str); 10] = [
     (GUI_S05_R3_ROOT, GUI_S05_R3_BINDING_SCHEMA),
     (GUI_S07_R1_ROOT, GUI_S07_R1_BINDING_SCHEMA),
     (GUI_S07_R2_ROOT, GUI_S07_R2_BINDING_SCHEMA),
+    (GUI_S07_R3_ROOT, GUI_S07_R3_BINDING_SCHEMA),
 ];
 
 fn gui_runtime_roles(root: &str) -> Value {
@@ -84,6 +87,7 @@ pub fn gui_runtime_role_root(schema: &Value) -> Option<&'static std::path::Path>
         GUI_S05_R3_BINDING_SCHEMA => GUI_S05_R3_ROOT,
         GUI_S07_R1_BINDING_SCHEMA => GUI_S07_R1_ROOT,
         GUI_S07_R2_BINDING_SCHEMA => GUI_S07_R2_ROOT,
+        GUI_S07_R3_BINDING_SCHEMA => GUI_S07_R3_ROOT,
         _ => return None,
     }))
 }
@@ -102,7 +106,7 @@ pub fn gui_mixed_service_seconds(root: &std::path::Path) -> Option<u64> {
 }
 
 pub fn is_gui_s07_root(root: &std::path::Path) -> bool {
-    [GUI_S07_R1_ROOT, GUI_S07_R2_ROOT]
+    [GUI_S07_R1_ROOT, GUI_S07_R2_ROOT, GUI_S07_R3_ROOT]
         .into_iter().any(|path| root == std::path::Path::new(path))
 }
 

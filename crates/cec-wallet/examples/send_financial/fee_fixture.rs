@@ -1862,13 +1862,18 @@ pub(super) fn run(workers: &Workers) {
                 return gui_s02_accounting::s07_recipient_preflight(&env);
             }
             [flag, name, original, request_sha256]
-                if flag == "--phase" && name == "gui-s07-accounting" =>
+                if flag == "--phase" && name == "gui-s07-accounting" && fixture() != Fixture::GuiS07R3 =>
             {
                 return gui_s02_accounting::s07_accounting(
                     &env, original, request_sha256,
                 );
             }
-            _ => panic!("expected an S07 setup, recipient preflight or seed accounting phase"),
+            [flag, name]
+                if flag == "--phase" && name == "gui-s07-zero-accounting" && fixture() == Fixture::GuiS07R3 =>
+            {
+                return gui_s02_accounting::s07_zero_accounting(&env);
+            }
+            _ => panic!("expected an S07 phase for the selected fixture"),
         }
     }
     if fixture().is_gui_s05() {
