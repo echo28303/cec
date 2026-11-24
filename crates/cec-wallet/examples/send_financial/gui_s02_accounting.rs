@@ -9,7 +9,7 @@ use cec_wallet::{
     ordinary_balances::OrdinaryBalances,
     pndr_owner_runtime::{OwnerRuntimeConfig, ReleaseSettings},
     runtime_client::OriginalDeliveryEvidence,
-    runtime_ipc::TypedRuntimeCommand,
+    runtime_ipc::{RuntimeResponse, TypedRuntimeCommand},
     s03_financial_fixture::GuiS02Accounting,
 };
 
@@ -221,16 +221,16 @@ struct RecipientSettlement<'a> {
     expected_index: Option<u16>,
 }
 
-fn recipient_evidence(
+fn open_live_recipient(
     env: &SetupEnvironment<'_>,
     manifest: &Value,
-    settlement: RecipientSettlement<'_>,
-) -> Value {
+    contact_root: &str,
+) -> (Owner, RuntimeClient, Instant) {
     check_owner_files(manifest, "q");
     let mut recipient = open_retained_role(env, Role::Recipient);
     let config: OwnerRuntimeConfig = load("q-runtime.json");
     assert!(config.receive_only);
-    assert_eq!(config.own_contact_root_hex, settlement.root);
+    assert_eq!(config.own_contact_root_hex, contact_root);
     assert_eq!(config.owner_root, recipient.request.directory);
     assert_eq!(config.socket, config.owner_root.join("actor.sock"));
     assert_eq!(config.history_blocks, env.history_blocks);
@@ -283,7 +283,117 @@ fn recipient_evidence(
         .wallet
         .runtime_client(&recipient.session, &socket, &state)
         .unwrap();
-    // Only the receiving owner imports signed history and incoming delivery.
+    (recipient, client, deadline)
+}
+
+fn discover_recipient(recipient: &Owner, client: &RuntimeClient) -> RuntimeResponse {
+    let discovery = client
+        .retain(TypedRuntimeCommand::ContactPayment {
+            operation: WalletCommand::Discover {
+                limit: cec_wallet::pndr_api::MAX_ACTIVITY,
+            },
+        })
+        .unwrap();
+    let preview = recipient
+        .wallet
+        .preview_command(&recipient.session, discovery.command())
+        .unwrap();
+    let grant = recipient
+        .wallet
+        .approve(&recipient.session, &preview)
+        .unwrap();
+    client.deliver_once_authorized(&discovery, &grant).unwrap()
+}
+
+/// Exercise the exact receiving owner and its live provider before Send Review.
+pub(super) fn recipient_preflight(env: &SetupEnvironment<'_>) {
+    let started = Instant::now();
+    let manifest = selected_live_manifest(env);
+    let enrollment: Value = load("receiving-evidence.json");
+    let before = monetary_counts(&env.genesis);
+    assert_eq!(before, load::<Value>("validator-before.json"));
+    let (mut recipient, client, deadline) =
+        open_live_recipient(env, &manifest, enrollment["contact_root"].as_str().unwrap());
+    sync(&recipient, &client, env);
+    let status = client.status_details().unwrap();
+    let native_cut = serde_json::to_value(
+        recipient
+            .wallet
+            .current_chain_observation(&recipient.session)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(status.verified_height > env.original_height);
+    assert_eq!(status.private_scan_height, status.verified_height);
+    assert_eq!(status.pending_commands, 0);
+    assert!(!status.seed_only_guard && !status.contradiction_guard);
+    let first = discover_recipient(&recipient, &client);
+    // Repeat the nonfinancial call only to collect completion of the pending
+    // pass. A refusal or lost reply is evidence, and must leave preflight false.
+    let mut completion = first.clone();
+    while completion.status == ResponseStatus::Accepted && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_secs(2));
+        if Instant::now() < deadline {
+            completion = discover_recipient(&recipient, &client);
+        }
+    }
+    let financial_dispatch_counts = client.financial_dispatch_counts();
+    drop(client);
+    let stopped = recipient.wallet.close().unwrap().unwrap();
+    let after = monetary_counts(&env.genesis);
+    let authenticated_empty = completion.status == ResponseStatus::Observed
+        && completion.error_code.is_none()
+        && matches!(
+            completion.contact_payment,
+            Some(WalletResponse::Discovery {
+                new_requests: 0,
+                new_payments: 0,
+            })
+        );
+    let passed = authenticated_empty
+        && financial_dispatch_counts == (0, 0)
+        && stopped.network_jobs_started == 1
+        && stopped.proof_jobs_started == 0
+        && stopped.worker_failures == 0
+        && stopped.unfinished_workers == 0
+        && stopped.terminal_error.is_none()
+        && before == after;
+    println!(
+        "{}",
+        json!({
+            "schema":"cec-wallet-gui-s02-recipient-provider-preflight-v1",
+            "passed":passed,
+            "contact_root":enrollment["contact_root"],
+            "bundle_id":enrollment["bundle_id"],
+            "policy_commitment":enrollment["policy_commitment"],
+            "before_discovery_owner_status":status,
+            "before_discovery_native_cut":native_cut,
+            "receive_only":true,
+            "funded_until":manifest["funded_until"],
+            "discovery_initial_status":first.status,
+            "discovery_initial_code":first.error_code,
+            "discovery_completion_status":completion.status,
+            "discovery_completion_code":completion.error_code,
+            "discovery_result":completion.contact_payment,
+            "financial_dispatch_counts":financial_dispatch_counts,
+            "validator_counts_before":before,
+            "validator_counts_after":after,
+            "stop_report":stopped,
+            "elapsed_seconds":started.elapsed().as_secs_f64(),
+        })
+    );
+    assert!(
+        passed,
+        "independent Q provider preflight refused or incomplete"
+    );
+}
+
+fn recipient_evidence(
+    env: &SetupEnvironment<'_>,
+    manifest: &Value,
+    settlement: RecipientSettlement<'_>,
+) -> Value {
+    let (mut recipient, client, deadline) = open_live_recipient(env, manifest, settlement.root);
     sync(&recipient, &client, env);
     let after_sync = client.status_details().unwrap();
     let inclusion = settlement.inclusion;
@@ -303,22 +413,7 @@ fn recipient_evidence(
     let (incoming, discovery_status) = match observe().unwrap() {
         existing if !existing.outputs.is_empty() => (existing, None),
         _ => {
-            let discovery = client
-                .retain(TypedRuntimeCommand::ContactPayment {
-                    operation: WalletCommand::Discover {
-                        limit: cec_wallet::pndr_api::MAX_ACTIVITY,
-                    },
-                })
-                .unwrap();
-            let preview = recipient
-                .wallet
-                .preview_command(&recipient.session, discovery.command())
-                .unwrap();
-            let grant = recipient
-                .wallet
-                .approve(&recipient.session, &preview)
-                .unwrap();
-            let result = client.deliver_once_authorized(&discovery, &grant).unwrap();
+            let result = discover_recipient(&recipient, &client);
             assert!(matches!(
                 result.status,
                 ResponseStatus::Accepted
