@@ -50,6 +50,7 @@ pub enum Fixture {
     W21ManagedBalance,
     W21ManagedBalanceR2,
     GuiS02,
+    GuiS02R2,
     W21ProtectionRepair,
 }
 impl Fixture {
@@ -78,6 +79,7 @@ impl Fixture {
             Self::W21ManagedBalance => cec_core::pndr_dpos_s06_binding::MANAGED_BALANCE_ROOT,
             Self::W21ManagedBalanceR2 => cec_core::pndr_dpos_s06_binding::MANAGED_BALANCE_R2_ROOT,
             Self::GuiS02 => cec_core::pndr_dpos_s06_binding::GUI_S02_ROOT,
+            Self::GuiS02R2 => cec_core::pndr_dpos_s06_binding::GUI_S02_R2_ROOT,
             Self::W21ProtectionRepair => cec_core::pndr_s28_grant::WALLET_W21_W27_S04_ROOT,
         })
     }
@@ -86,7 +88,16 @@ impl Fixture {
         self.is_fee_fixture()
             || self.is_lifecycle_fixture()
             || self.is_direct_fixture()
-            || matches!(self, Self::W21ManagedBalance | Self::W21ManagedBalanceR2 | Self::GuiS02)
+            || matches!(self, Self::W21ManagedBalance | Self::W21ManagedBalanceR2)
+            || self.gui_s02_selection_schema().is_some()
+    }
+
+    pub fn gui_s02_selection_schema(self) -> Option<&'static str> {
+        match self {
+            Self::GuiS02 => Some("cec-wallet-gui-s02-direct-selection-v1"),
+            Self::GuiS02R2 => Some("cec-wallet-gui-s02-direct-r2-selection-v1"),
+            _ => None,
+        }
     }
 
     pub fn is_direct_fixture(self) -> bool {
@@ -156,6 +167,13 @@ fn require(ok: bool) -> Result<()> {
 }
 fn root() -> &'static Path {
     Path::new(ROOT)
+}
+fn gui_s02_payer_root(directory: &Path) -> Result<&'static Path> {
+    [Fixture::GuiS02, Fixture::GuiS02R2]
+        .into_iter()
+        .map(Fixture::root)
+        .find(|root| directory == root.join("custody/p/account"))
+        .ok_or(WalletError::RecoveryGuarded)
 }
 fn private_tmpfs(path: &Path) -> Result<()> {
     crate::pndr_owner_setup::private_directory(path)?;
@@ -823,6 +841,7 @@ impl NativeWallet {
             Fixture::W21RepeatR2,
             Fixture::W21RepeatR3,
             Fixture::GuiS02,
+            Fixture::GuiS02R2,
         ]
         .into_iter()
         .find(|fixture| selected.directory() == fixture.root().join("custody/p/account"));
@@ -1035,10 +1054,8 @@ impl NativeWallet {
     #[doc(hidden)]
     pub fn fixture_gui_s02_guarded_reservation_count(&self, session: &Session) -> Result<usize> {
         let owner = self.selected(session)?;
-        require(
-            self.runtime_is_finished()
-                && owner.directory() == Fixture::GuiS02.root().join("custody/p/account"),
-        )?;
+        require(self.runtime_is_finished())?;
+        gui_s02_payer_root(owner.directory())?;
         let _lease = owner.setup_lease()?;
         let mut store = owner.open_guarded_financial_store()?;
         let count = store.inspection_locks()?.len();
@@ -1060,9 +1077,8 @@ impl NativeWallet {
         original: &str,
         request_sha256: &str,
     ) -> Result<Option<crate::pndr_api::PassiveOriginalObservation>> {
-        require(
-            self.selected(session)?.directory() == Fixture::GuiS02.root().join("custody/p/account"),
-        )?;
+        let root = gui_s02_payer_root(self.selected(session)?.directory())?;
+        require(env.history_blocks == root.join("history"))?;
         self.open_retained_activity_owner(session, &env.genesis)?
             .with_read(|reader| reader.observe_original(original, request_sha256))
     }
@@ -1079,9 +1095,8 @@ impl NativeWallet {
     ) -> Result<GuiS02Accounting> {
         use cec_nam::{note::NATIVE, operation::Candidate, private::Payload};
 
-        let root = Fixture::GuiS02.root();
         let selected = self.selected(session)?;
-        let owner_root = root.join("custody/p/account");
+        let root = gui_s02_payer_root(selected.directory())?;
         let descriptor = env.genesis.ledger().descriptor();
         let permit = descriptor
             .local_pndr_authorization()
@@ -1091,7 +1106,6 @@ impl NativeWallet {
             original != [0; 16]
                 && self.runtime_is_finished()
                 && descriptor.dpos_s06_local()
-                && selected.directory() == owner_root
                 && env.history_blocks == root.join("history")
                 && binding["schema_version"].as_str()
                     == cec_core::pndr_dpos_s06_binding::lifecycle_binding_schema(root)
@@ -1107,7 +1121,7 @@ impl NativeWallet {
         let mut view = cec_abci::incremental::VerifiedIncremental::restore(
             &env.genesis,
             store.joint_head()?,
-            &owner_root.join("public-pages"),
+            &selected.directory().join("public-pages"),
         )
         .map_err(|_| WalletError::History)?;
         let mut wallet = crate::wallet_v2::WalletV2::from_store(store);

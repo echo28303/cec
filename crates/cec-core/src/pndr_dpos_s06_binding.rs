@@ -31,6 +31,8 @@ pub const MANAGED_BALANCE_R2_ROOT: &str = crate::pndr_s28_grant::WALLET_W21_W27_
 pub const MANAGED_BALANCE_BINDING_SCHEMA: &str = "cec-wallet-w21-w27-s16-managed-balance-binding-v1";
 pub const GUI_S02_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S02_ROOT;
 pub const GUI_S02_BINDING_SCHEMA: &str = "cec-wallet-gui-s02-direct-binding-v1";
+pub const GUI_S02_R2_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S02_R2_ROOT;
+pub const GUI_S02_R2_BINDING_SCHEMA: &str = "cec-wallet-gui-s02-direct-r2-binding-v1";
 
 pub fn lifecycle_binding_schema(root: &std::path::Path) -> Option<&'static str> {
     [
@@ -45,6 +47,7 @@ pub fn lifecycle_binding_schema(root: &std::path::Path) -> Option<&'static str> 
         (MANAGED_BALANCE_ROOT, MANAGED_BALANCE_BINDING_SCHEMA),
         (MANAGED_BALANCE_R2_ROOT, MANAGED_BALANCE_BINDING_SCHEMA),
         (GUI_S02_ROOT, GUI_S02_BINDING_SCHEMA),
+        (GUI_S02_R2_ROOT, GUI_S02_R2_BINDING_SCHEMA),
     ]
         .into_iter()
         .find_map(|(path, schema)| (root.as_os_str() == std::path::Path::new(path).as_os_str()).then_some(schema))
@@ -70,6 +73,7 @@ pub fn is_wallet_financial_schema(value: &Value) -> bool {
                 | REPEAT_R3_BINDING_SCHEMA
                 | MANAGED_BALANCE_BINDING_SCHEMA
                 | GUI_S02_BINDING_SCHEMA
+                | GUI_S02_R2_BINDING_SCHEMA
         )
     )
 }
@@ -346,6 +350,12 @@ mod tests {
                 crossed["restored_owner_root"] = json!(format!("{other}/restored/bob"));
                 assert!(verify(&crossed).is_err());
             }
+            if matches!(schema, GUI_S02_BINDING_SCHEMA | GUI_S02_R2_BINDING_SCHEMA) {
+                let other = if root == GUI_S02_ROOT { GUI_S02_R2_ROOT } else { GUI_S02_ROOT };
+                let mut crossed = selected.clone();
+                crossed["restored_owner_root"] = json!(format!("{other}/restored/bob"));
+                assert!(verify(&crossed).is_err());
+            }
             for crossed_schema in [
                 FINANCIAL_BINDING_SCHEMA,
                 LIFECYCLE_BINDING_SCHEMA,
@@ -358,6 +368,7 @@ mod tests {
                 REPEAT_R3_BINDING_SCHEMA,
                 MANAGED_BALANCE_BINDING_SCHEMA,
                 GUI_S02_BINDING_SCHEMA,
+                GUI_S02_R2_BINDING_SCHEMA,
             ] {
                 if crossed_schema != schema {
                     let mut crossed_schema_binding = selected.clone();

@@ -473,7 +473,7 @@ fn configuration(context: AccountContext) -> NetworkConfiguration {
             Fixture::W21ManagedBalance | Fixture::W21ManagedBalanceR2 => {
                 "Disposable S16 signed managed balance fixture"
             }
-            Fixture::GuiS02 => "Disposable S02 payment network",
+            Fixture::GuiS02 | Fixture::GuiS02R2 => "Disposable S02 payment network",
             _ => "S03 isolated signed monetary fixture",
         }
         .into(),
@@ -541,6 +541,7 @@ fn main() {
         Fixture::W21ManagedBalance,
         Fixture::W21ManagedBalanceR2,
         Fixture::GuiS02,
+        Fixture::GuiS02R2,
         Fixture::W21ProtectionRepair,
     ]
     .into_iter()
@@ -549,9 +550,9 @@ fn main() {
     FIXTURE.set(kind).unwrap();
     let workers: Workers = serde_json::from_value(selected["workers"].clone()).unwrap();
     let phase = std::env::args().skip(2).collect::<Vec<_>>();
-    if kind == Fixture::GuiS02 {
+    if let Some(schema) = kind.gui_s02_selection_schema() {
         assert_eq!(config, root().join("selection.json"));
-        assert_eq!(selected["schema"], "cec-wallet-gui-s02-direct-selection-v1");
+        assert_eq!(selected["schema"], schema);
         let path = root().join("password");
         if phase == ["--phase", "identity"] {
             put(&path, hex::encode(random()).as_bytes());

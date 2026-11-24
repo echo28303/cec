@@ -107,6 +107,8 @@ pub const WALLET_W21_W27_S16_MANAGED_R2_ROOT: &str =
 /// Exact S02 desktop disposable route. Its own signed permit authenticates the run.
 pub const WALLET_GUI_S02_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s02/r1";
+pub const WALLET_GUI_S02_R2_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s02/r2";
 pub fn w16_w20_dpos_financial_roots() -> impl Iterator<Item = &'static str> {
     WALLET_W16_W20_S06_ROOTS
         .into_iter()
@@ -122,6 +124,7 @@ pub fn w16_w20_dpos_financial_roots() -> impl Iterator<Item = &'static str> {
             WALLET_W21_W27_S16_MANAGED_ROOT,
             WALLET_W21_W27_S16_MANAGED_R2_ROOT,
             WALLET_GUI_S02_ROOT,
+            WALLET_GUI_S02_R2_ROOT,
         ])
 }
 /// One fresh protected S01B fixture. The path selects routing DATA only;
