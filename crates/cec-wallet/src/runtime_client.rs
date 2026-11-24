@@ -4528,6 +4528,12 @@ impl RuntimeClient {
             };
         }
         let local_id = recipient_acceptance_local_id(acceptance)?;
+        private_directory(&self.state)?;
+        let key = self.protection.as_ref().ok_or(ClientError::Authorization)?;
+        private_directory(key.root())?;
+        if self.has_original_delivery_lock(&local_id)? {
+            return Err(ClientError::UnknownQueryOriginal);
+        }
         match fs::symlink_metadata(self.request_path(&local_id)?) {
             Ok(_) => {
                 let retained = self.load(&local_id)?;
@@ -4541,14 +4547,9 @@ impl RuntimeClient {
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                for path in [
-                    self.receipt_path(&local_id)?,
-                    self.state.join(format!("{local_id}.delivery.lock")),
-                ] {
-                    match fs::symlink_metadata(path) {
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                        _ => return Err(ClientError::UnknownQueryOriginal),
-                    }
+                match fs::symlink_metadata(self.receipt_path(&local_id)?) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                    _ => return Err(ClientError::UnknownQueryOriginal),
                 }
             }
             Err(_) => return Err(ClientError::Io),
