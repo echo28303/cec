@@ -1,6 +1,10 @@
 //! Isolated nonmonetary receiver setup for the Tauri S01 webview journey.
 //! Reuse the signed stopped history, but enroll an unfunded owner on its
 //! disposable mount. Keep the historical accounts and policies untouched.
+
+#[path = "tauri_s04_fixed_request_draft_fixture.rs"]
+mod fixed_request;
+
 use crate::{
     Id,
     native_network::{

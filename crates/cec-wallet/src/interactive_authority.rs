@@ -1813,7 +1813,9 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
                 | C::IncomingActivity { .. }
                 | C::InspectRequest { .. }
                 | C::InspectFixedRequest { .. }
+                | C::FixedRequestHistory { .. }
                 | C::RequestOriginal { .. }
+                | C::IssuerRequestOriginal { .. }
                 | C::ExportFixedRequest { .. } => Read,
                 C::AcceptContact { .. }
                 | C::VerifyContact { .. }

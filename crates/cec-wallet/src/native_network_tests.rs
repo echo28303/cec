@@ -363,6 +363,7 @@ fn asset_follows_preserve_canonical_old_shape_and_reject_invalid_records() {
             repeat_payment: false,
             batch: None,
             receiving_input: None,
+            fixed_request_input: None,
         }],
     };
     let bytes = encode(&old).unwrap();
@@ -907,7 +908,7 @@ fn s01_discard_candidate_reconciles_exact_original_and_replay_preserves_successo
     std::mem::forget(fixture);
 }
 
-fn signed_receiving_proposal(
+pub(crate) fn signed_receiving_proposal(
     c: AccountContext,
     issued_at: u64,
     valid_until: u64,

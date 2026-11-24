@@ -1587,6 +1587,7 @@ mod tests {
                 account,
                 context,
                 original_id,
+                payment_request_id: None,
                 request_hash,
                 kind: NativeOutgoingKind::Payment,
                 status: NativeOutgoingStatus::Confirmed,

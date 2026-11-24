@@ -714,6 +714,7 @@ mod tests {
             },
             body: NativeActivityBody::Outgoing(NativeActivityOutgoingDetail {
                 request_hash: [marker.wrapping_add(2); 32],
+                payment_request_id: None,
                 recipients: if kind == NativeLogicalActivityKind::Payment {
                     vec![recipient]
                 } else {

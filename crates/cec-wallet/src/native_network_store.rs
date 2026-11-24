@@ -1182,37 +1182,39 @@ impl NetworkStore {
     ) -> Result<Option<NetworkSnapshot>> {
         self.reconcile_matching(operation, Some(intent))
     }
-    pub(crate) fn reconcile_receiving_draft(
+    pub(crate) fn reconcile_verified_draft(
         &self,
         account: &crate::native_network::AccountRoute,
         expected_network: Id,
+        payer: Option<Id>,
     ) -> Result<(
         NetworkSnapshot,
         Option<crate::native_network::DraftMutation>,
     )> {
-        let (selected, pending) = self.snapshot_and_candidate()?;
+        self.check()?;
+        let guard = lease(self.key.root())?;
+        let selected = self.read_path(&self.key.root().join(SELECTED))?;
+        let pending = self.pending()?;
+        files::lease_current(&self.key.root().join(LOCK), &guard)?;
+        self.check()?;
         let Some(candidate) = pending else {
             return Ok((selected, None));
         };
-        if selected.batches != candidate.batches {
+        if !candidate.successor_of(&selected) || selected.batches != candidate.batches {
             return Err(WalletError::PersistenceUncertain);
         }
         let operation = candidate.operations.last().ok_or_else(refused)?;
-        let receipt = crate::native_network::NativeNetwork::recognize_receiving_draft_candidate(
+        let receipt = crate::native_network::NativeNetwork::recognize_verified_draft_candidate(
             selected.bytes(),
             candidate.bytes(),
             account,
             expected_network,
             operation.id,
             operation.intent,
+            payer,
         )?;
-        // Recheck the exact original under the write lease. If another owner
-        // already selected it, acknowledge only that retained history and keep
-        // any later revision selected.
-        let current = self
-            .reconcile_intent(operation.id, operation.intent)?
-            .ok_or(WalletError::PersistenceUncertain)?;
-        Ok((current, Some(receipt)))
+        self.publish(&candidate, &guard)?;
+        Ok((candidate, Some(receipt)))
     }
     fn reconcile_matching(
         &self,

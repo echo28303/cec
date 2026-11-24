@@ -2968,6 +2968,36 @@ impl SelectedOwner {
         }
         checked(&selection, &inputs)
     }
+    /// Derive the original owner's request payer root from selected custody.
+    /// This needs no financial-store lease and opens no signer or service.
+    pub(crate) fn fixed_request_payer(
+        &self,
+        account_context: crate::wallet_accounts::AccountContext,
+        owner: Id,
+    ) -> Result<Id> {
+        use cec_crypto::pndr_contacts::{ContactIssuer, ContactPublicKey, OwnerRecoveryMaterial};
+        if !self.enrolled
+            || self.restored.is_some()
+            || self.account_context != account_context
+            || self.public_owner()? != owner
+            || self.secrets.len() != 224
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let root: Id = self.secrets[128..160]
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        let scalar = self.secrets[96..128]
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        ContactIssuer::import_owner_recovery(
+            OwnerRecoveryMaterial::from_owner_recovery_bytes(scalar),
+            ContactPublicKey::parse(root).map_err(|_| WalletError::Artifact)?,
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+        Ok(root)
+    }
+
     /// Explicit acquisition of the selected original receive identity. No
     /// initialization, staged-record repair, service call or signing occurs.
     /// A saved kit, when present, is checked semantically by its original pinned
@@ -3660,8 +3690,10 @@ impl crate::pndr_owner_runtime::ProtectedRuntimeCustody for SelectedOwner {
             return Err(WalletError::RecoveryGuarded);
         }
         require_marker(&self.directory, self.vault_id)?;
-        if self.directory.parent().and_then(Path::parent).is_some_and(|root| {
-            root == Path::new(cec_core::pndr_dpos_s06_binding::GUI_S03_R1_ROOT).join("custody")
+        use cec_core::pndr_dpos_s06_binding::{GUI_S03_R1_ROOT, GUI_S04_R1_ROOT};
+        let custody = self.directory.parent().and_then(Path::parent);
+        if [GUI_S03_R1_ROOT, GUI_S04_R1_ROOT].into_iter().any(|root| {
+            custody == Some(Path::new(root).join("custody").as_path())
         })
         {
             // The host's configured expiry cannot extend the authenticated
@@ -3672,6 +3704,28 @@ impl crate::pndr_owner_runtime::ProtectedRuntimeCustody for SelectedOwner {
             .map_err(|_| WalletError::RecoveryGuarded)?;
             if c.services.required_until != saved.until {
                 return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        let s04 = Path::new(GUI_S04_R1_ROOT);
+        if custody == Some(s04.join("custody").as_path()) {
+            match (&c.requests, self.directory == s04.join("custody/q/account")) {
+                (Some(requests), true) => {
+                    let authority = &requests.authority_file;
+                    if authority.path != s04.join("request-signer/authority") {
+                        return Err(WalletError::RecoveryGuarded);
+                    }
+                    crate::protected_worker::require_tmpfs(
+                        authority.path.parent().ok_or(WalletError::Permissions)?,
+                    )?;
+                    let bytes = Zeroizing::new(crate::secret_store::read_private(&authority.path, 32)?);
+                    if bytes.as_slice() != &self.secrets()[96..128]
+                        || authority.sha256_hex != hex::encode(Sha256::digest(bytes.as_slice()))
+                    {
+                        return Err(WalletError::RecoveryGuarded);
+                    }
+                }
+                (None, false) => {}
+                _ => return Err(WalletError::RecoveryGuarded),
             }
         }
         if !c.socket.starts_with(&self.directory) {

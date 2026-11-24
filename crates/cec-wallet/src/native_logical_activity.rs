@@ -159,6 +159,7 @@ pub struct NativeLogicalActivityFees {
 pub struct NativeActivityOutgoingDetail {
     #[serde(serialize_with = "serialize_key")]
     pub request_hash: Id,
+    pub payment_request_id: Option<String>,
     pub recipients: Vec<NativeActivityRecipient>,
     pub retained_admission_policy: Option<WalletAdmissionPolicy>,
     pub fees: NativeLogicalActivityFees,
@@ -423,6 +424,7 @@ impl NativeLogicalActivityDetail {
             || match &self.body {
                 NativeActivityBody::Outgoing(outgoing) => {
                     hex::encode(outgoing.request_hash).contains(query)
+                        || outgoing.payment_request_id.as_ref().is_some_and(matches_id)
                         || outgoing
                             .fees
                             .contribution_target_transaction
@@ -642,6 +644,7 @@ fn project_outgoing(
         },
         body: NativeActivityBody::Outgoing(NativeActivityOutgoingDetail {
             request_hash: view.request_hash,
+            payment_request_id: view.payment_request_id,
             recipients,
             retained_admission_policy: admission,
             fees: NativeLogicalActivityFees {

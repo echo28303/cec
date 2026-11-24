@@ -9,10 +9,10 @@ use crate::{
     native_session::NativeWallet,
     pndr_api::{Command, QuoteLeg, Response},
     runtime_client::{OriginalCommandRoute, RuntimeClient},
-    runtime_ipc::{RuntimeResponse, TypedRuntimeCommand},
+    runtime_ipc::{IpcError, RuntimeResponse, TypedRuntimeCommand},
     send_plan_policy::{DeadlineChoice, FeeChoice},
     send_planning::{SendPlanData, SendPlanRequest},
-    send_review::{FinancialReviewView, SendDisposition},
+    send_review::{FinancialRequestReview, FinancialReviewView, SendDisposition},
     wallet_accounts::AccountContext,
 };
 use sha2::{Digest, Sha256};
@@ -150,6 +150,59 @@ pub(crate) fn draft_original_id(account: Id, draft: Id, revision: Id) -> String 
     hex::encode(&digest.finalize()[..16])
 }
 
+pub(crate) fn fixed_request_original_id(account: Id, issuer: Id, request_id: Id) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"CEC-NATIVE-FIXED-REQUEST-SEND-ORIGINAL-v1");
+    digest.update(account);
+    digest.update(issuer);
+    digest.update(request_id);
+    // The signed identity is stable across fee choices and draft revisions.
+    // Including content here would give conflicting terms a second slot.
+    hex::encode(&digest.finalize()[..16])
+}
+
+#[cfg(test)]
+#[test]
+fn fixed_request_original_binds_owner_and_issuer_in_a_separate_domain() {
+    let (account, issuer, request_id) = ([1; 32], [2; 32], [3; 32]);
+    let original = fixed_request_original_id(account, issuer, request_id);
+    assert_eq!(original.len(), 32);
+    assert_ne!(original, draft_original_id(account, issuer, request_id));
+    assert_ne!(
+        original,
+        fixed_request_original_id([9; 32], issuer, request_id)
+    );
+    assert_ne!(
+        original,
+        fixed_request_original_id(account, [9; 32], request_id)
+    );
+    assert_ne!(
+        original,
+        fixed_request_original_id(account, issuer, [9; 32])
+    );
+}
+
+pub(crate) fn issuer_request_original(
+    client: &RuntimeClient,
+    issuer: Id,
+    request_id: Id,
+) -> Result<(Option<String>, Option<String>)> {
+    let Response::IssuerRequestOriginal {
+        content_id_hex,
+        original_command_id,
+        ..
+    } = client
+        .contact_payment(Command::IssuerRequestOriginal {
+            request_id: hex::encode(request_id),
+            issuer_root_hex: hex::encode(issuer),
+        })
+        .map_err(refused)?
+    else {
+        return Err(WalletError::RecoveryGuarded);
+    };
+    Ok((content_id_hex, original_command_id))
+}
+
 fn recipient_destination(
     plan: &SendPlanData,
     inputs: &[SignedInput<'_>],
@@ -158,6 +211,13 @@ fn recipient_destination(
     let [input] = inputs else {
         return Err(WalletError::Request);
     };
+    if matches!(input, SignedInput::FixedRequestEnvelope(_)) {
+        let proposal = input.verify_fixed_request_envelope(trusted_now)?;
+        let request = proposal.fixed_request().ok_or(WalletError::Request)?;
+        if plan.request_valid_until != Some(request.request().body().expires_at) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+    }
     checked_recipient_destination(
         &plan.recipient,
         plan.recipient_valid_until,
@@ -202,7 +262,11 @@ impl NativeSendPlan {
             } else {
                 "native_observation_at_owner_cut_requires_current_spending_review"
             },
-            message_audience: "Message intended for the recipient. This payment cannot deliver message text. The private note stays in the local encrypted draft.",
+            message_audience: if self.request.request_id.is_some() {
+                "Signed by the requester for the selected payer audience. This payment does not deliver the requester memo."
+            } else {
+                "Message intended for the recipient. This payment cannot deliver message text. The private note stays in the local encrypted draft."
+            },
             recipient_message: &self.request.memo,
             plan: &self.data,
         }
@@ -237,6 +301,68 @@ fn check_plan_clock(plan: &SendPlanData) -> Result<()> {
     Ok(())
 }
 impl NativeNetwork {
+    /// Import the exact fixed envelope from the current unapproved draft only
+    /// after the managed owner has accepted its receiving policy. Admission of
+    /// the proposal index is separate from financial Review and approval.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_fixed_request_for_send(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        client: &Arc<RuntimeClient>,
+        id: Id,
+        revision: Id,
+        input: SignedInput<'_>,
+        permit_write: impl FnMut() -> std::result::Result<(), IpcError>,
+    ) -> Result<()> {
+        wallet.check_managed_client(session, client)?;
+        let token = self.token()?;
+        let inputs = [input];
+        let time = now()?;
+        self.checked_draft(&token, account, id, revision, &inputs, time)?;
+        self.check_fixed_request_payer(wallet, session, account, &inputs)?;
+        self.require_open_send_revision(&token, account, id, revision, Some(client))?;
+        let proposal = inputs[0].verify_fixed_request_envelope(time)?;
+        let request = proposal
+            .fixed_request()
+            .ok_or(WalletError::Request)?
+            .request();
+        let body = request.body();
+        let issuer = body.requester.contact_exchange_bytes();
+        let content = hex::encode(body.content_id().map_err(refused)?);
+        let current_index = || -> Result<bool> {
+            let (known, original) = issuer_request_original(client, issuer, body.request_id)?;
+            match (known.as_deref(), original) {
+                (Some(known), None) if known == content => Ok(true),
+                (None, None) => Ok(false),
+                _ => Err(WalletError::RecoveryGuarded),
+            }
+        };
+        if !current_index()? {
+            let signed_request_b64 = cec_api::encode(&request.encode().map_err(refused)?);
+            let command = TypedRuntimeCommand::ContactPayment {
+                operation: Command::ImportFixedRequest {
+                    signed_request_b64: signed_request_b64.clone(),
+                },
+            };
+            let preview = wallet.preview_command(session, &command)?;
+            let authorization = wallet.approve(session, &preview)?;
+            let reply = client.import_fixed_request_authorized(
+                signed_request_b64,
+                &authorization,
+                permit_write,
+            );
+            // Only the exact owning index can recover a committed import
+            // whose acknowledgement was lost. A prior original always guards.
+            if matches!(reply, Ok(Some(_))) || !current_index()? {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        self.checked_draft(&token, account, id, revision, &inputs, now()?)?;
+        self.ordinary_balance_publish(&token, || ())
+    }
+
     /// Acquire one complete financial review from the actual managed current
     /// owner. A saved-cut plan cannot enter this route. The sole original ID is
     /// fixed by the protected draft revision and full source account, and is
@@ -298,7 +424,7 @@ impl NativeNetwork {
         disposition: SendDisposition,
     ) -> Result<NativeSendReview> {
         let destination = recipient_destination(&plan.data, inputs, now()?)?;
-        let command_id = draft_original_id(plan.account, plan.draft, plan.revision);
+        let command_id = self.send_original_id(&plan.token, account, plan.draft, plan.revision)?;
         let mut view =
             self.publish_send_plan(wallet, session, account, client, &plan, inputs, |_| {
                 FinancialReviewView::from_authenticated_plan(
@@ -309,6 +435,16 @@ impl NativeNetwork {
                 )
             })??;
         view.disposition = disposition;
+        if let [input @ SignedInput::FixedRequestEnvelope(_)] = inputs {
+            let proposal = input.verify_fixed_request_envelope(now()?)?;
+            let request = proposal.fixed_request().ok_or(WalletError::Request)?;
+            view.request = Some(FinancialRequestReview::from_signed(
+                request.request().body(),
+            )?);
+            view.message_audience =
+                "Signed by the requester for the selected payer audience. This payment does not deliver the requester memo."
+                    .into();
+        }
         let quote = plan
             .data
             .quote
@@ -403,11 +539,21 @@ impl NativeNetwork {
             retention_may_have_completed = true;
             let retained = if retention.is_some() {
                 self.retain_managed_original_at_snapshot(
-                    wallet, session, &review.plan.token, account, client, review.command,
+                    wallet,
+                    session,
+                    &review.plan.token,
+                    account,
+                    client,
+                    review.command,
                 )
             } else {
                 self.retain_managed_original(
-                    wallet, session, &review.plan.token, account, client, review.command,
+                    wallet,
+                    session,
+                    &review.plan.token,
+                    account,
+                    client,
+                    review.command,
                 )
             }?;
             retained_original = Some(retained);
@@ -576,6 +722,9 @@ impl NativeNetwork {
         choices: &SendChoices,
         time: u64,
     ) -> Result<(ViewToken, Id, Id, AccountContext, SendPlanRequest)> {
+        if client.is_none() && matches!(inputs, [SignedInput::FixedRequestEnvelope(_)]) {
+            return Err(WalletError::RecoveryGuarded);
+        }
         self.require_open_send_revision(&self.token()?, account, id, revision, client)?;
         let (token, account_id, source, context) =
             self.ordinary_balance_binding(wallet, session, account)?;
@@ -584,6 +733,7 @@ impl NativeNetwork {
                 .check_managed_session(&wallet.authority, session)
                 .map_err(refused)?;
             wallet.current_chain_observation(session).map_err(refused)?;
+            self.check_fixed_request_payer(wallet, session, account, inputs)?;
         }
         let Command::Quote {
             legs,
@@ -639,7 +789,10 @@ impl NativeNetwork {
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        if matches!(inputs, [SignedInput::ReceivingEnvelope(_)]) {
+        if matches!(
+            inputs,
+            [SignedInput::ReceivingEnvelope(_) | SignedInput::FixedRequestEnvelope(_)]
+        ) {
             recipient_destination(&plan, inputs, now()?)?;
         }
         if live_chain {

@@ -84,7 +84,7 @@ fn fields(value: &Value, expected: &[&str]) -> Result<()> {
     let object = value.as_object().ok_or(Error::Malformed)?;
     need(object.len() == expected.len() && expected.iter().all(|name| object.contains_key(*name)))
 }
-fn id(value: &Value) -> Result<Id> {
+pub(super) fn id(value: &Value) -> Result<Id> {
     let text = value.as_str().ok_or(Error::Malformed)?;
     let bytes: Id = hex::decode(text)
         .map_err(|_| Error::Malformed)?
@@ -93,7 +93,7 @@ fn id(value: &Value) -> Result<Id> {
     need(bytes != [0; 32] && hex::encode(bytes) == text)?;
     Ok(bytes)
 }
-fn path(value: &Value) -> Result<PathBuf> {
+pub(super) fn path(value: &Value) -> Result<PathBuf> {
     let text = value.as_str().ok_or(Error::Malformed)?;
     let path = PathBuf::from(text);
     need(

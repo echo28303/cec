@@ -69,6 +69,7 @@ pub struct NativeOutgoingActivity {
     #[serde(serialize_with = "super::fee_states::serialize_account_context")]
     pub context: AccountContext,
     pub original_id: String,
+    pub payment_request_id: Option<String>,
     pub request_hash: Id,
     pub kind: NativeOutgoingKind,
     pub status: NativeOutgoingStatus,
@@ -308,6 +309,12 @@ impl ActivityRead {
             Command::Contribute { .. } => (NativeOutgoingKind::FeeContribution, Vec::new()),
             _ => return Err(WalletError::Request),
         };
+        let payment_request_id = match operation {
+            Command::Confirm { quote, .. } | Command::Reserve { quote, .. } => {
+                quote.request_id.clone()
+            }
+            _ => None,
+        };
         let observation = self.observation.as_deref();
         let current = match observation {
             Some(owner) => source.check_cut(wallet, owner)?,
@@ -378,6 +385,7 @@ impl ActivityRead {
             account: source.account,
             context: source.context,
             original_id: fees.original_id.clone(),
+            payment_request_id,
             request_hash: fees.request_hash,
             kind,
             status,

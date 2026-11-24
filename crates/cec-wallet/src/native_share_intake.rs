@@ -2,8 +2,9 @@
 //! No S06 acceptance or financial preparation is implied by this path.
 use super::*;
 use crate::native_session::RecipientTrust;
-use crate::native_share::VerifiedShareProposal;
-use cec_crypto::pndr_contacts::PayerRule;
+use crate::native_share::{ShareExpectations, VerifiedShareProposal, verify_complete};
+use cec_crypto::pndr_contacts::{ContactPublicKey, PayerRule};
+use cec_crypto::pndr_nd1::{Context as DeliveryContext, Purpose};
 use std::cell::Cell;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -15,6 +16,8 @@ pub struct ShareIntake {
     generation: u64,
     clock_floor: Cell<u64>,
     payer: Option<Id>,
+    managed: bool,
+    inspected_request: Cell<Option<FixedRequestDraftInput>>,
 }
 
 impl std::fmt::Debug for ShareIntake {
@@ -54,6 +57,19 @@ pub struct PreparedReceivingDraftEdit {
     fields: DraftFields,
     input: ReceivingDraftInput,
     receipt: DraftMutation,
+}
+
+/// Exact fixed request draft creation or the protected current-slot outcome.
+pub struct PreparedFixedRequestDraft {
+    expected: FixedRequestDraftInput,
+    outcome: ShareDraftOutcome,
+    write: Option<(DraftMutation, DraftFields)>,
+}
+
+impl PreparedFixedRequestDraft {
+    pub fn receipt(&self) -> Option<DraftMutation> {
+        self.write.as_ref().map(|(receipt, _)| *receipt)
+    }
 }
 
 impl PreparedReceivingDraftEdit {
@@ -103,6 +119,13 @@ impl ShareIntake {
         require(selected == account.context())?;
         self.check_time(proposal)?;
         if let Some(request) = proposal.fixed_request() {
+            if self.managed {
+                require(
+                    !network.state.hide_amounts
+                        && self.payer == Some(selected_payer(wallet, session, account)?),
+                )?;
+                self.expected_request(proposal)?;
+            }
             if let PayerRule::RestrictedPayer(payer) = request.request().body().payer_rule {
                 require(self.payer == Some(payer.contact_exchange_bytes()))?;
             }
@@ -111,10 +134,68 @@ impl ShareIntake {
     }
 
     fn check_time(&self, proposal: &VerifiedShareProposal) -> Result<()> {
+        let time = self.current_time()?;
+        proposal.ensure_current(time).map_err(refused)
+    }
+
+    fn current_time(&self) -> Result<u64> {
         let time = now()?;
         require(time >= self.clock_floor.get())?;
         self.clock_floor.set(time);
-        proposal.ensure_current(time).map_err(refused)
+        Ok(time)
+    }
+
+    fn expected_request(&self, proposal: &VerifiedShareProposal) -> Result<FixedRequestDraftInput> {
+        self.inspected_request
+            .get()
+            .filter(|expected| {
+                expected.envelope_digest == FixedRequestDraftInput::content_digest(proposal.bytes())
+            })
+            .ok_or(WalletError::Request)
+    }
+
+    /// Verify a complete v3 request against independently selected receiving
+    /// expectations and the protected payer. The returned data belongs to this
+    /// opening and must go through guarded publication or save.
+    pub fn inspect_fixed_request_envelope(
+        &self,
+        bytes: &[u8],
+        intended_recipient: ContactPublicKey,
+        delivery: &DeliveryContext,
+        destination: Id,
+    ) -> Result<VerifiedShareProposal> {
+        self.inspected_request.set(None);
+        require(delivery.purpose() == Purpose::Delivery && delivery.role() == 1)?;
+        let payer = self.payer.ok_or(WalletError::RecoveryGuarded)?;
+        let verified_at = self.current_time()?;
+        let proposal = verify_complete(
+            bytes,
+            &ShareExpectations {
+                recipient: intended_recipient,
+                delivery,
+                destination,
+                payer: ContactPublicKey::parse(payer).map_err(refused)?,
+            },
+            verified_at,
+        )
+        .map_err(|_| WalletError::Request)?;
+        let body = proposal
+            .fixed_request()
+            .ok_or(WalletError::Request)?
+            .request()
+            .body();
+        self.inspected_request.set(Some(FixedRequestDraftInput {
+            issuer: intended_recipient.contact_exchange_bytes(),
+            request_id: body.request_id,
+            content_id: body.content_id().map_err(refused)?,
+            destination,
+            delivery_generation: delivery.generation(),
+            payer,
+            envelope_digest: FixedRequestDraftInput::content_digest(bytes),
+            verified_at,
+            expires_at: body.expires_at,
+        }));
+        Ok(proposal)
     }
 
     /// A valid object for another independently selected context suggests only
@@ -210,7 +291,7 @@ impl NativeNetwork {
             terms.parent,
             terms.revision,
             &fields,
-            Some(input),
+            Some(VerifiedDraftInput::Receiving(input)),
         )?;
         Ok(PreparedReceivingDraftEdit {
             id: terms.id,
@@ -251,7 +332,7 @@ impl NativeNetwork {
             prepared.parent,
             prepared.receipt.operation,
             prepared.fields,
-            Some(prepared.input),
+            Some(VerifiedDraftInput::Receiving(prepared.input)),
             false,
             || {
                 permit_write()?;
@@ -282,6 +363,8 @@ impl NativeNetwork {
             generation: self.share_generation,
             clock_floor: Cell::new(now()?),
             payer: None,
+            managed: false,
+            inspected_request: Cell::new(None),
         })
     }
 
@@ -301,6 +384,156 @@ impl NativeNetwork {
         Ok(intake)
     }
 
+    /// Bind the already selected operational owner's protected payer. The
+    /// managed actor retains its exclusive financial-store lease.
+    pub fn begin_managed_share_intake(
+        &mut self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+    ) -> Result<ShareIntake> {
+        let mut intake = self.begin_share_intake(wallet, session, account)?;
+        require(!self.state.hide_amounts)?;
+        intake.payer = Some(selected_payer(wallet, session, account)?);
+        intake.managed = true;
+        Ok(intake)
+    }
+
+    /// Compare every v3 financial input against the same active protected
+    /// original payer. The actor separately validates its own request index.
+    pub fn check_fixed_request_payer(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        inputs: &[SignedInput<'_>],
+    ) -> Result<()> {
+        if let [SignedInput::FixedRequestEnvelope(input)] = inputs {
+            self.receiving_binding(wallet, session, account)?;
+            require(input.payer() == selected_payer(wallet, session, account)?)?;
+        }
+        Ok(())
+    }
+
+    fn share_draft_id(account: &AccountRoute) -> Result<Id> {
+        Ok(hash(
+            &[b"CEC-S10-DRAFT-v1\0".as_slice(), &account.digest()?].concat(),
+        ))
+    }
+
+    /// Record exact creation intent before any write to the working draft.
+    /// Changing to a different request uses the explicit guarded discard.
+    pub fn prepare_fixed_request_draft(
+        &self,
+        intake: &ShareIntake,
+        account: &AccountRoute,
+        proposal: &VerifiedShareProposal,
+        choice: ShareDraftChoice,
+        private_note: String,
+    ) -> Result<PreparedFixedRequestDraft> {
+        self.draft_scope(&intake.token, account)?;
+        require(
+            !self.state.hide_amounts
+                && self.share_generation == intake.generation
+                && account.digest()? == intake.account
+                && private_note.len() <= 4096,
+        )?;
+        let ShareDraftChoice::Create { revision } = choice else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        require(revision != [0; 32])?;
+        let expected = intake.expected_request(proposal)?;
+        let fields = fixed_request_fields(proposal, private_note)?;
+        if let Some(old) = self
+            .state
+            .drafts
+            .iter()
+            .find(|d| d.account.same_source(&account.identity))
+        {
+            require(old.account == account.identity)?;
+            let duplicate = old.fixed_request_input.is_some_and(|input| {
+                input.envelope_digest == expected.envelope_digest && input.payer == expected.payer
+            }) && old.fields.rows == fields.rows
+                && old.fields.memo == fields.memo
+                && old.fields.request_id == fields.request_id;
+            let (id, revision) = (old.id, old.revision);
+            return Ok(PreparedFixedRequestDraft {
+                expected,
+                outcome: if duplicate {
+                    ShareDraftOutcome::Duplicate { id, revision }
+                } else {
+                    ShareDraftOutcome::Existing { id, revision }
+                },
+                write: None,
+            });
+        }
+        let id = Self::share_draft_id(account)?;
+        let receipt = DraftMutation {
+            operation: revision,
+            source: account.digest()?,
+            intent: Self::draft_edit_intent(
+                account,
+                id,
+                None,
+                revision,
+                &fields,
+                Some(VerifiedDraftInput::FixedRequest(expected)),
+            )?,
+        };
+        Ok(PreparedFixedRequestDraft {
+            expected,
+            outcome: ShareDraftOutcome::Saved { id, revision },
+            write: Some((receipt, fields)),
+        })
+    }
+
+    /// Retain the original v3 envelope and independently verified expectations
+    /// inside the ordinary encrypted NetworkStore.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_fixed_request_draft(
+        &mut self,
+        intake: &ShareIntake,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        proposal: &VerifiedShareProposal,
+        prepared: PreparedFixedRequestDraft,
+        permit_write: impl FnOnce() -> Result<()>,
+    ) -> Result<ShareDraftOutcome> {
+        intake.check(self, wallet, session, account, proposal)?;
+        require(
+            !self.state.hide_amounts && intake.expected_request(proposal)? == prepared.expected,
+        )?;
+        let Some((receipt, fields)) = prepared.write else {
+            return self.publish(&intake.token, || prepared.outcome);
+        };
+        let ShareDraftOutcome::Saved { id, revision } = prepared.outcome else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        require(receipt.source == account.digest()? && receipt.operation == revision)?;
+        let replayed = self.edit_draft_inner(
+            &intake.token,
+            account,
+            id,
+            None,
+            revision,
+            fields,
+            Some(VerifiedDraftInput::FixedRequest(prepared.expected)),
+            false,
+            || {
+                permit_write()?;
+                intake
+                    .check_time(proposal)
+                    .map_err(|_| WalletError::ContactExpired)
+            },
+        )?;
+        if replayed {
+            Ok(ShareDraftOutcome::Duplicate { id, revision })
+        } else {
+            Ok(prepared.outcome)
+        }
+    }
+
     /// Explicitly save a signed fixed request as an unapproved draft. No
     /// financial original or duplicate guard is read, erased or rewritten.
     #[allow(clippy::too_many_arguments)]
@@ -313,19 +546,7 @@ impl NativeNetwork {
         proposal: &VerifiedShareProposal,
         choice: ShareDraftChoice,
     ) -> Result<ShareDraftOutcome> {
-        let request = proposal.fixed_request().ok_or(WalletError::Request)?;
-        let body = request.request().body();
-        let fields = DraftFields {
-            rows: vec![DraftRow {
-                input: proposal.bytes().to_vec(),
-                payment: request.payment_proposal(),
-            }],
-            memo: String::from_utf8(body.memo.clone()).map_err(refused)?,
-            private_note: String::new(),
-            request_id: Some(hex::encode(body.request_id)),
-            // Fee selection belongs to a later ordinary Send review.
-            fee: 0,
-        };
+        let fields = fixed_request_fields(proposal, String::new())?;
         self.save_share_fields(intake, wallet, session, account, proposal, choice, fields)
     }
 
@@ -409,7 +630,7 @@ impl NativeNetwork {
                     };
                     return self.publish(&intake.token, || outcome);
                 }
-                let id = hash(&[b"CEC-S10-DRAFT-v1\0".as_slice(), &account.digest()?].concat());
+                let id = Self::share_draft_id(account)?;
                 (id, None, revision)
             }
             ShareDraftChoice::Replace {
@@ -435,4 +656,29 @@ impl NativeNetwork {
             Ok(ShareDraftOutcome::Saved { id, revision })
         }
     }
+}
+
+fn selected_payer(wallet: &NativeWallet, session: &Session, account: &AccountRoute) -> Result<Id> {
+    wallet
+        .selected(session)?
+        .fixed_request_payer(account.context(), account.identity.owner)
+}
+
+fn fixed_request_fields(
+    proposal: &VerifiedShareProposal,
+    private_note: String,
+) -> Result<DraftFields> {
+    let request = proposal.fixed_request().ok_or(WalletError::Request)?;
+    let body = request.request().body();
+    Ok(DraftFields {
+        rows: vec![DraftRow {
+            input: proposal.bytes().to_vec(),
+            payment: request.payment_proposal(),
+        }],
+        memo: String::from_utf8(body.memo.clone()).map_err(refused)?,
+        private_note,
+        request_id: Some(hex::encode(body.request_id)),
+        // Fee selection belongs to a later ordinary Send review.
+        fee: 0,
+    })
 }

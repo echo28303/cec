@@ -1,7 +1,12 @@
 //! Verify one payment already released by the ordinary GUI. The sender is
 //! read from the stopped protected store. The S03 readback also uses passive
-//! reads of the recipient's independently authenticated owner.
+//! reads of the recipient's independently authenticated owner. S04 joins two
+//! independently authenticated request stores to that same accounting path.
 use super::*;
+use cec_crypto::{
+    pndr_contacts::ContactPublicKey,
+    pndr_nd1::{Context, Purpose},
+};
 use cec_nam::operation::AdmissionPolicy;
 use cec_wallet::{
     native_network::{
@@ -9,17 +14,19 @@ use cec_wallet::{
         NativeLogicalActivityKind,
     },
     native_session::NativeTrustInput,
+    native_share::{ShareExpectations, encode_complete_receiving, verify_complete},
     ordinary_balances::OrdinaryBalances,
     pndr_owner_runtime::{OwnerRuntimeConfig, OwnerRuntimeReport, ReleaseSettings},
     runtime_client::{ClientError, OriginalDeliveryEvidence},
     runtime_ipc::{RuntimeResponse, TypedRuntimeCommand},
-    s03_financial_fixture::GuiS02Accounting,
+    s03_financial_fixture::{GuiS02Accounting, GuiS04RecipientCorrelation},
 };
 
 #[derive(Clone, Copy)]
 enum GuiSelection {
     S02,
     S03,
+    S04,
 }
 
 fn selected_live_manifest(env: &SetupEnvironment<'_>) -> Value {
@@ -30,6 +37,7 @@ fn selected_manifest(env: &SetupEnvironment<'_>, selection: GuiSelection) -> Val
     let (env_prefix, file_prefix, schema) = match selection {
         GuiSelection::S02 => ("CEC_S02", "gui-s02-selection-", "cec-tauri-s02-live-v1"),
         GuiSelection::S03 => ("CEC_S03", "gui-s03-selection-", "cec-tauri-s03-live-r1-v1"),
+        GuiSelection::S04 => ("CEC_S04", "gui-s04-selection-", "cec-tauri-s04-live-r1-v1"),
     };
     assert_eq!(
         PathBuf::from(std::env::var_os(format!("{env_prefix}_FIXTURE_STAGE")).unwrap()),
@@ -433,8 +441,24 @@ pub(super) fn recipient_preflight(env: &SetupEnvironment<'_>) {
 /// Establish the ordinary recipient's baseline and independently exercise the
 /// receive-only role on the same isolated provider route before P can approve.
 pub(super) fn s03_recipient_preflight(env: &SetupEnvironment<'_>) {
+    ordinary_recipient_preflight(
+        env,
+        GuiSelection::S03,
+        "cec-wallet-gui-s03-recipient-provider-preflight-v1",
+    );
+}
+
+pub(super) fn s04_recipient_preflight(env: &SetupEnvironment<'_>) {
+    ordinary_recipient_preflight(
+        env,
+        GuiSelection::S04,
+        "cec-wallet-gui-s04-recipient-provider-preflight-v1",
+    );
+}
+
+fn ordinary_recipient_preflight(env: &SetupEnvironment<'_>, selection: GuiSelection, schema: &str) {
     let started = Instant::now();
-    let manifest = selected_manifest(env, GuiSelection::S03);
+    let manifest = selected_manifest(env, selection);
     let enrollment: Value = load("receiving-evidence.json");
     let before: Value = load("validator-before.json");
     assert_eq!(monetary_counts(&env.genesis), before);
@@ -445,7 +469,7 @@ pub(super) fn s03_recipient_preflight(env: &SetupEnvironment<'_>) {
     println!(
         "{}",
         json!({
-            "schema": "cec-wallet-gui-s03-recipient-provider-preflight-v1",
+            "schema": schema,
             "passed": true,
             "contact_root": enrollment["contact_root"],
             "bundle_id": enrollment["bundle_id"],
@@ -690,6 +714,7 @@ fn s03_recipient_evidence(
     env: &SetupEnvironment<'_>,
     manifest: &Value,
     settlement: RecipientSettlement<'_>,
+    creations: Option<[[u8; 16]; 2]>,
 ) -> Value {
     let (owner, client, deadline) =
         open_managed_role(env, manifest, Role::Recipient, false, Some(settlement.root));
@@ -766,7 +791,7 @@ fn s03_recipient_evidence(
     assert_eq!(witness.private_scan_height, after.cut.private_scan_height);
     assert!(witness.spendable());
 
-    let retained = recipient_command_inventory(&owner, &client);
+    let retained = recipient_command_inventory(&owner, &client, creations);
     let joined = close_passive_recipient(owner, client);
     assert_eq!(joined.network_jobs_started, 0);
 
@@ -813,7 +838,7 @@ fn s03_recipient_evidence(
         commitment
     );
 
-    json!({
+    let mut report = json!({
         "process": std::process::id(),
         "activity": activity,
         "output_index": index,
@@ -829,14 +854,29 @@ fn s03_recipient_evidence(
         "retained_commands": retained,
         "financial_dispatch_counts": [0, 0],
         "stop_report": joined,
-    })
+    });
+    if creations.is_some() {
+        report["position"] = json!(
+            committed
+                .first_position()
+                .checked_add(u64::from(index))
+                .unwrap()
+        );
+    }
+    report
 }
 
-fn recipient_command_inventory(owner: &Owner, client: &RuntimeClient) -> Value {
+fn recipient_command_inventory(
+    owner: &Owner,
+    client: &RuntimeClient,
+    creations: Option<[[u8; 16]; 2]>,
+) -> Value {
     let state = owner.request.directory.join("runtime-client");
     let mut syncs = 0;
     let mut discoveries = 0;
     let mut contact_acceptances = 0;
+    let mut request_creations = Vec::new();
+    let mut request_exports = 0;
     for entry in fs::read_dir(&state).unwrap() {
         let path = entry.unwrap().path();
         if !path
@@ -859,16 +899,37 @@ fn recipient_command_inventory(owner: &Owner, client: &RuntimeClient) -> Value {
             TypedRuntimeCommand::ContactPayment {
                 operation: WalletCommand::AcceptContact { .. },
             } => contact_acceptances += 1,
+            TypedRuntimeCommand::ContactPayment {
+                operation: WalletCommand::CreateFixedRequest { command_id, .. },
+            } if creations.is_some() => request_creations.push(creation_id(command_id)),
+            TypedRuntimeCommand::ContactPayment {
+                operation: WalletCommand::ExportFixedRequest { command_id },
+            } if creations.is_some_and(|ids| ids.contains(&creation_id(command_id))) => {
+                request_exports += 1;
+            }
             _ => panic!("unexpected protected request retained by the disposable recipient"),
         }
     }
     assert!(syncs >= 1 && discoveries >= 1);
-    json!({
+    let mut report = json!({
         "sync_requests": syncs,
         "discover_requests": discoveries,
         "contact_acceptance_requests": contact_acceptances,
         "financial_requests": 0,
-    })
+    });
+    if let Some(mut expected) = creations {
+        expected.sort_unstable();
+        request_creations.sort_unstable();
+        assert_eq!(request_creations, expected);
+        report["fixed_request_creation_commands"] = json!(
+            request_creations
+                .into_iter()
+                .map(hex::encode)
+                .collect::<Vec<_>>()
+        );
+        report["fixed_request_export_commands"] = json!(request_exports);
+    }
+    report
 }
 
 fn recipient_evidence(
@@ -965,11 +1026,45 @@ pub(super) fn run(
         request_sha256,
         GuiSelection::S02,
         include_recipient,
+        None,
     );
 }
 
 pub(super) fn s03_accounting(env: &SetupEnvironment<'_>, original: &str, request_sha256: &str) {
-    run_selected(env, original, request_sha256, GuiSelection::S03, true);
+    run_selected(env, original, request_sha256, GuiSelection::S03, true, None);
+}
+
+struct S04RequestInputs<'a> {
+    creations: [[u8; 16]; 2],
+    share: &'a Path,
+}
+
+fn creation_id(text: &str) -> [u8; 16] {
+    let id: [u8; 16] = hex::decode(text).unwrap().try_into().unwrap();
+    assert_eq!(hex::encode(id), text);
+    assert_ne!(id, [0; 16]);
+    id
+}
+
+pub(super) fn s04_accounting(
+    env: &SetupEnvironment<'_>,
+    original: &str,
+    request_sha256: &str,
+    creation: &str,
+    other_creation: &str,
+    share: &Path,
+) {
+    run_selected(
+        env,
+        original,
+        request_sha256,
+        GuiSelection::S04,
+        true,
+        Some(S04RequestInputs {
+            creations: [creation_id(creation), creation_id(other_creation)],
+            share,
+        }),
+    );
 }
 
 fn run_selected(
@@ -978,6 +1073,7 @@ fn run_selected(
     request_sha256: &str,
     selection: GuiSelection,
     include_recipient: bool,
+    s04: Option<S04RequestInputs<'_>>,
 ) {
     let started = Instant::now();
     let id: [u8; 16] = hex::decode(original).unwrap().try_into().unwrap();
@@ -990,6 +1086,27 @@ fn run_selected(
     check_owner_files(&manifest, "p");
     let before_counts: Value = load("validator-before.json");
     let sender = open_retained_owner(env);
+    let payer_contact = s04.as_ref().map(|_| {
+        let receiving = sender
+            .wallet
+            .acquire_receiving(&sender.session, &sender.network, &sender.account)
+            .unwrap();
+        let payer = receiving
+            .publish(
+                &sender.network,
+                &sender.wallet,
+                &sender.session,
+                &sender.account,
+                |view, _| ContactPublicKey::parse(view.contact_root).unwrap(),
+            )
+            .unwrap();
+        let config: OwnerRuntimeConfig = load("p-runtime.json");
+        assert_eq!(
+            config.own_contact_root_hex,
+            hex::encode(payer.contact_exchange_bytes())
+        );
+        payer
+    });
     let state = sender.request.directory.join("runtime-client");
     let client = Arc::new(
         sender
@@ -1044,6 +1161,40 @@ fn run_selected(
         route.delivery_evidence().unwrap(),
         OriginalDeliveryEvidence::AttemptReceipt
     );
+    let sender_effects = s04.as_ref().map(|_| {
+        let mut deliveries = Vec::new();
+        for entry in fs::read_dir(&state).unwrap() {
+            let path = entry.unwrap().path();
+            if !path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .ends_with(".request.json")
+            {
+                continue;
+            }
+            let retained = client.load_retained_file(&path).unwrap();
+            let financial = matches!(
+                retained.command(),
+                TypedRuntimeCommand::ContactPayment {
+                    operation: WalletCommand::Confirm { .. }
+                        | WalletCommand::Reserve { .. }
+                        | WalletCommand::Contribute { .. },
+                }
+            );
+            let id = retained.local_request_id();
+            if financial && state.join(format!("{id}.delivery.lock")).exists() {
+                deliveries.push(id.to_owned());
+            }
+        }
+        assert_eq!(deliveries, [original]);
+        json!({
+            "retained_financial_delivery_locks": deliveries.len(),
+            "retained_proof_dispatch_records": 1,
+            "verifier_financial_dispatch_counts": [0, 0],
+        })
+    });
     let durable = json!({
         "protected_request_sha256": hex::encode(sha(&client.request_file(&retained).unwrap())),
         "protected_receipt_sha256": hex::encode(sha(&client.receipt_file(&retained).unwrap())),
@@ -1056,6 +1207,7 @@ fn run_selected(
         .unwrap();
     assert_eq!(stored.fees.original_request_sha256_hex, request_sha256);
     assert_eq!(stored.fees.approved_fee, quote.fee);
+    assert_eq!(stored.fixed_request.is_some(), s04.is_some());
     let before: OrdinaryBalances = load("sender-before.json");
     let signed = signed_accounting(env, &stored, &before, leg.payment.amount, quote.fee);
     assert_eq!(client.financial_dispatch_counts(), (0, 0));
@@ -1069,6 +1221,7 @@ fn run_selected(
         .iter()
         .map(|output| output.commitment)
         .collect();
+    let issuer_enrollment = recipient;
     let recipient = include_recipient.then(|| {
         let settlement = RecipientSettlement {
             root: &leg.payment.root_hex,
@@ -1087,8 +1240,45 @@ fn run_selected(
         };
         match selection {
             GuiSelection::S02 => recipient_evidence(env, &manifest, settlement),
-            GuiSelection::S03 => s03_recipient_evidence(env, &manifest, settlement),
+            GuiSelection::S03 | GuiSelection::S04 => s03_recipient_evidence(
+                env,
+                &manifest,
+                settlement,
+                s04.as_ref().map(|input| input.creations),
+            ),
         }
+    });
+    let fixed_request = s04.map(|input| {
+        let payer = payer_contact.unwrap();
+        let recipient = recipient.as_ref().unwrap();
+        let commitment = cec_api::id(recipient["matched_commitment"].as_str().unwrap()).unwrap();
+        let correlation = s04_correlation(env, &manifest, input.creations, commitment);
+        assert_eq!(correlation.candidate, stored.candidate);
+        assert_eq!(
+            correlation.accepted_height,
+            stored.fees.collected.as_ref().unwrap().checkpoint.height
+        );
+        assert_eq!(correlation.output_index, 0);
+        assert_eq!(recipient["output_index"], correlation.output_index);
+        assert_eq!(recipient["position"], correlation.position);
+        assert!(stored.fixed_request.as_ref() == Some(&correlation.issued));
+        let managed: OrdinaryBalances =
+            serde_json::from_value(recipient["ordinary_balances"].clone()).unwrap();
+        assert_eq!(correlation.balances.cut, managed.cut);
+        assert_eq!(correlation.balances.wallet_id, managed.wallet_id);
+        assert_eq!(correlation.balances.assets, managed.assets);
+        assert_eq!(correlation.balances.coverage, managed.coverage);
+        assert_eq!(
+            quote.request_id.as_deref(),
+            Some(hex::encode(correlation.issued.request_id).as_str())
+        );
+        let share = verify_issuer_share(env, &issuer_enrollment, &correlation, payer, input.share);
+        json!({
+            "creation_commands": input.creations.map(hex::encode),
+            "correlation": correlation,
+            "share": share,
+            "payer_contact_root": hex::encode(payer.contact_exchange_bytes()),
+        })
     });
     let after_counts = include_recipient.then(|| monetary_counts(&env.genesis));
     let admissions = after_counts.as_ref().map(|after| {
@@ -1107,10 +1297,11 @@ fn run_selected(
         assert_eq!(admissions, 1);
         admissions
     });
-    let result = json!({
+    let mut result = json!({
         "schema": match selection {
             GuiSelection::S02 => "cec-wallet-gui-s02-accounting-v1",
             GuiSelection::S03 => "cec-wallet-gui-s03-accounting-v1",
+            GuiSelection::S04 => "cec-wallet-gui-s04-accounting-v1",
         },
         "original_id":original, "request_sha256":request_sha256,
         "quote_id":quote.quote_id, "quote_valid_until":quote.valid_until,
@@ -1125,7 +1316,141 @@ fn run_selected(
         "ordinary_admission_delta":admissions,
         "helper_elapsed_seconds":started.elapsed().as_secs_f64(),
     });
+    if let Some(facts) = fixed_request {
+        result["fixed_request"] = facts;
+        result["sender_effects"] = sender_effects.unwrap();
+    }
     println!("{result}");
+}
+
+fn s04_correlation(
+    env: &SetupEnvironment<'_>,
+    manifest: &Value,
+    creations: [[u8; 16]; 2],
+    commitment: Id,
+) -> GuiS04RecipientCorrelation {
+    check_owner_files(manifest, Role::Recipient.name());
+    let recipient = open_retained_role(env, Role::Recipient);
+    assert!(!recipient.request.directory.join("actor.sock").exists());
+    let result = recipient
+        .wallet
+        .fixture_gui_s04_recipient_correlation(
+            &recipient.session,
+            env,
+            creations[0],
+            creations[1],
+            commitment,
+        )
+        .unwrap();
+    assert!(recipient.wallet.close().unwrap().is_none());
+    result
+}
+
+fn verify_issuer_share(
+    env: &SetupEnvironment<'_>,
+    enrollment: &Value,
+    correlation: &GuiS04RecipientCorrelation,
+    payer: ContactPublicKey,
+    path: &Path,
+) -> Value {
+    assert!(path.starts_with(root()));
+    let clipboard = fs::read_to_string(path).unwrap();
+    assert!(clipboard.len() <= 2 * cec_wallet::native_share::MAX_COMPLETE_BYTES);
+    let bytes = hex::decode(&clipboard).unwrap();
+    assert_eq!(hex::encode(&bytes), clipboard);
+    let issuer =
+        ContactPublicKey::parse(cec_api::id(enrollment["contact_root"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let context = AccountContext::from_setup(env);
+    let delivery = Context::new(
+        context.network,
+        context.configuration,
+        context.profile,
+        context.genesis,
+        Purpose::Delivery,
+        1,
+        enrollment["delivery_generation"].as_u64().unwrap(),
+    )
+    .unwrap();
+    let expected = ShareExpectations {
+        recipient: issuer,
+        delivery: &delivery,
+        destination: cec_api::id(enrollment["destination"].as_str().unwrap()).unwrap(),
+        payer,
+    };
+    // The protected issuance time permits a readback of the exact historical
+    // package even if the offer is no longer current during accounting.
+    let checked = verify_complete(&bytes, &expected, correlation.issued.issued_at).unwrap();
+    let request = checked.fixed_request().unwrap().request();
+    let body = request.body();
+    let receiving = checked.receiving();
+    assert_eq!(body.request_id, correlation.issued.request_id);
+    assert_eq!(body.content_id().unwrap(), correlation.issued.content_id);
+    assert_eq!(
+        body.requester.contact_exchange_bytes(),
+        correlation.issued.issuer
+    );
+    assert_eq!(body.amount, correlation.issued.amount);
+    assert_eq!(
+        <Id>::from(Sha256::digest(request.encode().unwrap().as_slice())),
+        correlation.issued.signed_sha256
+    );
+    assert_eq!(hex::encode(receiving.bundle_id()), enrollment["bundle_id"]);
+    assert_eq!(
+        hex::encode(receiving.policy_commitment()),
+        enrollment["policy_commitment"]
+    );
+    assert_eq!(receiving.generation(), enrollment["policy_generation"]);
+    assert_eq!(
+        hex::encode(Sha256::digest(
+            encode_complete_receiving(receiving.export()).unwrap()
+        )),
+        enrollment["package_sha256"]
+    );
+    json!({
+        "exact_complete_package_sha256": hex::encode(Sha256::digest(bytes)),
+        "exact_signed_request_sha256": hex::encode(correlation.issued.signed_sha256),
+        "clipboard_sha256": hex::encode(Sha256::digest(clipboard.as_bytes())),
+        "independent_package_verification_at_issued_time": correlation.issued.issued_at,
+    })
+}
+
+/// Run in a distinct process after the first accounting job has joined. This
+/// phase opens only Q custody and keeps its recipient actor stopped.
+pub(super) fn s04_recipient_cold(env: &SetupEnvironment<'_>, report: &Path, sha256: &str) {
+    let started = Instant::now();
+    let manifest = selected_manifest(env, GuiSelection::S04);
+    assert!(report.starts_with(root()));
+    assert_eq!(hex::encode(sha(report)), sha256);
+    let prior: Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(prior["schema"], "cec-wallet-gui-s04-accounting-v1");
+    assert_ne!(prior["recipient"]["process"], std::process::id());
+    assert_eq!(prior["selected_funding_deadline"], manifest["funded_until"]);
+    let evidence = &prior["fixed_request"];
+    let [issued, other] = evidence["creation_commands"].as_array().unwrap().as_slice() else {
+        panic!("expected two retained issuer originals");
+    };
+    let creations = [
+        creation_id(issued.as_str().unwrap()),
+        creation_id(other.as_str().unwrap()),
+    ];
+    let previously_verified: GuiS04RecipientCorrelation =
+        serde_json::from_value(evidence["correlation"].clone()).unwrap();
+    let result = s04_correlation(env, &manifest, creations, previously_verified.commitment);
+    assert!(result == previously_verified);
+    println!(
+        "{}",
+        json!({
+            "schema":"cec-wallet-gui-s04-recipient-cold-v1",
+            "process":std::process::id(),
+            "accounting_report_sha256":sha256,
+            "creation_commands":evidence["creation_commands"],
+            "correlation":result,
+            "same_receipt_and_balance_cut":true,
+            "runtime_started":false,
+            "elapsed_seconds":started.elapsed().as_secs_f64(),
+        })
+    );
 }
 
 /// Authenticate the attempted original and the stopped actor store without

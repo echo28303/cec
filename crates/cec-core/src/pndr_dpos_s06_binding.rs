@@ -37,15 +37,54 @@ pub const GUI_S02_R3_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S02_R3_ROOT;
 pub const GUI_S02_R3_BINDING_SCHEMA: &str = "cec-wallet-gui-s02-direct-r3-binding-v1";
 pub const GUI_S03_R1_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S03_R1_ROOT;
 pub const GUI_S03_R1_BINDING_SCHEMA: &str = "cec-wallet-gui-s03-incoming-r1-binding-v1";
-pub const GUI_PAYMENT_BINDINGS: [(&str, &str); 4] = [
+pub const GUI_S04_R1_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S04_R1_ROOT;
+pub const GUI_S04_R1_BINDING_SCHEMA: &str = "cec-wallet-gui-s04-requests-r1-binding-v1";
+pub const GUI_S04_SERVICE_SECONDS: u64 = 3_600;
+pub const GUI_S04_REQUEST_ABI: &str = "pndr-fixed-request-stdio-v1";
+pub const GUI_PAYMENT_BINDINGS: [(&str, &str); 5] = [
     (GUI_S02_ROOT, GUI_S02_BINDING_SCHEMA),
     (GUI_S02_R2_ROOT, GUI_S02_R2_BINDING_SCHEMA),
     (GUI_S02_R3_ROOT, GUI_S02_R3_BINDING_SCHEMA),
     (GUI_S03_R1_ROOT, GUI_S03_R1_BINDING_SCHEMA),
+    (GUI_S04_R1_ROOT, GUI_S04_R1_BINDING_SCHEMA),
 ];
 
-fn gui_s03_runtime_roles() -> Value {
+fn gui_runtime_roles() -> Value {
     serde_json::json!({"p": "ordinary", "q": "ordinary", "r": "receive_only"})
+}
+
+pub fn gui_runtime_role_root(schema: &Value) -> Option<&'static std::path::Path> {
+    Some(std::path::Path::new(match schema.as_str()? {
+        GUI_S03_R1_BINDING_SCHEMA => GUI_S03_R1_ROOT,
+        GUI_S04_R1_BINDING_SCHEMA => GUI_S04_R1_ROOT,
+        _ => return None,
+    }))
+}
+
+fn gui_s04_signer(value: &Value) -> Result<Worker> {
+    let signer = value.as_object().ok_or(Error::InvalidAuthorization)?;
+    let worker = signer.get("worker").and_then(Value::as_object)
+        .ok_or(Error::InvalidAuthorization)?;
+    if signer.len() != 3
+        || value["role"] != "q"
+        || value["service_seconds"] != GUI_S04_SERVICE_SECONDS
+        || worker.len() != 3
+        || value["worker"]["abi"] != GUI_S04_REQUEST_ABI
+    {
+        return Err(Error::InvalidAuthorization);
+    }
+    Ok(Worker {
+        path: pndr_p6_binding::path(&value["worker"]["path"])?,
+        sha256: pndr_p6_binding::id(&value["worker"]["sha256_hex"])?,
+    })
+}
+
+/// Select the sole portable request signer from an authenticated S04 binding.
+pub fn gui_s04_request_signer(binding: &Value) -> Result<Worker> {
+    if binding["schema_version"] != GUI_S04_R1_BINDING_SCHEMA {
+        return Err(Error::InvalidAuthorization);
+    }
+    gui_s04_signer(&binding["request_signer"])
 }
 
 pub fn lifecycle_binding_schema(root: &std::path::Path) -> Option<&'static str> {
@@ -234,10 +273,14 @@ pub fn verify(value: &Value) -> Result<Binding> {
             })
             .find(|allowed| restored == serde_json::json!(std::path::Path::new(allowed).join("restored/bob")))
             .ok_or(Error::InvalidAuthorization)?;
-        if selected_root == GUI_S03_R1_ROOT
-            && fields.remove("runtime_roles") != Some(gui_s03_runtime_roles())
+        if gui_runtime_role_root(&value["schema_version"]).is_some()
+            && fields.remove("runtime_roles") != Some(gui_runtime_roles())
         {
             return Err(Error::InvalidAuthorization);
+        }
+        if selected_root == GUI_S04_R1_ROOT {
+            let signer = fields.remove("request_signer").ok_or(Error::InvalidAuthorization)?;
+            gui_s04_signer(&signer)?;
         }
         let root = std::path::Path::new(selected_root);
         let owners = fields
@@ -356,13 +399,27 @@ mod tests {
             for (index, role) in ["p", "q", "r"].into_iter().enumerate() {
                 selected["owners"][index]["owner_root"] = json!(format!("{root}/custody/{role}/account"));
             }
-            if schema == GUI_S03_R1_BINDING_SCHEMA {
+            if gui_runtime_role_root(&selected["schema_version"]).is_some() {
                 assert!(verify(&selected).is_err());
-                selected["runtime_roles"] = gui_s03_runtime_roles();
+                selected["runtime_roles"] = gui_runtime_roles();
                 for (role, mode) in [("p", "receive_only"), ("q", "receive_only"), ("r", "ordinary")] {
                     let mut wrong_role = selected.clone();
                     wrong_role["runtime_roles"][role] = json!(mode);
                     assert!(verify(&wrong_role).is_err());
+                }
+            }
+            if schema == GUI_S04_R1_BINDING_SCHEMA {
+                assert!(verify(&selected).is_err());
+                selected["request_signer"] = json!({
+                    "role":"q", "service_seconds":GUI_S04_SERVICE_SECONDS,
+                    "worker":{"path":"/immutable/request","sha256_hex":hex::encode([41;32]),
+                              "abi":GUI_S04_REQUEST_ABI}
+                });
+                assert!(gui_s04_request_signer(&selected).is_ok());
+                for (name, value) in [("role", json!("p")), ("service_seconds", json!(3601))] {
+                    let mut wrong_signer = selected.clone();
+                    wrong_signer["request_signer"][name] = value;
+                    assert!(verify(&wrong_signer).is_err());
                 }
             }
             assert!(verify(&selected).is_ok());

@@ -1849,6 +1849,29 @@ pub(super) fn run(workers: &Workers) {
         }
     }
     let setup: Value = serde_json::from_slice(&fs::read(&selection).unwrap()).unwrap();
+    if fixture() == Fixture::GuiS04R1 {
+        match phase.as_slice() {
+            [flag, name] if flag == "--phase" && name == "gui-s04-setup" => {
+                return gui_s02_setup::run(&env, workers, &authorization);
+            }
+            [flag, name] if flag == "--phase" && name == "gui-s04-recipient-preflight" => {
+                return gui_s02_accounting::s04_recipient_preflight(&env);
+            }
+            [flag, name, original, request_sha256, creation, other_creation, share_path]
+                if flag == "--phase" && name == "gui-s04-accounting" =>
+            {
+                return gui_s02_accounting::s04_accounting(
+                    &env, original, request_sha256, creation, other_creation, Path::new(share_path),
+                );
+            }
+            [flag, name, evidence, sha256]
+                if flag == "--phase" && name == "gui-s04-recipient-cold" =>
+            {
+                return gui_s02_accounting::s04_recipient_cold(&env, Path::new(evidence), sha256);
+            }
+            _ => panic!("expected an S04 setup, recipient preflight or accounting phase"),
+        }
+    }
     if fixture() == Fixture::GuiS03R1 {
         match phase.as_slice() {
             [flag, name] if flag == "--phase" && name == "gui-s03-setup" => {

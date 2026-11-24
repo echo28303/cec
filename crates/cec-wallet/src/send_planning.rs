@@ -487,18 +487,23 @@ pub(crate) fn plan_send_with_estimator(
         .request_id
         .as_ref()
         .map(|id| {
-            contact
-                .check_request(
-                    wallet,
-                    id,
-                    &recipient,
-                    asset,
-                    request.leg.amount,
-                    &request.memo,
-                    now,
-                )?
-                .terms()
-                .map(|terms| terms.expires_at)
+            let fixed = contact.check_request(
+                wallet,
+                id,
+                &recipient,
+                asset,
+                request.leg.amount,
+                &request.memo,
+                now,
+            )?;
+            if wallet
+                .store
+                .pndr_workflow_payment_original(&fixed)?
+                .is_some()
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            fixed.terms().map(|terms| terms.expires_at)
         })
         .transpose()?;
     // Absence is established by the actual protected contact index. Corrupt,

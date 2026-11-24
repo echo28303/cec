@@ -24,13 +24,14 @@ use std::{
 
 #[cfg(test)]
 #[path = "native_network_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[path = "native_share_intake.rs"]
 mod share_intake;
+pub use input::FixedRequestDraftInput;
 pub use share_intake::{
-    PreparedReceivingDraftEdit, ReceivingDraftEdit, ShareDraftChoice, ShareDraftOutcome,
-    ShareIntake,
+    PreparedFixedRequestDraft, PreparedReceivingDraftEdit, ReceivingDraftEdit, ShareDraftChoice,
+    ShareDraftOutcome, ShareIntake,
 };
 
 #[path = "native_batch_editor.rs"]
@@ -323,6 +324,8 @@ struct Draft {
     repeat_payment: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     receiving_input: Option<ReceivingDraftInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixed_request_input: Option<FixedRequestDraftInput>,
 }
 
 /// Independently checked receiving terms retained with the unchanged signed
@@ -337,13 +340,30 @@ pub struct ReceivingDraftInput {
 #[derive(Clone, Copy)]
 pub enum DraftFormat {
     VerifiedReceiving(ReceivingDraftInput),
+    VerifiedFixedRequest(FixedRequestDraftInput),
     ExternalApp,
     Repeat,
     Request,
     Batch,
     Other,
 }
+
+#[derive(Clone, Copy)]
+enum VerifiedDraftInput {
+    Receiving(ReceivingDraftInput),
+    FixedRequest(FixedRequestDraftInput),
+}
+
 impl Draft {
+    fn verified_input(&self) -> Option<VerifiedDraftInput> {
+        self.receiving_input
+            .map(VerifiedDraftInput::Receiving)
+            .or_else(|| {
+                self.fixed_request_input
+                    .map(VerifiedDraftInput::FixedRequest)
+            })
+    }
+
     fn selected_fee(&self) -> Option<u64> {
         self.batch.map_or_else(
             // Old zero-fee DATA did not distinguish an explicit zero from
@@ -442,6 +462,28 @@ impl State {
                             && d.fields.fee == 0
                             && matches!(d.fields.rows.as_slice(), [row] if row.payment.valid())
                     })
+                    && d.fixed_request_input.is_none_or(|input| {
+                        let request_id = hex::encode(input.request_id);
+                        input.issuer != [0; 32]
+                            && input.request_id != [0; 32]
+                            && input.content_id != [0; 32]
+                            && input.payer != [0; 32]
+                            && input.destination != [0; 32]
+                            && input.delivery_generation != 0
+                            && input.verified_at != 0
+                            && input.current(input.verified_at)
+                            && d.receiving_input.is_none()
+                            && !d.repeat_payment
+                            && d.batch.is_none()
+                            && d.fields.request_id.as_deref() == Some(request_id.as_str())
+                            && d.fields.fee == 0
+                            && matches!(d.fields.rows.as_slice(), [row]
+                                if row.payment.valid()
+                                    && row.payment.root_hex == hex::encode(input.issuer)
+                                    && row.input.len() <= crate::native_share::MAX_COMPLETE_BYTES
+                                    && input.envelope_digest
+                                        == FixedRequestDraftInput::content_digest(&row.input))
+                    })
                     && encode(&d.fields)?.len() <= MAX_DRAFT_BYTES
                     && match d.batch {
                         None => d.fields.rows.len() <= input::MAX_INPUT_ROWS,
@@ -530,6 +572,44 @@ impl DraftView {
             )?,
         ))
     }
+
+    /// Borrow the complete original from a protected v3 request draft. Legacy
+    /// request drafts lack the independently captured payer and cannot use it.
+    pub fn signed_fixed_request_input(&self, account: &AccountRoute) -> Result<SignedInput<'_>> {
+        let (DraftFormat::VerifiedFixedRequest(expected), [row]) =
+            (self.format, self.fields.rows.as_slice())
+        else {
+            return Err(WalletError::Request);
+        };
+        require(self.app_source.is_none())?;
+        Ok(SignedInput::FixedRequestEnvelope(
+            input::FixedRequestEnvelopeInput::new(
+                &row.input,
+                &row.payment.root_hex,
+                account.context(),
+                expected,
+            )?,
+        ))
+    }
+
+    /// Authenticate the saved terms at their original verification time.
+    /// Any payment use must independently check freshness at the current time.
+    pub fn verify_retained_fixed_request(
+        &self,
+        account: &AccountRoute,
+    ) -> Result<crate::native_share::VerifiedShareProposal> {
+        let DraftFormat::VerifiedFixedRequest(expected) = self.format else {
+            return Err(WalletError::Request);
+        };
+        let input = self.signed_fixed_request_input(account)?;
+        let proposal = input.verify_fixed_request_envelope(expected.verified_at)?;
+        require(input.matches_payment(
+            &self.fields.rows[0].payment,
+            self.fields.request_id.as_deref(),
+            &self.fields.memo,
+        ))?;
+        Ok(proposal)
+    }
 }
 
 /// Opaque native receipt identity for a local unapproved draft mutation.
@@ -550,11 +630,12 @@ impl DraftMutation {
 enum OpenOriginal<'a> {
     Required(Id),
     Draft(DraftMutation),
-    InterruptedReceivingDraft {
+    InterruptedVerifiedDraft {
         wallet: &'a NativeWallet,
         session: &'a Session,
         account: &'a AccountRoute,
         expected_network: Id,
+        payer: Option<Id>,
     },
 }
 pub struct BatchPreparation {
@@ -699,7 +780,7 @@ impl NativeNetwork {
         .map(|(network, _)| network)
     }
 
-    /// Recover an admitted receiving-draft write interrupted after its
+    /// Recover an admitted verified-draft write interrupted after its
     /// authenticated candidate was recorded. Requires a freshly selected
     /// operational account and the independently intended installed network.
     /// Refuses unrelated pending operations and never creates a new intent.
@@ -715,7 +796,7 @@ impl NativeNetwork {
         expected_network: Id,
     ) -> Result<(Self, Option<DraftMutation>)> {
         account.check_wallet(wallet, session)?;
-        wallet.selected(session)?;
+        let selected = wallet.selected(session)?;
         require(
             account.identity.custody == vault
                 && account.key.root() == directory
@@ -735,11 +816,14 @@ impl NativeNetwork {
             &mut custody,
             current,
             configuration,
-            Some(OpenOriginal::InterruptedReceivingDraft {
+            Some(OpenOriginal::InterruptedVerifiedDraft {
                 wallet,
                 session,
                 account,
                 expected_network,
+                payer: selected
+                    .fixed_request_payer(account.context(), account.identity.owner)
+                    .ok(),
             }),
         )
     }
@@ -752,16 +836,17 @@ impl NativeNetwork {
         let initial = Self::initial_state(&configuration);
         let store = custody.open_network_view(current, &encode(&initial)?)?;
         let (snapshot, recovered) = match original {
-            Some(OpenOriginal::InterruptedReceivingDraft {
+            Some(OpenOriginal::InterruptedVerifiedDraft {
                 wallet,
                 session,
                 account,
                 expected_network,
+                payer,
             }) => wallet
                 .authority
                 .publish_session(session, || {
                     account.check()?;
-                    store.reconcile_receiving_draft(account, expected_network)
+                    store.reconcile_verified_draft(account, expected_network, payer)
                 })
                 .map_err(refused)??,
             Some(OpenOriginal::Required(id)) => {
@@ -799,13 +884,14 @@ impl NativeNetwork {
         Ok((network, recovered))
     }
 
-    pub(crate) fn recognize_receiving_draft_candidate(
+    pub(crate) fn recognize_verified_draft_candidate(
         selected: &[u8],
         candidate: &[u8],
         account: &AccountRoute,
         expected_network: Id,
         operation: Id,
         intent: Id,
+        payer: Option<Id>,
     ) -> Result<DraftMutation> {
         let mut before: State = serde_json::from_slice(selected).map_err(refused)?;
         let mut after: State = serde_json::from_slice(candidate).map_err(refused)?;
@@ -833,16 +919,26 @@ impl NativeNetwork {
             return Err(uncertain());
         }
         let exact = if let Some((index, next)) = new {
-            let expected = match &old {
-                None => index == before.drafts.len() && next.parent.is_none(),
-                Some((old_index, old)) => {
+            let next_input = next.verified_input().ok_or_else(uncertain)?;
+            let expected = match (&old, next_input) {
+                (None, VerifiedDraftInput::Receiving(_)) => {
+                    index == before.drafts.len() && next.parent.is_none()
+                }
+                (None, VerifiedDraftInput::FixedRequest(_)) => {
+                    Self::authenticate_retained_request(&next, account, payer)?;
+                    index == before.drafts.len()
+                        && next.parent.is_none()
+                        && next.id == Self::share_draft_id(account)?
+                }
+                (Some((old_index, old)), VerifiedDraftInput::Receiving(_)) => {
                     old.receiving_input.is_some()
                         && *old_index == index
                         && old.id == next.id
                         && next.parent == Some(old.revision)
                 }
+                (Some(_), VerifiedDraftInput::FixedRequest(_)) => false,
             };
-            if !expected || next.revision != operation || next.receiving_input.is_none() {
+            if !expected || next.revision != operation {
                 return Err(uncertain());
             }
             Self::draft_edit_intent(
@@ -851,11 +947,14 @@ impl NativeNetwork {
                 next.parent,
                 next.revision,
                 &next.fields,
-                next.receiving_input,
+                Some(next_input),
             )?
         } else if let Some((_, old)) = old {
-            if old.receiving_input.is_none() {
+            if old.verified_input().is_none() {
                 return Err(uncertain());
+            }
+            if old.fixed_request_input.is_some() {
+                Self::authenticate_retained_request(&old, account, payer)?;
             }
             Self::draft_discard_intent(account, old.id, old.revision)?
         } else {
@@ -869,6 +968,33 @@ impl NativeNetwork {
             source: account.digest()?,
             intent,
         })
+    }
+
+    fn authenticate_retained_request(
+        draft: &Draft,
+        account: &AccountRoute,
+        payer: Option<Id>,
+    ) -> Result<()> {
+        let (Some(expected), [row]) = (draft.fixed_request_input, draft.fields.rows.as_slice())
+        else {
+            return Err(WalletError::PersistenceUncertain);
+        };
+        let input = SignedInput::FixedRequestEnvelope(input::FixedRequestEnvelopeInput::new(
+            &row.input,
+            &row.payment.root_hex,
+            account.context(),
+            expected,
+        )?);
+        require(
+            payer == Some(expected.payer)
+                && input.matches_payment(
+                    &row.payment,
+                    draft.fields.request_id.as_deref(),
+                    &draft.fields.memo,
+                ),
+        )?;
+        input.verify_fixed_request_envelope(expected.verified_at)?;
+        Ok(())
     }
     fn initial_state(configuration: &NetworkConfiguration) -> State {
         let selected = configuration.default_selection();
@@ -1275,7 +1401,7 @@ impl NativeNetwork {
         state: State,
         check: impl FnOnce() -> Result<G>,
     ) -> Result<()> {
-        self.commit_checked_draft(operation, intent, state, check, None)
+        self.commit_checked_draft(operation, intent, state, check, None, None)
     }
 
     fn commit_checked_draft<G>(
@@ -1285,6 +1411,7 @@ impl NativeNetwork {
         state: State,
         check: impl FnOnce() -> Result<G>,
         handoff: Option<send_handoff::ReceivingSendRoute<'_>>,
+        fixed_request: Option<FixedRequestDraftInput>,
     ) -> Result<()> {
         state.validate()?;
         let next_generation = self.generation.checked_add(1).ok_or(WalletError::Limit)?;
@@ -1309,9 +1436,20 @@ impl NativeNetwork {
                             .digest(),
                         intent,
                         &bytes,
-                        || match handoff {
-                            Some(route) => route.require_absent(),
-                            None => Ok(()),
+                        || {
+                            if let Some(route) = handoff {
+                                route.require_absent()?;
+                            }
+                            if let Some(request) = fixed_request {
+                                let time = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map_err(refused)?
+                                    .as_secs();
+                                if !request.current(time) {
+                                    return Err(WalletError::ContactExpired);
+                                }
+                            }
+                            Ok(())
                         },
                     )
             })
@@ -1535,11 +1673,20 @@ impl NativeNetwork {
         parent: Option<Id>,
         revision: Id,
         fields: &DraftFields,
-        receiving_input: Option<ReceivingDraftInput>,
+        verified_input: Option<VerifiedDraftInput>,
     ) -> Result<Id> {
-        let body = match receiving_input {
-            Some(input) => encode(&(
+        let body = match verified_input {
+            Some(VerifiedDraftInput::Receiving(input)) => encode(&(
                 "receiving-draft-edit-v1",
+                &account.identity,
+                id,
+                parent,
+                revision,
+                fields,
+                input,
+            ))?,
+            Some(VerifiedDraftInput::FixedRequest(input)) => encode(&(
+                "fixed-request-draft-create-v1",
                 &account.identity,
                 id,
                 parent,
@@ -1567,14 +1714,14 @@ impl NativeNetwork {
         parent: Option<Id>,
         revision: Id,
         fields: DraftFields,
-        receiving_input: Option<ReceivingDraftInput>,
+        verified_input: Option<VerifiedDraftInput>,
         replace_batch_from_share: bool,
         permit_write: impl FnOnce() -> Result<()>,
     ) -> Result<bool> {
         self.draft_scope(token, account)?;
         require(id != [0; 32] && revision != [0; 32] && parent != Some(revision))?;
         let intent =
-            Self::draft_edit_intent(account, id, parent, revision, &fields, receiving_input)?;
+            Self::draft_edit_intent(account, id, parent, revision, &fields, verified_input)?;
         if self.replay(revision, intent)? {
             return Ok(true);
         }
@@ -1614,7 +1761,14 @@ impl NativeNetwork {
                 fields,
                 batch: None,
                 repeat_payment,
-                receiving_input,
+                receiving_input: match verified_input {
+                    Some(VerifiedDraftInput::Receiving(input)) => Some(input),
+                    _ => None,
+                },
+                fixed_request_input: match verified_input {
+                    Some(VerifiedDraftInput::FixedRequest(input)) => Some(input),
+                    _ => None,
+                },
             },
             permit_write,
             handoff,
@@ -1633,6 +1787,7 @@ impl NativeNetwork {
         handoff: Option<send_handoff::ReceivingSendRoute<'_>>,
     ) -> Result<()> {
         let source = hash(&encode(&next.account)?);
+        let fixed_request = next.fixed_request_input;
         let mut state = self.state.clone();
         let snapshot = self.snapshot.as_ref().ok_or(WalletError::RecoveryGuarded)?;
         if let Some(old) = state.drafts.iter_mut().find(|d| d.id == next.id) {
@@ -1641,6 +1796,7 @@ impl NativeNetwork {
             // Preserve the independently checked receiving expectations and
             // provenance when a different editor targets this working slot.
             require(old.receiving_input.is_some() == next.receiving_input.is_some())?;
+            require(old.fixed_request_input.is_none() && next.fixed_request_input.is_none())?;
             require(old.receiving_input.is_none() || handoff.is_some())?;
             *old = next;
         } else {
@@ -1648,7 +1804,14 @@ impl NativeNetwork {
             state.drafts.push(next);
         }
         // The same state validation and store CAS own occupancy for all formats.
-        self.commit_checked_draft(revision, intent, state, permit_write, handoff)
+        self.commit_checked_draft(
+            revision,
+            intent,
+            state,
+            permit_write,
+            handoff,
+            fixed_request,
+        )
     }
     /// Discover the selected account's current draft after navigation or cold
     /// reopen. Absence is explicit and never manufactures a fresh draft.
@@ -1698,6 +1861,8 @@ impl NativeNetwork {
                 DraftFormat::ExternalApp
             } else if d.repeat_payment {
                 DraftFormat::Repeat
+            } else if let Some(input) = d.fixed_request_input {
+                DraftFormat::VerifiedFixedRequest(input)
             } else if d.fields.request_id.is_some() {
                 DraftFormat::Request
             } else if d.batch.is_some() {
@@ -1754,7 +1919,15 @@ impl NativeNetwork {
         operation: Id,
         permit_write: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        self.discard_draft_after_resolution(token, account, id, parent, operation, false, permit_write)
+        self.discard_draft_after_resolution(
+            token,
+            account,
+            id,
+            parent,
+            operation,
+            false,
+            permit_write,
+        )
     }
 
     fn discard_draft_after_resolution(
@@ -1789,7 +1962,7 @@ impl NativeNetwork {
             route.require_absent()?;
         }
         state.drafts.remove(index);
-        self.commit_checked_draft(operation, intent, state, permit_write, handoff)
+        self.commit_checked_draft(operation, intent, state, permit_write, handoff, None)
     }
 
     /// Capture the exact discard intent before attempting its ordinary CAS.
@@ -1884,7 +2057,20 @@ impl NativeNetwork {
                 && inputs.len() == d.fields.rows.len()
                 && (d.batch.is_none() || d.fields.rows.len() == 1),
         )?;
-        if let Some(expected) = d.receiving_input {
+        if let Some(expected) = d.fixed_request_input {
+            let ([SignedInput::FixedRequestEnvelope(input)], [row]) =
+                (inputs, d.fields.rows.as_slice())
+            else {
+                return Err(WalletError::Request);
+            };
+            let protected = input::FixedRequestEnvelopeInput::new(
+                &row.input,
+                &row.payment.root_hex,
+                account.context(),
+                expected,
+            )?;
+            require(*input == protected)?;
+        } else if let Some(expected) = d.receiving_input {
             let ([SignedInput::ReceivingEnvelope(input)], [row]) =
                 (inputs, d.fields.rows.as_slice())
             else {
@@ -1900,8 +2086,10 @@ impl NativeNetwork {
             require(*input == protected)?;
         } else {
             require(inputs.iter().zip(&d.fields.rows).all(|(input, row)| {
-                !matches!(input, SignedInput::ReceivingEnvelope(_))
-                    && input.raw_input_bytes() == row.input
+                !matches!(
+                    input,
+                    SignedInput::ReceivingEnvelope(_) | SignedInput::FixedRequestEnvelope(_)
+                ) && input.raw_input_bytes() == row.input
             }))?;
         }
         require(
@@ -1940,7 +2128,7 @@ impl NativeNetwork {
                 .iter()
                 .find(|d| d.id == id)
                 .is_some_and(|d| {
-                    d.receiving_input.is_none()
+                    d.verified_input().is_none()
                         && d.batch.is_none_or(|batch| batch.fee_selected)
                         && (!d.repeat_payment || d.selected_fee().is_some())
                 }),

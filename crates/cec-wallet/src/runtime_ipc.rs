@@ -159,8 +159,10 @@ pub(crate) fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, D
                     | crate::pndr_api::Command::IncomingActivity { .. }
                     | crate::pndr_api::Command::CreateFixedRequest { .. }
                     | crate::pndr_api::Command::InspectFixedRequest { .. }
+                    | crate::pndr_api::Command::FixedRequestHistory { .. }
                     | crate::pndr_api::Command::ImportFixedRequest { .. }
                     | crate::pndr_api::Command::RequestOriginal { .. }
+                    | crate::pndr_api::Command::IssuerRequestOriginal { .. }
                     | crate::pndr_api::Command::ExportFixedRequest { .. }
             }
         )
@@ -955,8 +957,10 @@ fn exclusive_contact_response_valid(
             TypedRuntimeCommand::ContactPayment {
                 operation: C::CreateFixedRequest { .. }
                     | C::InspectFixedRequest { .. }
+                    | C::FixedRequestHistory { .. }
                     | C::ImportFixedRequest { .. }
                     | C::RequestOriginal { .. }
+                    | C::IssuerRequestOriginal { .. }
                     | C::ExportFixedRequest { .. }
             }
         );
@@ -966,7 +970,9 @@ fn exclusive_contact_response_valid(
             R::FixedRequest { .. }
                 | R::RepeatRecipient { .. }
                 | R::FixedRequestExport { .. }
+                | R::FixedRequestHistory { .. }
                 | R::RequestOriginal { .. }
+                | R::IssuerRequestOriginal { .. }
                 | R::BatchSendPlan { .. }
                 | R::ContributionPreview { .. }
                 | R::BudgetedContributionPreview { .. }
@@ -4994,6 +5000,7 @@ mod s08_fixed_response_tests {
             amount: 42,
             memo: String::new(),
             valid_until: 200,
+            receiving_policy_commitment_hex: None,
         };
         let command = TypedRuntimeCommand::ContactPayment {
             operation: operation.clone(),

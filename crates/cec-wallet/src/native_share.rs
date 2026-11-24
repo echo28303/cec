@@ -280,7 +280,7 @@ fn encode_complete(purpose: SharePurpose, receiving: &[u8], signed: &[u8]) -> Sh
     encoded.extend_from_slice(signed);
     Ok(encoded)
 }
-fn decode_complete(bytes: &[u8]) -> ShareResult<(SharePurpose, &[u8], &[u8])> {
+pub(crate) fn decode_complete(bytes: &[u8]) -> ShareResult<(SharePurpose, &[u8], &[u8])> {
     if bytes.len() > MAX_COMPLETE_BYTES {
         return Err(ShareError::Limit);
     }

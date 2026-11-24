@@ -48,9 +48,7 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
                 )
                 .unwrap();
                 let envelope = encode_complete_receiving(bytes).unwrap();
-                save(
-                    "receiving-evidence.json",
-                    &json!({
+                let mut evidence = json!({
                         "contact_root": hex::encode(view.contact_root),
                         "destination": hex::encode(view.destination),
                         "delivery_generation": view.delivery_generation.unwrap(),
@@ -60,8 +58,19 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
                         "issued_at": view.issued_at.unwrap(),
                         "valid_until": view.valid_until.unwrap(),
                         "package_sha256": hex::encode(Sha256::digest(envelope)),
-                    }),
-                );
+                });
+                if fixture() == Fixture::GuiS04R1 {
+                    let contact_root = |index, role| {
+                        let owner: &Owner = &owners[index];
+                        let policies = owner.wallet
+                            .fixture_signed_policies(&owner.session, fixture(), role)
+                            .unwrap();
+                        hex::encode(&policies[0][11..43])
+                    };
+                    evidence["payer_contact_root"] = json!(contact_root(0, Role::Payer));
+                    evidence["wrong_payer_contact_root"] = json!(contact_root(2, Role::Onward));
+                }
+                save("receiving-evidence.json", &evidence);
             },
         )
         .unwrap();
@@ -75,7 +84,7 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
             .ok()
             .and_then(|raw| serde_json::from_slice(&raw).ok())
     });
-    let incoming_selection = fixture() == Fixture::GuiS03R1;
+    let incoming_selection = matches!(fixture(), Fixture::GuiS03R1 | Fixture::GuiS04R1);
     for (index, mut owner) in owners.into_iter().enumerate() {
         if index > 1 && !incoming_selection {
             owner.wallet.close().unwrap();
@@ -87,6 +96,11 @@ pub(super) fn run(env: &SetupEnvironment<'_>, workers: &Workers, authorization: 
         mkdir(&state);
         if !incoming_selection && matches!(role, Role::Recipient) {
             config.receive_only = true;
+        }
+        if fixture() == Fixture::GuiS04R1 && role == Role::Recipient {
+            config.requests = Some(owner.wallet
+                .fixture_s04_request_signer(&owner.session, env, workers)
+                .unwrap());
         }
         save(&format!("{}-runtime.json", role.name()), &config);
         if incoming_selection || !config.receive_only {

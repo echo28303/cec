@@ -18,6 +18,7 @@ use cec_crypto::{
     },
     pndr_nd1::{Context, Purpose},
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -36,6 +37,7 @@ pub(crate) struct RequestMailboxConfig {
 pub(crate) struct RequestRuntimeConfig {
     pub(crate) signer: Arc<PinnedRequestWorker>,
     pub(crate) authority_file: PathBuf,
+    pub(crate) authority_sha256: Id,
     pub(crate) mailbox: Option<RequestMailboxConfig>,
     pub(crate) timeout: Duration,
 }
@@ -215,6 +217,7 @@ impl RequestRuntime {
         amount: u64,
         memo: &str,
         until: u64,
+        expected_policy_commitment: Option<Id>,
         now: u64,
     ) -> Result<FixedRequestView> {
         let cmd = parse_id(command)?;
@@ -225,6 +228,7 @@ impl RequestRuntime {
             amount,
             memo: memo.into(),
             valid_until: until,
+            receiving_policy_commitment_hex: expected_policy_commitment.map(hex::encode),
         })
         .valid()
         {
@@ -237,6 +241,8 @@ impl RequestRuntime {
                 || body.amount != amount
                 || body.memo != memo.as_bytes()
                 || body.expires_at != until
+                || expected_policy_commitment
+                    .is_some_and(|commitment| body.receiving_policy_commitment != commitment)
             {
                 return Err(WalletError::Request);
             }
@@ -249,7 +255,11 @@ impl RequestRuntime {
             .inspect_err(|_| {
                 eprintln!("PNDR_FIXED_REQUEST_DEFER stage=OWN_POLICY");
             })?;
-        if now >= until || until > own.valid_until() {
+        if now >= until
+            || until > own.valid_until()
+            || expected_policy_commitment.is_some_and(|commitment|
+                own.policy_commitment() != commitment || until > services.config.required_until)
+        {
             eprintln!("PNDR_FIXED_REQUEST_DEFER stage=VALIDITY_WINDOW");
             return Err(WalletError::Request);
         }
@@ -322,6 +332,24 @@ impl RequestRuntime {
             FixedRequestState::Retained,
         ))
     }
+    pub(crate) fn fixed_history(
+        &self,
+        wallet: &mut WalletV2,
+        after: Option<&str>,
+        limit: u16,
+    ) -> Result<Response> {
+        let (commands, next) = wallet
+            .store
+            .fixed_request_creation_page(after.map(parse_id).transpose()?, limit)?;
+        let requests = commands
+            .into_iter()
+            .map(|command| self.query_fixed(wallet, &hex::encode(command)))
+            .collect::<Result<_>>()?;
+        Ok(Response::FixedRequestHistory {
+            requests,
+            next: next.map(hex::encode),
+        })
+    }
     pub(crate) fn export_fixed(&self, wallet: &mut WalletV2, command: &str) -> Result<Response> {
         let row = wallet
             .store
@@ -330,7 +358,7 @@ impl RequestRuntime {
         let signed = row.parsed()?;
         let request =
             FixedRequestView::from_body(signed.body(), command.into(), FixedRequestState::Retained);
-        let signed_request_b64 = cec_api::encode(&error(signed.encode())?);
+        let signed_request_b64 = cec_api::encode(&row.signed);
         Ok(Response::FixedRequestExport {
             request,
             signed_request_b64,
@@ -371,6 +399,9 @@ impl RequestRuntime {
                 &self.config.authority_file,
                 32,
             )?);
+            if <Id>::from(Sha256::digest(raw.as_slice())) != self.config.authority_sha256 {
+                return Err(WalletError::Artifact);
+            }
             let authority = OwnerRecoveryMaterial::from_owner_recovery_bytes(
                 raw.as_slice()
                     .try_into()

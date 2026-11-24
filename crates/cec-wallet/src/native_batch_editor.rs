@@ -953,6 +953,7 @@ impl BatchEditor<'_> {
             account: self.account.identity.clone(),
             repeat_payment: false,
             receiving_input: None,
+            fixed_request_input: None,
             batch: Some(BatchDraft {
                 fee_selected: preview.data.terms.selected_fee.is_some(),
             }),

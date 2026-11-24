@@ -652,13 +652,13 @@ impl NativeWallet {
 
     #[cfg(feature = "pndr-local-network-candidate")]
     fn gui_receive_only(selected: &SelectedOwner, env: &setup::SetupEnvironment<'_>) -> Result<bool> {
-        use cec_core::pndr_dpos_s06_binding::{GUI_S03_R1_BINDING_SCHEMA, verify};
+        use cec_core::pndr_dpos_s06_binding::{gui_runtime_role_root, verify};
 
         let descriptor = env.genesis.ledger().descriptor();
         let Some(binding) = descriptor
             .local_pndr_authorization()
             .map(|permit| &permit.manifest()["pndr_binding"])
-            .filter(|binding| binding["schema_version"] == GUI_S03_R1_BINDING_SCHEMA)
+            .filter(|binding| gui_runtime_role_root(&binding["schema_version"]).is_some())
         else {
             return Ok(false);
         };

@@ -709,7 +709,9 @@ pub(crate) fn requires_current(command: &crate::runtime_ipc::TypedRuntimeCommand
                 | crate::pndr_api::Command::Activity { .. }
                 | crate::pndr_api::Command::PassiveActivity { .. }
                 | crate::pndr_api::Command::IncomingActivity { .. }
-                | crate::pndr_api::Command::RequestOriginal { .. },
+                | crate::pndr_api::Command::FixedRequestHistory { .. }
+                | crate::pndr_api::Command::RequestOriginal { .. }
+                | crate::pndr_api::Command::IssuerRequestOriginal { .. },
         } => false,
         #[cfg(feature = "pndr-send-candidate")]
         T::RecoveredOperationReview { .. } | T::ControlCancel { .. } | T::SnapshotCancel { .. } => {

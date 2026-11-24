@@ -152,6 +152,8 @@ pub enum Command {
         amount: u64,
         memo: String,
         valid_until: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        receiving_policy_commitment_hex: Option<String>,
     },
     /// Retain an authenticated incoming proposal, or query its same original.
     /// Reimport never approves, reserves or signs. Exact old imports survive expiry.
@@ -162,11 +164,20 @@ pub enum Command {
     RequestOriginal {
         request_id: String,
     },
+    /// Read the scope-qualified fixed terms and any immutable payer original.
+    IssuerRequestOriginal {
+        request_id: String,
+        issuer_root_hex: String,
+    },
     InspectFixedRequest {
         request_id: String,
     },
     ExportFixedRequest {
         command_id: String,
+    },
+    FixedRequestHistory {
+        after: Option<String>,
+        limit: u16,
     },
     InspectRequest {
         request_id: String,
@@ -385,6 +396,9 @@ impl Command {
             .and_then(|raw| cec_crypto::pndr_contacts::SignedFixedRequest::parse(&raw).ok())
             .is_some(),
             Self::RequestOriginal { request_id } => hex_id(request_id, 64),
+            Self::IssuerRequestOriginal { request_id, issuer_root_hex } => {
+                hex_id(request_id, 64) && hex_id(issuer_root_hex, 64)
+            }
             Self::CreateFixedRequest {
                 command_id,
                 payer_rule,
@@ -392,6 +406,7 @@ impl Command {
                 amount,
                 memo,
                 valid_until,
+                receiving_policy_commitment_hex,
             } => {
                 hex_id(command_id, 32)
                     && payer_rule.valid()
@@ -400,8 +415,15 @@ impl Command {
                     && memo_valid(memo)
                     && memo.len() <= 256
                     && *valid_until > 0
+                    && receiving_policy_commitment_hex
+                        .as_ref()
+                        .is_none_or(|commitment| hex_id(commitment, 64))
             }
             Self::ExportFixedRequest { command_id } => hex_id(command_id, 32),
+            Self::FixedRequestHistory { after, limit } => {
+                after.as_ref().is_none_or(|id| hex_id(id, 32))
+                    && (1..=FIXED_REQUEST_PAGE_LIMIT).contains(limit)
+            }
             Self::InspectFixedRequest { request_id }
             | Self::InspectRequest { request_id }
             | Self::DismissRequest { request_id } => hex_id(request_id, 64),
@@ -2028,6 +2050,7 @@ pub enum FixedRequestState {
     SigningUnknown,
     Retained,
 }
+pub const FIXED_REQUEST_PAGE_LIMIT: u16 = 16;
 /// Public signed terms. This does not identify a sender or assert fulfillment.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2205,6 +2228,12 @@ pub enum Response {
         request_id: String,
         original_command_id: Option<String>,
     },
+    IssuerRequestOriginal {
+        request_id: String,
+        issuer_root_hex: String,
+        content_id_hex: Option<String>,
+        original_command_id: Option<String>,
+    },
     FixedRequest {
         request: FixedRequestView,
     },
@@ -2212,6 +2241,10 @@ pub enum Response {
     FixedRequestExport {
         request: FixedRequestView,
         signed_request_b64: String,
+    },
+    FixedRequestHistory {
+        requests: Vec<FixedRequestView>,
+        next: Option<String>,
     },
     Discovery {
         new_requests: u16,
@@ -2458,6 +2491,7 @@ impl Response {
                         amount,
                         memo,
                         valid_until,
+                        receiving_policy_commitment_hex,
                     },
                 ) => {
                     request.creation_command_id == *command_id
@@ -2466,6 +2500,15 @@ impl Response {
                         && request.amount == *amount
                         && request.memo == *memo
                         && request.valid_until == *valid_until
+                        && receiving_policy_commitment_hex.as_ref().is_none_or(|commitment|
+                            request.receiving_policy_commitment_hex == *commitment)
+                }
+                (Self::FixedRequestHistory { requests, next }, Command::FixedRequestHistory { after, limit }) => {
+                    requests.len() <= usize::from(*limit)
+                        && requests.first().is_none_or(|first|
+                            after.as_ref().is_none_or(|after| first.creation_command_id > *after))
+                        && next.as_ref().is_none_or(|next|
+                            after.as_ref().is_none_or(|after| next > after))
                 }
                 (Self::FixedRequest { request }, Command::Query { command_id })
                 | (
@@ -2510,6 +2553,13 @@ impl Response {
                         request_id: expected,
                     },
                 ) => request_id == expected,
+                (
+                    Self::IssuerRequestOriginal { request_id, issuer_root_hex, .. },
+                    Command::IssuerRequestOriginal {
+                        request_id: expected,
+                        issuer_root_hex: issuer,
+                    },
+                ) => request_id == expected && issuer_root_hex == issuer,
                 (
                     Self::RequestOriginal { request_id, .. },
                     Command::ImportFixedRequest { signed_request_b64 },
@@ -2594,7 +2644,28 @@ impl Response {
                 hex_id(request_id, 64)
                     && original_command_id.as_ref().is_none_or(|id| hex_id(id, 32))
             }
+            Self::IssuerRequestOriginal {
+                request_id,
+                issuer_root_hex,
+                content_id_hex,
+                original_command_id,
+            } => {
+                hex_id(request_id, 64)
+                    && hex_id(issuer_root_hex, 64)
+                    && content_id_hex.as_ref().is_none_or(|id| hex_id(id, 64))
+                    && original_command_id
+                        .as_ref()
+                        .is_none_or(|id| content_id_hex.is_some() && hex_id(id, 32))
+            }
             Self::FixedRequest { request } => request.valid(),
+            Self::FixedRequestHistory { requests, next } => {
+                requests.len() <= usize::from(FIXED_REQUEST_PAGE_LIMIT)
+                    && requests.iter().all(FixedRequestView::valid)
+                    && requests.windows(2).all(|pair|
+                        pair[0].creation_command_id < pair[1].creation_command_id)
+                    && next.as_ref().is_none_or(|next| hex_id(next, 32)
+                        && requests.last().is_none_or(|last| last.creation_command_id <= *next))
+            }
             Self::FixedRequestExport {
                 request,
                 signed_request_b64,
@@ -3207,6 +3278,8 @@ enum CommandWire {
         amount: u64,
         memo: String,
         valid_until: u64,
+        #[serde(default)]
+        receiving_policy_commitment_hex: Option<String>,
     },
     /// Retain an authenticated incoming proposal, or query its same original.
     /// Reimport never approves, reserves or signs. Exact old imports survive expiry.
@@ -3217,11 +3290,19 @@ enum CommandWire {
     RequestOriginal {
         request_id: String,
     },
+    IssuerRequestOriginal {
+        request_id: String,
+        issuer_root_hex: String,
+    },
     InspectFixedRequest {
         request_id: String,
     },
     ExportFixedRequest {
         command_id: String,
+    },
+    FixedRequestHistory {
+        after: Option<String>,
+        limit: u16,
     },
     InspectRequest {
         request_id: String,
@@ -3376,6 +3457,7 @@ impl<'de> Deserialize<'de> for Command {
                 amount,
                 memo,
                 valid_until,
+                receiving_policy_commitment_hex,
             } => Self::CreateFixedRequest {
                 command_id,
                 payer_rule,
@@ -3383,16 +3465,23 @@ impl<'de> Deserialize<'de> for Command {
                 amount,
                 memo,
                 valid_until,
+                receiving_policy_commitment_hex,
             },
             CommandWire::ImportFixedRequest { signed_request_b64 } => {
                 Self::ImportFixedRequest { signed_request_b64 }
             }
             CommandWire::RequestOriginal { request_id } => Self::RequestOriginal { request_id },
+            CommandWire::IssuerRequestOriginal { request_id, issuer_root_hex } => {
+                Self::IssuerRequestOriginal { request_id, issuer_root_hex }
+            }
             CommandWire::InspectFixedRequest { request_id } => {
                 Self::InspectFixedRequest { request_id }
             }
             CommandWire::ExportFixedRequest { command_id } => {
                 Self::ExportFixedRequest { command_id }
+            }
+            CommandWire::FixedRequestHistory { after, limit } => {
+                Self::FixedRequestHistory { after, limit }
             }
             CommandWire::InspectRequest { request_id } => Self::InspectRequest { request_id },
             CommandWire::DismissRequest { request_id } => Self::DismissRequest { request_id },
@@ -3718,6 +3807,7 @@ mod s08_fixed_request_tests {
             amount: 42,
             memo: "shared terms".into(),
             valid_until: 200,
+            receiving_policy_commitment_hex: None,
         };
         let encoded = serde_json::to_value(&command).unwrap();
         let decoded: Command =

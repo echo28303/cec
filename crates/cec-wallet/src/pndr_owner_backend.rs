@@ -5343,6 +5343,33 @@ impl PndrOwnerBackend {
                             None,
                         )
                     }
+                    Command::IssuerRequestOriginal { request_id, issuer_root_hex } => {
+                        let store = &mut self.wallet.store;
+                        let request = store.pndr_workflow_payment_request_from(
+                            &full_id(&request_id)?,
+                            Some(full_id(&issuer_root_hex)?),
+                        )?;
+                        let (content_id_hex, original_command_id) = if let Some(request) = request {
+                            let (format, content, _) = request.association_terms()?;
+                            if format != 3 {
+                                return Err(WalletError::RecoveryGuarded);
+                            }
+                            let original = store.pndr_workflow_payment_original(&request)?;
+                            (Some(hex::encode(content)), original.map(|o| hex::encode(o.command)))
+                        } else {
+                            (None, None)
+                        };
+                        self.response(
+                            ResponseStatus::Observed,
+                            Response::IssuerRequestOriginal {
+                                request_id,
+                                issuer_root_hex,
+                                content_id_hex,
+                                original_command_id,
+                            },
+                            None,
+                        )
+                    }
                     Command::CreateFixedRequest {
                         command_id,
                         payer_rule,
@@ -5350,6 +5377,7 @@ impl PndrOwnerBackend {
                         amount,
                         memo,
                         valid_until,
+                        receiving_policy_commitment_hex,
                     } => {
                         let asset = full_id(&asset_hex)?;
                         let id = local(&command_id)?;
@@ -5389,6 +5417,7 @@ impl PndrOwnerBackend {
                                 amount,
                                 &memo,
                                 valid_until,
+                                receiving_policy_commitment_hex.as_deref().map(full_id).transpose()?,
                                 now,
                             )
                             .map_err(|error| {
@@ -5434,6 +5463,15 @@ impl PndrOwnerBackend {
                             .ok_or(WalletError::Request)?
                             .export_fixed(&mut self.wallet, &command_id)?;
                         self.response(ResponseStatus::Observed, exported, Some(command_id))
+                    }
+                    Command::FixedRequestHistory { after, limit } => {
+                        let history = self
+                            .config
+                            .requests
+                            .as_ref()
+                            .ok_or(WalletError::Request)?
+                            .fixed_history(&mut self.wallet, after.as_deref(), limit)?;
+                        self.response(ResponseStatus::Observed, history, None)
                     }
                     Command::CreateRequest {
                         command_id,

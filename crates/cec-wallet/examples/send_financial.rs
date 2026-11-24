@@ -477,6 +477,7 @@ fn configuration(context: AccountContext) -> NetworkConfiguration {
                 "Disposable S02 payment network"
             }
             Fixture::GuiS03R1 => "Disposable S03 incoming payment network",
+            Fixture::GuiS04R1 => "Disposable S04 signed request network",
             _ => "S03 isolated signed monetary fixture",
         }
         .into(),
@@ -547,6 +548,7 @@ fn main() {
         Fixture::GuiS02R2,
         Fixture::GuiS02R3,
         Fixture::GuiS03R1,
+        Fixture::GuiS04R1,
         Fixture::W21ProtectionRepair,
     ]
     .into_iter()
@@ -968,7 +970,7 @@ fn runtime_config_with_settings(
         .wallet
         .fixture_signed_policies(&owner.session, fixture(), role)
         .unwrap();
-    let receive_only = if fixture() == Fixture::GuiS03R1 {
+    let receive_only = if matches!(fixture(), Fixture::GuiS03R1 | Fixture::GuiS04R1) {
         let permit = env
             .genesis
             .ledger()
@@ -977,13 +979,13 @@ fn runtime_config_with_settings(
             .unwrap();
         let binding = &permit.manifest()["pndr_binding"];
         assert_eq!(
-            binding["schema_version"],
-            cec_core::pndr_dpos_s06_binding::GUI_S03_R1_BINDING_SCHEMA,
+            cec_core::pndr_dpos_s06_binding::gui_runtime_role_root(&binding["schema_version"]),
+            Some(fixture().root()),
         );
         match binding["runtime_roles"][role.name()].as_str() {
             Some("ordinary") => false,
             Some("receive_only") => true,
-            _ => panic!("missing admitted S03 runtime role"),
+            _ => panic!("missing admitted desktop runtime role"),
         }
     } else {
         false

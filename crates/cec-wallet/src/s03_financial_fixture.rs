@@ -53,6 +53,7 @@ pub enum Fixture {
     GuiS02R2,
     GuiS02R3,
     GuiS03R1,
+    GuiS04R1,
     W21ProtectionRepair,
 }
 impl Fixture {
@@ -84,6 +85,7 @@ impl Fixture {
             Self::GuiS02R2 => cec_core::pndr_dpos_s06_binding::GUI_S02_R2_ROOT,
             Self::GuiS02R3 => cec_core::pndr_dpos_s06_binding::GUI_S02_R3_ROOT,
             Self::GuiS03R1 => cec_core::pndr_dpos_s06_binding::GUI_S03_R1_ROOT,
+            Self::GuiS04R1 => cec_core::pndr_dpos_s06_binding::GUI_S04_R1_ROOT,
             Self::W21ProtectionRepair => cec_core::pndr_s28_grant::WALLET_W21_W27_S04_ROOT,
         })
     }
@@ -102,6 +104,7 @@ impl Fixture {
             Self::GuiS02R2 => Some("cec-wallet-gui-s02-direct-r2-selection-v1"),
             Self::GuiS02R3 => Some("cec-wallet-gui-s02-direct-r3-selection-v1"),
             Self::GuiS03R1 => Some("cec-wallet-gui-s03-incoming-r1-selection-v1"),
+            Self::GuiS04R1 => Some("cec-wallet-gui-s04-requests-r1-selection-v1"),
             _ => None,
         }
     }
@@ -110,6 +113,7 @@ impl Fixture {
         match self {
             Self::GuiS02 | Self::GuiS02R2 => Some(1_800),
             Self::GuiS02R3 | Self::GuiS03R1 => Some(3_600),
+            Self::GuiS04R1 => Some(cec_core::pndr_dpos_s06_binding::GUI_S04_SERVICE_SECONDS),
             _ => None,
         }
     }
@@ -119,11 +123,17 @@ impl Fixture {
     }
 
     pub fn is_repeat_fixture(self) -> bool {
-        matches!(self, Self::W21Repeat | Self::W21RepeatR2 | Self::W21RepeatR3)
+        matches!(
+            self,
+            Self::W21Repeat | Self::W21RepeatR2 | Self::W21RepeatR3
+        )
     }
 
     pub fn is_lifecycle_fixture(self) -> bool {
-        matches!(self, Self::S07LifecycleR1 | Self::S07LifecycleR2 | Self::S07LifecycleR3)
+        matches!(
+            self,
+            Self::S07LifecycleR1 | Self::S07LifecycleR2 | Self::S07LifecycleR3
+        )
     }
 
     pub fn is_fee_fixture(self) -> bool {
@@ -165,6 +175,8 @@ pub struct Workers {
     pub coordinator: PinnedFile,
     pub contact: PinnedFile,
     pub seal: PinnedFile,
+    #[serde(default)]
+    pub request: Option<PinnedFile>,
 }
 /// No deserializer or public constructor: each slot comes from real custody.
 pub struct EnrolledServiceOwner {
@@ -292,6 +304,7 @@ pub struct GuiS02Accounting {
     pub proof_sha256: Id,
     pub inputs: Vec<Id>,
     pub outputs: Vec<GuiS02AccountingOutput>,
+    pub fixed_request: Option<GuiS04FixedRequestEvidence>,
 }
 
 #[doc(hidden)]
@@ -300,6 +313,52 @@ pub struct GuiS02AccountingOutput {
     pub commitment: Id,
     pub atoms: u64,
     pub change: bool,
+}
+
+#[doc(hidden)]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct GuiS04FixedRequestEvidence {
+    pub request_id: Id,
+    pub content_id: Id,
+    pub signed_sha256: Id,
+    pub issuer: Id,
+    pub amount: u64,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub memo_sha256: Id,
+    pub memo_bytes: usize,
+}
+
+#[doc(hidden)]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct GuiS04RecipientCorrelation {
+    pub issued: GuiS04FixedRequestEvidence,
+    pub other: GuiS04FixedRequestEvidence,
+    pub candidate: Id,
+    pub commitment: Id,
+    pub output_index: u16,
+    pub position: u64,
+    pub accepted_height: u64,
+    pub same_amount_other_request_refused: bool,
+    pub balances: crate::ordinary_balances::OrdinaryBalances,
+}
+
+fn fixed_request_evidence(
+    row: &crate::wallet_store::pndr_workflow_store::WorkflowFixedRequest,
+) -> Result<GuiS04FixedRequestEvidence> {
+    let signed = row.parsed()?;
+    let body = signed.body();
+    Ok(GuiS04FixedRequestEvidence {
+        request_id: body.request_id,
+        content_id: body.content_id().map_err(|_| WalletError::Request)?,
+        signed_sha256: Sha256::digest(&row.signed).into(),
+        issuer: body.requester.contact_exchange_bytes(),
+        amount: body.amount,
+        issued_at: body.issued_at,
+        expires_at: body.expires_at,
+        memo_sha256: Sha256::digest(&body.memo).into(),
+        memo_bytes: body.memo.len(),
+    })
 }
 
 pub struct S07HistoricalFeePresentation<'a> {
@@ -858,6 +917,7 @@ impl NativeWallet {
             Fixture::GuiS02R2,
             Fixture::GuiS02R3,
             Fixture::GuiS03R1,
+            Fixture::GuiS04R1,
         ]
         .into_iter()
         .find(|fixture| selected.directory() == fixture.root().join("custody/p/account"));
@@ -1156,8 +1216,36 @@ impl NativeWallet {
         let [recipient] = quote.legs.as_slice() else {
             return Err(WalletError::Artifact);
         };
-        let outbox = wallet.store.pndr_outbox(&command)?.ok_or(WalletError::History)?;
-        let request = wallet.store.pndr_send_request(&command)?.ok_or(WalletError::History)?;
+        let request_binding = if root == Fixture::GuiS04R1.root() {
+            let Some((association, terms)) = wallet.store.pndr_request_binding(command)? else {
+                return Err(WalletError::Request);
+            };
+            let row = wallet
+                .store
+                .pndr_workflow_fixed_request(&terms.request_id)?
+                .ok_or(WalletError::Request)?;
+            let evidence = fixed_request_evidence(&row)?;
+            require(
+                row.creation_command.is_none()
+                    && association.request_format == 3
+                    && association.digest == evidence.content_id
+                    && quote.request_id.as_deref()
+                        == Some(hex::encode(evidence.request_id).as_str())
+                    && recipient.payment.root_hex == hex::encode(evidence.issuer)
+                    && recipient.payment.amount == evidence.amount,
+            )?;
+            Some((association, evidence))
+        } else {
+            None
+        };
+        let outbox = wallet
+            .store
+            .pndr_outbox(&command)?
+            .ok_or(WalletError::History)?;
+        let request = wallet
+            .store
+            .pndr_send_request(&command)?
+            .ok_or(WalletError::History)?;
         let intent = wallet.store.intent_data(&command)?;
         let candidate = Candidate::decode(&outbox.bytes).map_err(|_| WalletError::Artifact)?;
         let candidate_id = candidate.identity().map_err(|_| WalletError::Artifact)?;
@@ -1182,7 +1270,10 @@ impl NativeWallet {
         let mut outputs = Vec::with_capacity(2);
         for (index, output) in outbox.outputs.iter().enumerate() {
             let payload = Payload::decode(&output.payload).map_err(|_| WalletError::Artifact)?;
-            let commitment = payload.opening.commitment().map_err(|_| WalletError::Artifact)?;
+            let commitment = payload
+                .opening
+                .commitment()
+                .map_err(|_| WalletError::Artifact)?;
             require(
                 payload.transaction == candidate_id
                     && usize::from(payload.output_index) == index
@@ -1192,10 +1283,24 @@ impl NativeWallet {
             let change = match (output.role, output.leg) {
                 (1, Some(0)) => {
                     require(payload.opening.amount == recipient.payment.amount)?;
+                    if let Some((association, _)) = &request_binding {
+                        require(index == 0 && payload.request.as_ref() == Some(association))?;
+                        association
+                            .check(
+                                &view.network_descriptor().nam_context().identity(),
+                                payload.output_index,
+                                &payload.opening,
+                                commitment,
+                            )
+                            .map_err(|_| WalletError::Note)?;
+                    }
                     false
                 }
                 (2, None) => {
                     require(request.changes.as_slice() == [(NATIVE, payload.opening.amount)])?;
+                    if request_binding.is_some() {
+                        require(payload.request.is_none())?;
+                    }
                     // Join the sender's imported internal change note to the
                     // output and prove this transaction no longer restricts it.
                     let note = notes
@@ -1207,7 +1312,10 @@ impl NativeWallet {
                             && note.origin == candidate_id
                             && note.output_index == payload.output_index
                             && wallet.store.lock_data(&note.nullifier)?.is_none()
-                            && view.spend(&note.nullifier).map_err(|_| WalletError::History)?.is_none(),
+                            && view
+                                .spend(&note.nullifier)
+                                .map_err(|_| WalletError::History)?
+                                .is_none(),
                     )?;
                     true
                 }
@@ -1243,6 +1351,117 @@ impl NativeWallet {
             proof_sha256: Sha256::digest(&candidate.proof).into(),
             inputs: intent.inputs.clone(),
             outputs,
+            fixed_request: request_binding.map(|(_, evidence)| evidence),
+        })
+    }
+
+    /// Reopen the exact disposable issuer under its own stopped custody and
+    /// correlate the protected creation with the actual imported output.
+    #[doc(hidden)]
+    pub fn fixture_gui_s04_recipient_correlation(
+        &self,
+        session: &Session,
+        env: &SetupEnvironment<'_>,
+        creation: [u8; 16],
+        other_creation: [u8; 16],
+        commitment: Id,
+    ) -> Result<GuiS04RecipientCorrelation> {
+        use crate::wallet_store::pndr_workflow_store::RequestDisposition;
+        use cec_crypto::pndr_contacts::PayerRule;
+
+        let selected = self.selected(session)?;
+        let root = Fixture::GuiS04R1.root();
+        let descriptor = env.genesis.ledger().descriptor();
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        let binding = &permit.manifest()["pndr_binding"];
+        require(
+            creation != other_creation
+                && creation != [0; 16]
+                && other_creation != [0; 16]
+                && self.runtime_is_finished()
+                && selected.directory() == root.join("custody/q/account")
+                && descriptor.dpos_s06_local()
+                && env.history_blocks == root.join("history")
+                && binding["schema_version"].as_str()
+                    == cec_core::pndr_dpos_s06_binding::lifecycle_binding_schema(root)
+                && cec_core::pndr_dpos_s06_binding::verify(binding).is_ok_and(|binding| {
+                    binding
+                        .owners
+                        .get(1)
+                        .is_some_and(|owner| owner.owner_root == selected.directory())
+                }),
+        )?;
+        let _lease = selected.setup_lease()?;
+        let store = selected.open_guarded_financial_store()?;
+        let mut view = cec_abci::incremental::VerifiedIncremental::restore(
+            &env.genesis,
+            store.joint_head()?,
+            &selected.directory().join("public-pages"),
+        )
+        .map_err(|_| WalletError::History)?;
+        let mut wallet = crate::wallet_v2::WalletV2::from_store(store);
+        let destination = selected.public_owner()?;
+        let mut read_creation =
+            |command: &[u8; 16]| -> Result<(GuiS04FixedRequestEvidence, PayerRule)> {
+                let row = wallet
+                    .store
+                    .pndr_workflow_created_fixed_request(command)?
+                    .ok_or(WalletError::Request)?;
+                require(row.disposition == RequestDisposition::Pending)?;
+                let signed = row.parsed()?;
+                let body = signed.body();
+                require(
+                    body.requester.contact_exchange_bytes() == selected.secrets()[128..160]
+                        && body.asset == cec_nam::note::NATIVE
+                        && body.destination == destination,
+                )?;
+                Ok((fixed_request_evidence(&row)?, body.payer_rule))
+            };
+        let (issued, rule) = read_creation(&creation)?;
+        let (other, other_rule) = read_creation(&other_creation)?;
+        require(
+            matches!(
+                (rule, other_rule),
+                (PayerRule::AnyPayer, PayerRule::RestrictedPayer(_))
+                    | (PayerRule::RestrictedPayer(_), PayerRule::AnyPayer)
+            ) && issued.amount == other.amount
+                && issued.memo_bytes != 0
+                && issued.issuer == other.issuer
+                && issued.content_id != other.content_id
+                && issued.request_id != other.request_id,
+        )?;
+        let nullifier = wallet
+            .store
+            .pndr_imported_nullifier_for_commitment(&commitment)?
+            .ok_or(WalletError::Note)?;
+        let matched = wallet
+            .pndr_verify_request_note(&mut view, issued.issuer, issued.request_id, nullifier)?
+            .ok_or(WalletError::Note)?;
+        require(matched.commitment == commitment && matched.nullifier == nullifier)?;
+        require(matches!(
+            wallet.pndr_verify_request_note(&mut view, other.issuer, other.request_id, nullifier),
+            Err(WalletError::Request)
+        ))?;
+        let (operations, more) = wallet.store.pndr_workflow_operation_page(None, 1)?;
+        require(operations.is_empty() && !more)?;
+        let balances = wallet.ordinary_balances(&mut view)?;
+        require(matches!(
+            wallet.store.check_native_writable(),
+            Err(WalletError::PersistenceUncertain)
+        ))?;
+        self.selected(session)?;
+        Ok(GuiS04RecipientCorrelation {
+            issued,
+            other,
+            candidate: matched.transaction,
+            commitment: matched.commitment,
+            output_index: matched.output_index,
+            position: matched.position,
+            accepted_height: matched.accepted_height,
+            same_amount_other_request_refused: true,
+            balances,
         })
     }
 
@@ -1704,10 +1923,62 @@ impl NativeWallet {
             archive_verifier: workers.verifier.clone(),
             envelope_worker: workers.envelope.clone(),
             provider_worker: workers.provider.clone(),
-            current_discovery_worker: fixture.is_dpos_financial_fixture().then(|| workers.provider.clone()),
+            current_discovery_worker: fixture
+                .is_dpos_financial_fixture()
+                .then(|| workers.provider.clone()),
             required_until,
         })
     }
+    /// Provision the signed S04 fixture's isolated request-only worker.
+    pub fn fixture_s04_request_signer(
+        &self,
+        session: &Session,
+        env: &SetupEnvironment<'_>,
+        workers: &Workers,
+    ) -> Result<crate::pndr_owner_runtime::RequestSettings> {
+        use cec_core::pndr_dpos_s06_binding::{gui_s04_request_signer, verify};
+
+        let selected = self.selected(session)?;
+        let root = Fixture::GuiS04R1.root();
+        let descriptor = env.genesis.ledger().descriptor();
+        require(descriptor.dpos_s06_local() && descriptor.network_admission_allowed())?;
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        let binding = &permit.manifest()["pndr_binding"];
+        let signer = gui_s04_request_signer(binding).map_err(|_| WalletError::Network)?;
+        let checked = verify(binding).map_err(|_| WalletError::Network)?;
+        let owner_key = selected.public_owner()?;
+        require(
+            selected.directory() == root.join("custody/q/account")
+                && checked.owners.iter().any(|owner| {
+                    owner.owner_root == selected.directory() && owner.owner_key == owner_key
+                }),
+        )?;
+        let signer_worker = workers.request.as_ref().ok_or(WalletError::Artifact)?;
+        require(
+            signer_worker.path == signer.path
+                && signer_worker.sha256_hex == hex::encode(signer.sha256),
+        )?;
+        executable(signer_worker)?;
+
+        // Keep the disposable protected owner's request material in a private
+        // namespace tmpfs for this supervisor only. The durable owner and signed
+        // originals stay in their existing encrypted custody.
+        let authority = root.join("request-signer/authority");
+        let material = &selected.secrets()[96..128];
+        write_new(&authority, material)?;
+        Ok(crate::pndr_owner_runtime::RequestSettings {
+            signer_worker: signer_worker.clone(),
+            authority_file: digest_pin(authority, material),
+            mailbox_worker: None,
+            incoming_kit: None,
+            outgoing_kits: BTreeMap::new(),
+            incoming_floor: None,
+            timeout_ms: 30_000,
+        })
+    }
+
     /// Retain the exact already authenticated writer bytes through normal
     /// encrypted owner custody, for the ordinary owner-contained runtime route.
     pub fn fixture_retain_runtime_writer(

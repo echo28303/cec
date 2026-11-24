@@ -309,6 +309,7 @@ impl NativeNetwork {
             batch: None,
             repeat_payment: true,
             receiving_input: None,
+            fixed_request_input: None,
         });
         self.commit_guarded(identity.revision, intent, state, || {
             let lease = lease_head()?;

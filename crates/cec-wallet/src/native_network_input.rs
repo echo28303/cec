@@ -7,13 +7,18 @@
 //! obtain ordinary contextual approval. Later receiving generations require
 //! the full signed history and matching current owner acceptance.
 
-use crate::native_share::{MAX_COMPLETE_BYTES, VerifiedShareProposal, verify_complete_receiving};
+use crate::native_share::{
+    MAX_COMPLETE_BYTES, ShareExpectations, SharePurpose, VerifiedShareProposal, decode_complete,
+    verify_complete, verify_complete_receiving,
+};
 use crate::wallet_accounts::AccountContext;
 use crate::{Id, Result, WalletError, pndr_send_contact::CheckedReceivingPolicy};
 use cec_crypto::pndr_contacts::{
-    ContactPublicKey, OBJECT_CAP, RequestContext, SignedPaymentRequest,
+    ContactPublicKey, OBJECT_CAP, RequestContext, SignedFixedRequest, SignedPaymentRequest,
 };
 use cec_crypto::pndr_nd1::{Context, Purpose};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Reuse the actual payment output bound, rather than a historical fixture size.
 pub const MAX_INPUT_ROWS: usize = cec_nam::note::OUTPUTS;
@@ -41,6 +46,8 @@ pub enum SignedInput<'a> {
     },
     /// Complete CECSHARE bytes retained with the verified receiving draft.
     ReceivingEnvelope(ReceivingEnvelopeInput<'a>),
+    /// Complete checked v3 fixed-request envelope, including receiving ancestry.
+    FixedRequestEnvelope(FixedRequestEnvelopeInput<'a>),
     PaymentRequest {
         bytes: &'a [u8],
         intended_contact: ContactPublicKey,
@@ -106,6 +113,123 @@ impl<'a> ReceivingEnvelopeInput<'a> {
     }
 }
 
+/// Protected expectations captured by native intake after independent checks.
+/// This optional draft extension has its own intent domain.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixedRequestDraftInput {
+    pub issuer: Id,
+    pub request_id: Id,
+    pub content_id: Id,
+    pub(crate) destination: Id,
+    pub(crate) delivery_generation: u64,
+    pub(crate) payer: Id,
+    pub(crate) envelope_digest: Id,
+    pub(crate) verified_at: u64,
+    pub(crate) expires_at: u64,
+}
+
+impl FixedRequestDraftInput {
+    pub(crate) fn content_digest(bytes: &[u8]) -> Id {
+        Sha256::digest(bytes).into()
+    }
+
+    pub(crate) fn current(&self, time: u64) -> bool {
+        time >= self.verified_at && time < self.expires_at
+    }
+}
+
+/// The checked native draft is the owner of these expectations. This input
+/// carries data only and cannot authorize a quote, signature or payment.
+#[derive(PartialEq, Eq)]
+pub struct FixedRequestEnvelopeInput<'a> {
+    receiving: ReceivingEnvelopeInput<'a>,
+    expected: FixedRequestDraftInput,
+    payer: ContactPublicKey,
+}
+
+impl<'a> FixedRequestEnvelopeInput<'a> {
+    pub(crate) fn new(
+        bytes: &'a [u8],
+        root_hex: &str,
+        account: AccountContext,
+        expected: FixedRequestDraftInput,
+    ) -> Result<Self> {
+        if root_hex != hex::encode(expected.issuer)
+            || expected.envelope_digest != FixedRequestDraftInput::content_digest(bytes)
+        {
+            return Err(WalletError::Request);
+        }
+        Ok(Self {
+            receiving: ReceivingEnvelopeInput::new(
+                bytes,
+                root_hex,
+                account,
+                expected.destination,
+                expected.delivery_generation,
+            )?,
+            expected,
+            payer: ContactPublicKey::parse(expected.payer).map_err(|_| WalletError::Request)?,
+        })
+    }
+
+    pub(crate) fn payer(&self) -> Id {
+        self.expected.payer
+    }
+
+    fn verify(&self, trusted_now: u64) -> Result<VerifiedShareProposal> {
+        if !self.expected.current(trusted_now) {
+            return Err(WalletError::ContactExpired);
+        }
+        let proposal = verify_complete(
+            self.receiving.bytes,
+            &ShareExpectations {
+                recipient: self.receiving.intended_contact,
+                delivery: &self.receiving.expected_delivery,
+                destination: self.receiving.expected_destination,
+                payer: self.payer,
+            },
+            trusted_now,
+        )
+        .map_err(|_| WalletError::Request)?;
+        let body = proposal
+            .fixed_request()
+            .ok_or(WalletError::Request)?
+            .request()
+            .body();
+        if body.request_id != self.expected.request_id
+            || body.expires_at != self.expected.expires_at
+            || body.content_id().map_err(|_| WalletError::Request)? != self.expected.content_id
+        {
+            return Err(WalletError::Request);
+        }
+        Ok(proposal)
+    }
+
+    fn matches_payment(
+        &self,
+        leg: &crate::pndr_api::PaymentLeg,
+        request_id: Option<&str>,
+        memo: &str,
+    ) -> bool {
+        let Ok((SharePurpose::FixedRequest, _, signed)) = decode_complete(self.receiving.bytes)
+        else {
+            return false;
+        };
+        let Ok(request) = SignedFixedRequest::parse(signed) else {
+            return false;
+        };
+        let body = request.body();
+        body.requester == self.receiving.intended_contact
+            && body.request_id == self.expected.request_id
+            && leg.root_hex == hex::encode(self.expected.issuer)
+            && leg.asset_hex == hex::encode(body.asset)
+            && leg.amount == body.amount
+            && request_id.is_some_and(|id| id == hex::encode(body.request_id))
+            && memo.as_bytes() == body.memo.as_slice()
+    }
+}
+
 impl SignedInput<'_> {
     /// Join validation to the exact persisted draft row, before preparation.
     /// Returned bytes are private input, never a status or telemetry field.
@@ -116,6 +240,7 @@ impl SignedInput<'_> {
             | Self::ContextUnestablished { bytes }
             | Self::Unsupported { bytes } => bytes,
             Self::ReceivingEnvelope(input) => input.bytes,
+            Self::FixedRequestEnvelope(input) => input.receiving.bytes,
         }
     }
 
@@ -125,6 +250,14 @@ impl SignedInput<'_> {
     pub fn verify_receiving_envelope(&self, trusted_now: u64) -> Result<VerifiedShareProposal> {
         match self {
             Self::ReceivingEnvelope(input) => input.verify(trusted_now),
+            Self::FixedRequestEnvelope(input) => input.verify(trusted_now),
+            _ => Err(WalletError::Request),
+        }
+    }
+
+    pub fn verify_fixed_request_envelope(&self, trusted_now: u64) -> Result<VerifiedShareProposal> {
+        match self {
+            Self::FixedRequestEnvelope(input) => input.verify(trusted_now),
             _ => Err(WalletError::Request),
         }
     }
@@ -143,6 +276,10 @@ impl SignedInput<'_> {
                 ..
             } => validate_receiving(bytes, *intended_contact, expected_delivery, trusted_now),
             Self::ReceivingEnvelope(input) => {
+                let proposal = input.verify(trusted_now)?;
+                Ok(proposal.receiving().checked_policy().clone())
+            }
+            Self::FixedRequestEnvelope(input) => {
                 let proposal = input.verify(trusted_now)?;
                 Ok(proposal.receiving().checked_policy().clone())
             }
@@ -188,13 +325,17 @@ impl SignedInput<'_> {
                     && request_id.is_some_and(|id| id == hex::encode(body.request_id))
                     && memo.as_bytes() == body.memo.as_slice()
             }
+            Self::FixedRequestEnvelope(input) => input.matches_payment(leg, request_id, memo),
             Self::ContextUnestablished { .. } | Self::Unsupported { .. } => false,
         }
     }
 
     fn byte_count(&self) -> Option<usize> {
         let main = self.raw_input_bytes().len();
-        if matches!(self, Self::ReceivingEnvelope(_)) {
+        if matches!(
+            self,
+            Self::ReceivingEnvelope(_) | Self::FixedRequestEnvelope(_)
+        ) {
             return (main <= MAX_COMPLETE_BYTES).then_some(main);
         }
         if main > OBJECT_CAP {
@@ -311,6 +452,10 @@ fn validate_row(
         SignedInput::ReceivingEnvelope(envelope) => {
             envelope.verify(now).map_err(invalid)?;
             Ok(account_context(&envelope.expected_delivery))
+        }
+        SignedInput::FixedRequestEnvelope(envelope) => {
+            envelope.verify(now).map_err(invalid)?;
+            Ok(account_context(&envelope.receiving.expected_delivery))
         }
         SignedInput::PaymentRequest {
             bytes,

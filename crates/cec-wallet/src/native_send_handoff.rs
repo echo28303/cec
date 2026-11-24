@@ -1,22 +1,36 @@
-//! Exact protected handoff from a verified-receiving draft to its retained Send.
+//! Exact protected handoff from a verified single-payment draft to its retained Send.
 use super::*;
-use crate::native_send_planning::draft_original_id;
+use crate::native_send_planning::{
+    draft_original_id, fixed_request_original_id, issuer_request_original,
+};
 use std::{fs, fs::File, io::ErrorKind, path::PathBuf};
 
 pub(super) struct ReceivingSendRoute<'a> {
     account: &'a AccountRoute,
     id: String,
+    request: Option<(Id, Id, Id)>,
 }
 
 impl<'a> ReceivingSendRoute<'a> {
     pub(super) fn for_draft(account: &'a AccountRoute, draft: &Draft) -> Result<Option<Self>> {
-        if draft.receiving_input.is_none() {
-            return Ok(None);
-        }
         require(draft.account == account.identity)?;
+        let (id, request) = if let Some(input) = &draft.fixed_request_input {
+            (
+                fixed_request_original_id(account.digest()?, input.issuer, input.request_id),
+                Some((input.issuer, input.request_id, input.content_id)),
+            )
+        } else if draft.receiving_input.is_some() {
+            (
+                draft_original_id(account.digest()?, draft.id, draft.revision),
+                None,
+            )
+        } else {
+            return Ok(None);
+        };
         Ok(Some(Self {
             account,
-            id: draft_original_id(account.digest()?, draft.id, draft.revision),
+            id,
+            request,
         }))
     }
 
@@ -75,6 +89,32 @@ impl<'a> ReceivingSendRoute<'a> {
             client.original_route_path(&self.id).map_err(refused)? == path
                 && client.managed_original_uses_state(&parent.join("runtime-client")),
         )
+    }
+
+    fn actor_request_original(&self, client: &RuntimeClient) -> Result<Option<String>> {
+        let Some((issuer, request_id, content_id)) = self.request else {
+            return Ok(None);
+        };
+        let (content, original) = issuer_request_original(client, issuer, request_id)?;
+        require(content.is_none_or(|content| content == hex::encode(content_id)))?;
+        Ok(original)
+    }
+
+    fn check_resolved_request(
+        &self,
+        original: &OriginalCommandRoute,
+        client: &RuntimeClient,
+    ) -> Result<()> {
+        let Some((issuer, request_id, _)) = self.request else {
+            return Ok(());
+        };
+        let retained = original.resolve(client).map_err(refused)?;
+        require(matches!(
+            retained.command(),
+            TypedRuntimeCommand::ContactPayment { operation: Command::Confirm { quote, .. } | Command::Reserve { quote, .. } }
+                if quote.request_id.as_deref() == Some(&hex::encode(request_id))
+                    && matches!(quote.legs.as_slice(), [leg] if leg.payment.root_hex == hex::encode(issuer))
+        ))
     }
 }
 
@@ -143,6 +183,20 @@ impl NativeNetwork {
         ReceivingSendRoute::for_draft(account, draft)
     }
 
+    pub(crate) fn send_original_id(
+        &self,
+        token: &ViewToken,
+        account: &AccountRoute,
+        id: Id,
+        revision: Id,
+    ) -> Result<String> {
+        let route = self.receiving_send_route(token, account, id, revision)?;
+        Ok(match route {
+            Some(route) => route.id,
+            None => draft_original_id(account.digest()?, id, revision),
+        })
+    }
+
     /// Planning, review publication and approval all require the protected
     /// revision to be unassigned. Existing whole-Activity coverage plays no
     /// part in this exact lookup.
@@ -163,7 +217,8 @@ impl NativeNetwork {
             require(
                 !client
                     .check_original_route_exists(&route.id)
-                    .map_err(refused)?,
+                    .map_err(refused)?
+                    && route.actor_request_original(client)?.is_none(),
             )?;
         }
         Ok(())
@@ -193,7 +248,8 @@ impl NativeNetwork {
         require(
             !client
                 .check_original_route_exists(&route.id)
-                .map_err(refused)?,
+                .map_err(refused)?
+                && route.actor_request_original(client)?.is_none(),
         )?;
         Ok(Some(lease))
     }
@@ -206,6 +262,14 @@ impl NativeNetwork {
         account: &AccountRoute,
     ) -> Result<Option<String>> {
         match self.working_draft(token, account)? {
+            Some(DraftView {
+                format: DraftFormat::VerifiedFixedRequest(input),
+                ..
+            }) => Ok(Some(fixed_request_original_id(
+                account.digest()?,
+                input.issuer,
+                input.request_id,
+            ))),
             Some(draft) if matches!(draft.format, DraftFormat::VerifiedReceiving(_)) => Ok(Some(
                 draft_original_id(account.digest()?, draft.id, draft.revision),
             )),
@@ -225,17 +289,32 @@ impl NativeNetwork {
     ) -> Result<Option<OriginalCommandRoute>> {
         let (token, _, _, _) = self.ordinary_balance_binding(wallet, session, account)?;
         wallet.check_managed_client(session, client)?;
-        let Some(id) = self.working_draft_payment_original_id(&token, account)? else {
+        let Some(draft) = self.working_draft(&token, account)? else {
             return Ok(None);
         };
-        let route = if client.check_original_route_exists(&id).map_err(refused)? {
-            Some(self.open_original_with_client(wallet, session, account, client, &id)?)
-        } else {
-            None
+        let Some(route) = self.receiving_send_route(&token, account, draft.id, draft.revision)?
+        else {
+            return Ok(None);
         };
+        route.check_client(client)?;
+        let found = if client
+            .check_original_route_exists(&route.id)
+            .map_err(refused)?
+        {
+            Some(self.open_original_with_client(wallet, session, account, client, &route.id)?)
+        } else {
+            route.require_absent()?;
+            route
+                .actor_request_original(client)?
+                .map(|id| self.open_original_with_client(wallet, session, account, client, &id))
+                .transpose()?
+        };
+        if let Some(original) = &found {
+            route.check_resolved_request(original, client)?;
+        }
         self.draft_scope(&token, account)?;
         wallet.check_managed_client(session, client)?;
-        Ok(route)
+        Ok(found)
     }
 
     /// Finish the protected working revision of one resolved Confirm.
@@ -260,6 +339,10 @@ impl NativeNetwork {
             .ok_or(WalletError::RecoveryGuarded)?;
         require(route.id == original.local_request_id())?;
         route.check_client(client)?;
+        route.check_resolved_request(original, client)?;
+        if route.request.is_some() {
+            require(route.actor_request_original(client)?.as_deref() == Some(&route.id))?;
+        }
         let observed = self.check_original_status(wallet, session, account, client, original)?;
         require(observed.can_finish_confirmed_send())?;
         self.discard_draft_after_resolution(

@@ -300,6 +300,22 @@ impl ReceivingDetails {
         account: &AccountRoute,
         publish: impl FnOnce(&ReceivingView, Option<&[u8]>) -> T,
     ) -> Result<T> {
+        self.publish_package(network, wallet, session, account, |view, package| {
+            publish(view, package.map(ReceivingPackage::export))
+        })
+    }
+
+    /// Includes the authenticated structured package for a native composition
+    /// such as sharing a retained signed request. The existing source lease
+    /// covers both its exact policy and original bytes.
+    pub fn publish_package<T>(
+        &self,
+        network: &NativeNetwork,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        publish: impl FnOnce(&ReceivingView, Option<&ReceivingPackage>) -> T,
+    ) -> Result<T> {
         if !Arc::ptr_eq(&self.authority, &wallet.authority) {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -319,9 +335,7 @@ impl ReceivingDetails {
         }
         let view = self.cached_view(network)?;
         self.sources.with_current(|| {
-            network.publish_selected(&self.token, || {
-                publish(&view, self.package.as_ref().map(|p| p.export()))
-            })
+            network.publish_selected(&self.token, || publish(&view, self.package.as_ref()))
         })?
     }
 }

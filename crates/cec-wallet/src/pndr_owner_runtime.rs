@@ -1229,10 +1229,10 @@ fn check_selected_runtime_workers_with_custody(
     }
     .map_err(|_| Error::Configuration)?;
     let selected_binding = &permit.manifest()["pndr_binding"];
-    if s06
-        && selected_binding["schema_version"]
-            == cec_core::pndr_dpos_s06_binding::GUI_S03_R1_BINDING_SCHEMA
-    {
+    use cec_core::pndr_dpos_s06_binding::{
+        GUI_S04_R1_ROOT, GUI_S04_SERVICE_SECONDS, gui_runtime_role_root, gui_s04_request_signer,
+    };
+    if let Some(root) = gui_runtime_role_root(&selected_binding["schema_version"]).filter(|_| s06) {
         // Binding verification above authenticates the exact run and role
         // map. Selected service setup also checks the custody's real owner key
         // against this same binding before the actor is opened.
@@ -1256,14 +1256,29 @@ fn check_selected_runtime_workers_with_custody(
             Some("receive_only") => true,
             _ => return Err(Error::Configuration),
         };
-        let root = Path::new(cec_core::pndr_dpos_s06_binding::GUI_S03_R1_ROOT);
+        let correct_requests = match (root == Path::new(GUI_S04_R1_ROOT), role, &config.requests) {
+            (true, "q", Some(requests)) => {
+                let signer = gui_s04_request_signer(selected_binding).map_err(|_| Error::Configuration)?;
+                let funding_origin = crate::secret_store::read_private(&root.join("funding-origin"), 8)
+                    .map_err(|_| Error::PrivateState)?;
+                let origin = u64::from_be_bytes(funding_origin.as_slice().try_into().map_err(|_| Error::PrivateState)?);
+                requests.portable_only()
+                    && requests.signer_worker.path == signer.path
+                    && requests.signer_worker.sha256_hex == hex::encode(signer.sha256)
+                    && requests.authority_file.path == root.join("request-signer/authority")
+                    && origin.checked_add(GUI_S04_SERVICE_SECONDS) == Some(config.services.required_until)
+            }
+            (true, "q", None) => false,
+            (_, _, None) => true,
+            _ => false,
+        };
         if !descriptor.network_admission_allowed()
             || selected.restored_inputs().is_some()
             || !matches!(config.open_mode, OpenMode::Published)
             || !matches!(config.release, ReleaseSettings::Local { .. })
             || config.receive_only != receive_only
             || config.receive_only_external_abort_trade_hex.is_some()
-            || config.requests.is_some()
+            || !correct_requests
             || config.history_blocks != root.join("history")
             || config.services.clock != root.join("clock")
         {
@@ -1713,6 +1728,13 @@ impl PinnedFile {
 }
 
 impl RequestSettings {
+    pub fn portable_only(&self) -> bool {
+        self.mailbox_worker.is_none()
+            && self.incoming_kit.is_none()
+            && self.outgoing_kits.is_empty()
+            && self.incoming_floor.is_none()
+    }
+
     fn checked(self, network: Id) -> Result<RequestRuntime> {
         if self.timeout_ms == 0 || self.timeout_ms > 120_000 {
             return Err(Error::Configuration);
@@ -1766,6 +1788,7 @@ impl RequestSettings {
                     .map_err(|_| Error::ArtifactPin)?,
             ),
             authority_file: self.authority_file.private_path(16384)?,
+            authority_sha256: id(&self.authority_file.sha256_hex)?,
             mailbox,
             timeout: Duration::from_millis(self.timeout_ms),
         })

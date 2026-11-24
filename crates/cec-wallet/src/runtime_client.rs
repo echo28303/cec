@@ -4512,6 +4512,38 @@ impl RuntimeClient {
         self.contact_payment_observation(operation)
     }
 
+    /// Import only the fixed signed proposal approved by this live managed
+    /// owner. This touches the protected request index, with no financial
+    /// approval, original retention, reservation or dispatch.
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub fn import_fixed_request_authorized(
+        &self,
+        signed_request_b64: String,
+        authorization: &WireAuthorization,
+        guard: impl FnMut() -> runtime_ipc::Result<()>,
+    ) -> Result<Option<String>> {
+        use crate::pndr_api::{Command, Response};
+        self.managed_identity()?;
+        let operation = Command::ImportFixedRequest { signed_request_b64 };
+        let response = self.managed_call_guarded(
+            TypedRuntimeCommand::ContactPayment {
+                operation: operation.clone(),
+            },
+            Some(authorization),
+            guard,
+        )?;
+        match (response.status, response.contact_payment) {
+            (ResponseStatus::Observed, Some(reply)) if reply.valid_for(&operation) => {
+                match reply {
+                    Response::RequestOriginal { original_command_id, .. } => Ok(original_command_id),
+                    _ => Err(ClientError::Invalid),
+                }
+            }
+            (ResponseStatus::Refused, _) => Err(ClientError::RuntimeRefused),
+            _ => Err(ClientError::UnknownQueryOriginal),
+        }
+    }
+
     /// Reopen the exact contact acceptance from the managed owner. Absence
     /// does not grant a new attempt if the local original has crossed the
     /// attempt boundary or its protected record is unavailable.
@@ -5247,6 +5279,25 @@ impl RuntimeClient {
         memo: String,
         valid_until: u64,
     ) -> Result<RetainedCommand> {
+        self.retain_fixed_request_with_policy(
+            command_id, payer_rule, asset_hex, amount, memo, valid_until, None,
+        )
+    }
+
+    /// The exact native receiving commitment reviewed by the issuer must still
+    /// own this request when the actor admits it.
+    #[cfg(feature = "pndr-send-candidate")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn retain_fixed_request_with_policy(
+        &self,
+        command_id: String,
+        payer_rule: crate::pndr_api::FixedPayerRule,
+        asset_hex: String,
+        amount: u64,
+        memo: String,
+        valid_until: u64,
+        receiving_policy_commitment_hex: Option<String>,
+    ) -> Result<RetainedCommand> {
         self.retain(TypedRuntimeCommand::ContactPayment {
             operation: crate::pndr_api::Command::CreateFixedRequest {
                 command_id,
@@ -5255,8 +5306,100 @@ impl RuntimeClient {
                 amount,
                 memo,
                 valid_until,
+                receiving_policy_commitment_hex,
             },
         })
+    }
+
+    /// One bounded page of authenticated reconnect originals. File names only
+    /// select candidates. The protected record supplies the exact intent.
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    pub fn fixed_request_reconnect_page(
+        &self,
+        after: Option<&str>,
+        limit: u16,
+    ) -> Result<(Vec<RetainedCommand>, Option<String>)> {
+        use crate::pndr_api::{Command, FIXED_REQUEST_PAGE_LIMIT, hex_id};
+        self.managed_identity()?;
+        if !after.is_none_or(|after| hex_id(after, 32))
+            || !(1..=FIXED_REQUEST_PAGE_LIMIT).contains(&limit)
+        {
+            return Err(ClientError::Invalid);
+        }
+        let limit = usize::from(limit);
+        let mut ids = std::collections::BTreeSet::new();
+        let mut more = false;
+        for entry in fs::read_dir(&self.state).map_err(|_| ClientError::Io)? {
+            let name = entry.map_err(|_| ClientError::Io)?.file_name();
+            let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".request.json"))
+                .filter(|id| hex_id(id, 32) && after.is_none_or(|after| *id > after))
+            else {
+                continue;
+            };
+            ids.insert(id.to_owned());
+            if ids.len() > limit {
+                ids.pop_last();
+                more = true;
+            }
+        }
+        let next = ids.last().filter(|_| more).cloned();
+        let mut originals = Vec::new();
+        for id in ids {
+            let retained = self.load(&id)?;
+            if matches!(retained.command(), TypedRuntimeCommand::ContactPayment {
+                operation: Command::CreateFixedRequest { command_id, .. },
+            } if command_id == &id)
+            {
+                originals.push(retained);
+            }
+        }
+        self.check_live()?;
+        Ok((originals, next))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    pub fn fixed_request_reconnect(&self, id: &str) -> Result<Option<RetainedCommand>> {
+        use crate::pndr_api::{Command, hex_id};
+        self.managed_identity()?;
+        if !hex_id(id, 32) {
+            return Err(ClientError::Invalid);
+        }
+        match fs::symlink_metadata(self.request_path(id)?) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(ClientError::Io),
+            Ok(_) => (),
+        }
+        let retained = self.load(id)?;
+        if !matches!(retained.command(), TypedRuntimeCommand::ContactPayment {
+            operation: Command::CreateFixedRequest { command_id, .. },
+        } if command_id == id)
+        {
+            return Err(ClientError::Context);
+        }
+        Ok(Some(retained))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    pub fn fixed_request_delivery_evidence(
+        &self,
+        retained: &RetainedCommand,
+    ) -> Result<OriginalDeliveryEvidence> {
+        let current = self
+            .fixed_request_reconnect(retained.local_request_id())?
+            .ok_or(ClientError::Context)?;
+        if current.request_sha256_hex() != retained.request_sha256_hex() {
+            return Err(ClientError::Context);
+        }
+        let locked = self.has_original_delivery_lock(retained.local_request_id())?;
+        let evidence = match self.read_recorded_response(&current) {
+            Ok(None) if !locked => OriginalDeliveryEvidence::RetainedUnattempted,
+            Err(ClientError::UnknownQueryOriginal) if locked => OriginalDeliveryEvidence::AttemptLockOnly,
+            Ok(Some(_)) if locked => OriginalDeliveryEvidence::AttemptReceipt,
+            Ok(_) | Err(ClientError::UnknownQueryOriginal) => return Err(ClientError::Context),
+            Err(error) => return Err(error),
+        };
+        self.check_live()?;
+        Ok(evidence)
     }
 
     /// Explicitly reselect the same unsigned request original with fresh native

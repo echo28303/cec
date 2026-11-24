@@ -60,6 +60,39 @@ fn incoming_request_original_contract_is_strict_and_never_approval() {
     assert!(!original.valid_for(&Command::Query {
         command_id: "ab".repeat(16)
     }));
+    let issuer_root_hex = hex::encode(issuer.public_key().contact_exchange_bytes());
+    let request_id = hex::encode(request.body().request_id);
+    let content_id_hex = hex::encode(request.body().content_id().unwrap());
+    let qualified = Command::IssuerRequestOriginal {
+        request_id: request_id.clone(),
+        issuer_root_hex: issuer_root_hex.clone(),
+    };
+    assert!(qualified.command_id().is_none());
+    assert!(
+        serde_json::from_slice::<Command>(&serde_json::to_vec(&qualified).unwrap())
+            .is_ok_and(|decoded| decoded == qualified)
+    );
+    let linked = Response::IssuerRequestOriginal {
+        request_id: request_id.clone(),
+        issuer_root_hex: issuer_root_hex.clone(),
+        content_id_hex: Some(content_id_hex),
+        original_command_id: Some("ab".repeat(16)),
+    };
+    assert!(linked.valid_for(&qualified));
+    assert!(!linked.valid_for(&lookup));
+    assert!(!linked.valid_for(&Command::IssuerRequestOriginal {
+        request_id: request_id.clone(),
+        issuer_root_hex: "0b".repeat(32),
+    }));
+    assert!(
+        !Response::IssuerRequestOriginal {
+            request_id,
+            issuer_root_hex,
+            content_id_hex: None,
+            original_command_id: Some("ab".repeat(16)),
+        }
+        .valid_for(&qualified)
+    );
     let typed = cec_wallet::runtime_ipc::TypedRuntimeCommand::ContactPayment {
         operation: command.clone(),
     };

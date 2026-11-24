@@ -132,6 +132,49 @@ impl WalletStore {
             .map(|v| FixedRequestBody::parse(&v.body).map_err(|_| WalletError::Artifact))
             .transpose()
     }
+    /// Page the existing creation index. V2 rows advance the cursor but only
+    /// v3 creation IDs leave this reader. Query checks the matching body,
+    /// encrypted observation and dispatch/result before exposing any terms.
+    pub(crate) fn fixed_request_creation_page(
+        &mut self,
+        after: Option<[u8; 16]>,
+        limit: u16,
+    ) -> Result<(Vec<[u8; 16]>, Option<[u8; 16]>)> {
+        self.ensure_committed()?;
+        if !(1..=crate::pndr_api::FIXED_REQUEST_PAGE_LIMIT).contains(&limit) {
+            return Err(WalletError::Limit);
+        }
+        let prefix = CurrentIndexKey::new(CREATION)?;
+        let mut lower = match after {
+            Some(id) => command_key(CREATION, &id)?.as_bytes().to_vec(),
+            None => prefix.as_bytes().to_vec(),
+        };
+        if after.is_some() {
+            lower.push(0);
+        }
+        let mut upper = prefix.as_bytes().to_vec();
+        *upper.last_mut().ok_or(WalletError::Artifact)? += 1;
+        let page = self.engine.range(
+            Some(&lower),
+            Some(&upper),
+            None,
+            usize::from(limit),
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        let mut commands = Vec::with_capacity(page.rows.len());
+        let mut last = None;
+        for (key, raw) in page.rows {
+            let row: RequestCreation = decode(&raw)?;
+            if key != command_key(CREATION, &row.command)?.as_bytes() {
+                return Err(WalletError::Artifact);
+            }
+            if !row.body.starts_with(b"PNDRS25R\x02") {
+                commands.push(row.command);
+            }
+            last = Some(row.command);
+        }
+        Ok((commands, last.filter(|_| page.next.is_some())))
+    }
     pub(crate) fn pndr_workflow_begin_fixed_request(
         &mut self,
         command: [u8; 16],

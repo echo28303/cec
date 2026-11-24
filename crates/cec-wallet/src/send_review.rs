@@ -9,12 +9,40 @@ use crate::{
     fee_estimator::{Advice, FeeEstimate},
     native_amounts::{Amount, Precision},
     ordinary_balances::OrdinaryBalanceCut,
-    pndr_api::{Quote, ServiceAllowance},
+    pndr_api::{FixedPayerRule, Quote, ServiceAllowance},
     send_plan_policy::{DeadlineChoice, FeeChoice},
     send_planning::{PlanningConstraint, SendPlanData},
 };
 use serde::Serialize;
 use std::{collections::BTreeMap, fmt::Write};
+
+/// Signed request details joined by the native owner to this exact Review.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct FinancialRequestReview {
+    pub request_id: String,
+    pub content_id: String,
+    pub issuer_root_hex: String,
+    pub payer_rule: FixedPayerRule,
+    pub requester_memo: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+}
+
+impl FinancialRequestReview {
+    pub(crate) fn from_signed(body: &cec_crypto::pndr_contacts::FixedRequestBody) -> Result<Self> {
+        Ok(Self {
+            request_id: hex::encode(body.request_id),
+            content_id: hex::encode(body.content_id().map_err(|_| WalletError::Request)?),
+            issuer_root_hex: hex::encode(body.requester.contact_exchange_bytes()),
+            payer_rule: FixedPayerRule::from_native(&body.payer_rule),
+            requester_memo: std::str::from_utf8(&body.memo)
+                .map_err(|_| WalletError::Request)?
+                .to_owned(),
+            issued_at: body.issued_at,
+            expires_at: body.expires_at,
+        })
+    }
+}
 
 /// Full exact asset identity and quantity. Atoms and decimal units are strings;
 /// no floating point, locale conversion, rounding or identity shortening occurs.
@@ -93,6 +121,8 @@ pub struct FinancialReviewView {
     pub recipient_valid_until: u64,
     pub sender_valid_until: u64,
     pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<FinancialRequestReview>,
     pub request_valid_until: Option<u64>,
     pub quote_valid_until: u64,
     pub plan_valid_until: u64,
@@ -192,6 +222,7 @@ impl FinancialReviewView {
             recipient_valid_until: plan.recipient_valid_until,
             sender_valid_until: plan.sender_valid_until.ok_or(WalletError::Request)?,
             request_id: quote.request_id.clone(),
+            request: None,
             request_valid_until: plan.request_valid_until,
             quote_valid_until: quote.valid_until,
             plan_valid_until: plan.plan_valid_until,
@@ -274,6 +305,17 @@ impl FinancialReviewView {
             self.sender_valid_until
         );
         line!("Request ID", self.request_id.as_deref().unwrap_or("None"));
+        if let Some(request) = &self.request {
+            line!("Signed request content ID", request.content_id);
+            line!("Requester contact root", request.issuer_root_hex);
+            line!("Request issued (service clock)", request.issued_at);
+            match &request.payer_rule {
+                FixedPayerRule::AnyPayer => line!("Payer rule", "Any payer"),
+                FixedPayerRule::RestrictedPayer { root_hex } => {
+                    line!("Intended payer contact root", root_hex)
+                }
+            }
+        }
         line!(
             "Request expires (service clock)",
             self.request_valid_until
@@ -285,7 +327,12 @@ impl FinancialReviewView {
             self.plan_valid_until
         );
         line!("Service coverage", self.service_allowance);
-        line!("Recipient message", format!("{:?}", self.recipient_message));
+        let memo_label = if self.request.is_some() {
+            "Signed requester memo"
+        } else {
+            "Recipient message"
+        };
+        line!(memo_label, format!("{:?}", self.recipient_message));
         line!("Message audience", self.message_audience);
         render_notices(
             &mut text,
