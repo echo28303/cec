@@ -269,6 +269,13 @@ pub struct StakeRoster {
     pub groups: Vec<UnstakeGroupStatus>,
 }
 
+/// Trusted host admission facts. The host keeps these out of renderer DATA,
+/// including when the roster is hidden by the current privacy setting.
+pub struct StakeRosterAdmission {
+    pub unresolved_original: bool,
+    pub unfinished_group: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StakeStage {
@@ -1418,7 +1425,7 @@ impl LocalStakingWallet<'_> {
         network: &NativeNetwork,
         account: &AccountRoute,
         deadline: Instant,
-        publish: impl FnOnce(&DisplayValue<StakeRoster>) -> T,
+        publish: impl FnOnce(&DisplayValue<StakeRoster>, StakeRosterAdmission) -> T,
     ) -> Result<T> {
         const MAX_RECORDS: usize = 256;
         const MAX_GROUPS: usize = 64;
@@ -1488,12 +1495,18 @@ impl LocalStakingWallet<'_> {
             trust
                 .with_staking_cut(&cut, || {
                     unexpired(deadline)?;
+                    let admission = StakeRosterAdmission {
+                        unresolved_original: originals
+                            .iter()
+                            .any(|original| original.phase != StakeOriginalPhase::Confirmed),
+                        unfinished_group: groups.iter().any(|group| !group.complete),
+                    };
                     let roster = StakeRoster {
                         cut: cut.display(false),
                         originals,
                         groups,
                     };
-                    Ok(publish(&DisplayValue::project(roster, hide)))
+                    Ok(publish(&DisplayValue::project(roster, hide), admission))
                 })
                 .map_err(refused)
         })??

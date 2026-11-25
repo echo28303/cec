@@ -33,8 +33,8 @@ pub use staking_actions::{
     StakeActionPreview, StakeActionReview, StakeContinuation, StakeContinuationReview,
     StakeEntryDecision, StakeEntryOutputReview, StakeEntryRealizationReview,
     StakeOriginal, StakeOriginalPhase, StakeOriginalStatus, StakeRealization, StakeRealizationRequest,
-    StakeRoster, StakeStage, StakeStageResult, StakeSubmissionObservation, UnstakeAllPreview,
-    UnstakeAllReview, UnstakeGroupStatus,
+    StakeRoster, StakeRosterAdmission, StakeStage, StakeStageResult, StakeSubmissionObservation,
+    UnstakeAllPreview, UnstakeAllReview, UnstakeGroupStatus,
 };
 pub use crate::native_chain_trust::{NativeTrustError, NativeTrustInput};
 use crate::{
