@@ -466,6 +466,7 @@ fn fixture_accounting(
     request: &NativeRequest,
     genesis: &ApplicationGenesis,
     deadline: Instant,
+    gui: bool,
 ) {
     use cec_nam::{
         dpos,
@@ -507,11 +508,36 @@ fn fixture_accounting(
             fees += u128::from(candidate.body.fee);
             principal += u128::from(amount);
             payouts += u128::from(claim.payout_atoms);
-            assert!(originals.insert(hex::encode(row.tx), json!({
+            let mut counted = json!({
                 "height":row.height, "index":row.index, "action":claim.action as u8,
                 "candidate_sha256":hex::encode(Sha256::digest(&row.payment)),
                 "fee":candidate.body.fee, "principal":amount, "payout":claim.payout_atoms,
-            })).is_none());
+            });
+            if gui {
+                let metadata = |entry: &dpos::Metadata| {
+                    json!({
+                        "pool":hex::encode(entry.pool), "role":entry.role as u8,
+                        "class":entry.class as u8, "units":entry.units.get().to_string(),
+                        "effective_height":entry.effective_height,
+                        "maturity_seconds":entry.maturity_seconds.to_string(),
+                        "metadata_sha256":hex::encode(Sha256::digest(entry.encode().unwrap())),
+                    })
+                };
+                counted["ordinary_inputs"] = json!(candidate.body.nullifiers.iter()
+                    .map(|entry| hex::encode(entry.bytes())).collect::<Vec<_>>());
+                counted["ordinary_outputs"] = json!(candidate.body.outputs.iter()
+                    .map(|entry| hex::encode(entry.bytes())).collect::<Vec<_>>());
+                counted["claim_inputs"] = json!(claim.nullifiers.iter().zip(&claim.inputs)
+                    .map(|(nullifier, entry)| json!({
+                        "nullifier":hex::encode(nullifier.bytes()), "metadata":metadata(entry),
+                    })).collect::<Vec<_>>());
+                counted["claim_outputs"] = json!(claim.outputs.iter()
+                    .map(|(commitment, entry)| json!({
+                        "commitment":hex::encode(commitment.bytes()), "metadata":metadata(entry),
+                    })).collect::<Vec<_>>());
+                counted["target_atoms"] = json!(claim.target_atoms);
+            }
+            assert!(originals.insert(hex::encode(row.tx), counted).is_none());
         }
         let quanta = u128::from(dpos::Q);
         let mut pool_quanta = 0;
@@ -624,30 +650,38 @@ async fn live_owner_phase() {
     let start = Instant::now();
     let (genesis, addresses) = load_genesis(&native, root, deadline);
     timing("pinned_genesis_load", start);
-    let enroll = request.phase == "fixture-enroll";
+    let gui = request.phase.starts_with("s08-gui-fixture-");
+    let enroll = matches!(
+        request.phase.as_str(),
+        "fixture-enroll" | "s08-gui-fixture-enroll"
+    );
     let accounting = matches!(
         request.phase.as_str(),
-        "fixture-accounting-before" | "fixture-accounting-after"
+        "fixture-accounting-before"
+            | "fixture-accounting-after"
+            | "s08-gui-fixture-accounting-before"
+            | "s08-gui-fixture-accounting-after"
     );
     if enroll || accounting {
+        let prefix = if gui { "wallet-gui-s08-" } else { "w21-s06-" };
         assert!(
             s01_candidate
                 && root
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("w21-s06-"))
+                    .is_some_and(|name| name.starts_with(prefix) && name.len() > prefix.len())
                 && native.deposit.is_none(),
-            "W21 S06 fixture enrollment requires an independent S01 selection"
+            "fixture phase requires its own independent S01 selection"
         );
     }
     if accounting {
-        fixture_accounting(&request.phase, root, &native, &genesis, deadline);
+        fixture_accounting(&request.phase, root, &native, &genesis, deadline, gui);
         return;
     }
     let submit = match request.phase.as_str() {
         "submit" if !membership => true,
         "reserve" if membership => true,
-        "continue" | "confirm" | "fixture-enroll" => false,
+        "continue" | "confirm" | "fixture-enroll" | "s08-gui-fixture-enroll" => false,
         "confirm-retained" | "recover-reserve" if membership => false,
         "audit" => {
             audit(root, &native, &genesis, deadline);
@@ -774,7 +808,7 @@ async fn live_owner_phase() {
         if enroll {
             println!(
                 "A7_OWNER_RESULT {}",
-                json!({"phase":"fixture-enroll","height":native.history_height})
+                json!({"phase":request.phase,"height":native.history_height})
             );
         } else if submit {
             let deposit = native.deposit.expect("one selected original Deposit");
