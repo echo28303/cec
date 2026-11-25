@@ -274,6 +274,11 @@ pub struct StakeRoster {
 pub struct StakeRosterAdmission {
     pub unresolved_original: bool,
     pub unfinished_group: bool,
+    scope: Scope,
+    cut: StakingPublicCut,
+    chain: ChainDispatch,
+    selection: Id,
+    generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1418,6 +1423,33 @@ impl LocalStakingWallet<'_> {
         })
     }
 
+    /// Revalidate the exact owner and signed cut that produced these admission
+    /// facts. A reopened writer can use them only while the private head and
+    /// wallet generation still match. This authorizes no financial effect.
+    pub fn check_stake_roster_admission(
+        &mut self,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+        mark: &StakeRosterAdmission,
+    ) -> Result<()> {
+        mark.scope.check(self, network, account)?;
+        mark.chain.check_selected_view(&self.wallet.view)?;
+        let store = &mut self.wallet.wallet.store;
+        if self.wallet.view.selection_hash() != mark.selection
+            || store.generation() != mark.generation
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        store.check_joint_selection(mark.selection)?;
+        self.native
+            .authority
+            .chain_trust()
+            .map_err(refused)?
+            .ok_or(WalletError::RecoveryGuarded)?
+            .with_staking_cut(&mark.cut, || ())
+            .map_err(refused)
+    }
+
     /// Discover this account's durable staking originals and groups. This is
     /// a passive read. It cannot allocate plans, prove or submit anything.
     pub fn publish_stake_roster<T>(
@@ -1453,6 +1485,7 @@ impl LocalStakingWallet<'_> {
         let store = &mut self.wallet.wallet.store;
         store.check_joint_selection(selection)?;
         store.audit_dpos_owner()?;
+        let generation = store.generation();
         let mut cursor = None;
         let mut originals = Vec::new();
         let mut phases = BTreeMap::new();
@@ -1490,8 +1523,13 @@ impl LocalStakingWallet<'_> {
         }
         scope.check(self, network, account)?;
         chain.check_selected_view(&self.wallet.view)?;
-        self.wallet.wallet.store.check_joint_selection(selection)?;
-        network.publish_activity(&scope.token, |hide| {
+        let store = &mut self.wallet.wallet.store;
+        store.check_joint_selection(selection)?;
+        if store.generation() != generation {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let token = scope.token.clone();
+        network.publish_activity(&token, |hide| {
             trust
                 .with_staking_cut(&cut, || {
                     unexpired(deadline)?;
@@ -1500,6 +1538,11 @@ impl LocalStakingWallet<'_> {
                             .iter()
                             .any(|original| original.phase != StakeOriginalPhase::Confirmed),
                         unfinished_group: groups.iter().any(|group| !group.complete),
+                        scope,
+                        cut: cut.clone(),
+                        chain,
+                        selection,
+                        generation,
                     };
                     let roster = StakeRoster {
                         cut: cut.display(false),
