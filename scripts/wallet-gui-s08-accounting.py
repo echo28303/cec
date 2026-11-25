@@ -2,12 +2,14 @@
 """Join ordinary S08 app originals to independent signed S01 accounting."""
 
 import argparse
+import base64
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import stat
+import struct
 import subprocess
 import time
 
@@ -23,6 +25,9 @@ ACTIONS = {"delegate": 18, "realize_entry": 19, "exit": 8, "realize_exit": 9, "u
 SOURCE = Path(__file__).resolve().parents[1]
 SELECTOR = "protected_setup::dpos_b10_a7_native::live_owner_phase"
 FEATURES = "pndr-local-network-candidate,wallet-accounts-candidate"
+SEGMENT_TAG = b"CECRSG01"
+SEGMENT_BODY_BYTES = 384
+SEGMENT_BLOCKS = 20
 
 
 def sha(path):
@@ -134,6 +139,112 @@ def submitted_at(history, height):
          and successor["block_id"] == signed["commit"]["block_id"], "S08_ORIGINAL_INCLUSION_SUCCESSOR_JOIN")
     return {"inclusion_block_sha256": sha(block_path), "successor_block_sha256": sha(successor_path),
             "successor_commit_sha256": sha(commit_path)}
+
+
+def segment_body(raw):
+    entry = base64.b64decode(raw, validate=True)
+    need(len(entry) == 4 + SEGMENT_BODY_BYTES and struct.unpack_from("<I", entry)[0] == SEGMENT_BODY_BYTES
+         and entry[4:12] == SEGMENT_TAG, "S08_SIGNED_TAIL_CONTAINS_OTHER_ENTRY")
+    return entry[4:]
+
+
+def segment_transition(history, block, tx, permit):
+    body = segment_body(tx)
+    height = int(block["header"]["height"])
+    generation = struct.unpack_from("<Q", body, 200)[0]
+    end, cut = struct.unpack_from("<QQ", body, 240)
+    need(generation > 0 and end == generation * SEGMENT_BLOCKS == cut + 2 == height + 1,
+         "S08_EXACT_SEGMENT_COORDINATE")
+    fields = ("network_id_hex", "config_hash_hex", "proof_profile_id_hex", "genesis_hash_hex", "engine_genesis_sha256_hex")
+    need(all(body[40 + index * 32:72 + index * 32].hex() == permit[field] for index, field in enumerate(fields))
+         and body[256:288].hex() == block["header"]["app_hash"].lower()
+         and body[288:320].hex() == block["header"]["last_block_id"]["hash"].lower()
+         and body[320:352] != bytes(32) and body[352:384] != bytes(32), "S08_EXACT_SEGMENT_CONTEXT_AND_PREDECESSOR_CUT")
+    if generation > 1:
+        previous_height = height - SEGMENT_BLOCKS
+        prior = read_json(history / f"block-{previous_height}.json")["result"]["block"]["data"]["txs"] or []
+        bodies = [segment_body(raw) for raw in prior if base64.b64decode(raw, validate=True)[4:12] == SEGMENT_TAG]
+        need(len(bodies) == 1 and bodies[0][:200] == body[:200], "S08_PRIOR_SIGNED_SEGMENT")
+        domain = b"CEC/retained-history-segment-selection/v1"
+        predecessor = hashlib.sha256(struct.pack("<Q", len(domain)) + domain
+                                     + struct.pack("<Q", len(bodies[0])) + bodies[0]).digest()
+    else:
+        predecessor = bytes(32)
+    need(body[208:240] == predecessor, "S08_EXACT_SEGMENT_PREDECESSOR")
+    return {"height": height, "generation": generation, "sha256": hashlib.sha256(body).hexdigest()}
+
+
+def verify_tail(stage, comparison, journey, privacy, output):
+    need(all(path.is_relative_to(stage) for path in (comparison, journey, privacy)) and output.parent == stage,
+         "S08_PRIVATE_TAIL_EVIDENCE_SCOPE")
+    paid = read_json(comparison)
+    privacy_result = read_json(privacy)
+    need(paid["status"] == privacy_result["result"] == "PASS", "S08_SUCCESSFUL_PRIOR_ACCOUNTING_AND_PRIVACY")
+    original_ids = sorted(item["original"] for item in paid["originals"].values())
+    post = privacy_result["checks"]["zero_effect_roster"]
+    need(post == privacy_result["checks"]["zero_effect_baseline"]
+         and sorted(post["originals"]) == original_ids and post["liquid"] == paid["protected_owner"]["after"],
+         "S08_UNCHANGED_PRIVACY_PROTECTED_ROSTER_AND_LIQUID")
+    for transaction, verified in paid["originals"].items():
+        row = post["originals"][verified["original"]]
+        need(row["phase"] == "confirmed" and row["allowed_stages"] == [] and row["transaction"] == transaction
+             and row["candidate_sha256"] == verified["signed_effect"]["candidate_sha256"]
+             and int(row["confirmed_height"]) == verified["inclusion"], "S08_UNCHANGED_PRIVACY_SIGNED_ORIGINAL")
+    need(sha(journey) == paid["journey_sha256"], "S08_EXACT_FINANCIAL_GROUP_RECEIPT")
+    group = read_json(journey)["group"]
+    need(set(post["groups"]) == {group["group"]}, "S08_UNCHANGED_PRIVACY_GROUP")
+    checked_children = lambda value: [(row["original"], row["state"]) for row in value["positions"]]
+    post_group = post["groups"][group["group"]]
+    need(post_group["complete"] and checked_children(post_group) == checked_children(group["completed"]),
+         "S08_UNCHANGED_PRIVACY_GROUP_LINKAGE")
+    root = stage.parent
+    floors = read_json(stage / "stopped-signers.json")
+    cleanup_path = stage / "cleanup.json"
+    cleanup = read_json(cleanup_path)
+    need(set(floors) == {"0", "1", "2", "3"} and cleanup and all(
+        row["group_empty"] and not row["forced"] for row in cleanup), "S08_JOINED_NATIVE_TAIL")
+    sink = stage / "signed-cut.json"
+    last = read_json(sink)
+    signed_height = last["height"] + 1
+    first = paid["after"]["height"] + 1
+    need(first <= signed_height and all(int(item["floor_height"]) == signed_height for item in floors.values()),
+         "S08_STOPPED_FLOORS_MATCH_LAST_ARCHIVED_SIGNED_HEADER")
+    selection = read_json(stage / "selection.json")
+    helper = Path(selection["history_helper"]["path"])
+    prepared = read_json(root / "prepared.json")
+    history = root / "history"
+    genesis = root / "engine-genesis.json"
+    need(helper == root / "bin/helper" and sha(helper) == selection["history_helper"]["sha256_hex"]
+         and sha(genesis) == prepared["genesis_sha256"], "S08_TAIL_OBSERVER_GENESIS_PROVENANCE")
+    for cut in (paid["after"], last):
+        height = cut["height"] + 1
+        successor = stage / f"independent-header-{height}.json"
+        need(str(successor) == cut["successor"]["path"] and sha(successor) == cut["successor"]["sha256_hex"],
+             "S08_EXACT_TAIL_SUCCESSOR")
+        pinned = read_json(successor)
+        accepted = read_json(history / f"block-{height}.json")["result"]["block_id"]["hash"].lower()
+        need(pinned["header_height"] == height and pinned["header_hash"] == accepted,
+             "S08_INDEPENDENT_TAIL_HEADER_BINDING")
+    frame, errors = output.with_suffix(".verified.bin"), output.with_suffix(".stderr")
+    with frame.open("xb") as log, errors.open("xb") as error_log:
+        subprocess.run([helper, "--cec-dpos-s01-candidate", "--verify-evidence", "--genesis", genesis,
+                        "--genesis-sha256", prepared["genesis_sha256"], "--height", str(signed_height),
+                        "--blocks", history], stdin=subprocess.DEVNULL, stdout=log, stderr=error_log, check=True)
+    permit = read_json(root / "authorization.json")
+    for height in range(first - 1, signed_height):
+        submitted_at(history, height)
+    segments = []
+    for height in range(first, signed_height + 1):
+        block = read_json(history / f"block-{height}.json")["result"]["block"]
+        for tx in block["data"]["txs"] or []:
+            segments.append(segment_transition(history, block, tx, permit))
+    write_json(output, {"status": "PASS", "last_paid_audit_cut": paid["after"], "stopped_final_cut": last,
+                        "signed_blocks_checked": signed_height - first + 1,
+                        "segment_rollovers": segments, "new_financial_entries": 0,
+                        "paid_receipt_sha256": sha(comparison), "private_privacy_receipt_sha256": sha(privacy),
+                        "signed_tail_proof_sha256": sha(frame), "stopped_signers_sha256": sha(stage / "stopped-signers.json"),
+                        "shutdown_receipt_sha256": sha(cleanup_path)})
+    print(output)
 
 
 def checked_effect(observed, retained, quanta):
@@ -329,14 +440,20 @@ def main():
     comparison = phases.add_parser("compare")
     for name in ("stage", "journey", "readiness", "before-owner", "after-owner", "output"):
         comparison.add_argument(f"--{name}", type=Path, required=True)
+    tail = phases.add_parser("verify-tail")
+    for name in ("stage", "comparison", "journey", "privacy", "output"):
+        tail.add_argument(f"--{name}", type=Path, required=True)
     args = parser.parse_args()
     if args.phase == "build-owner":
         build_owner(args)
     elif args.phase == "observe-owner":
         observe_owner(args)
-    else:
+    elif args.phase == "compare":
         compare(canonical(args.stage), canonical(args.journey), canonical(args.readiness),
                 canonical(args.before_owner), canonical(args.after_owner), canonical(args.output))
+    else:
+        verify_tail(canonical(args.stage), canonical(args.comparison), canonical(args.journey),
+                    canonical(args.privacy), canonical(args.output))
 
 
 if __name__ == "__main__":
