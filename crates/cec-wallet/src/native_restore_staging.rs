@@ -823,6 +823,9 @@ impl StagedRestore {
         let mut life = self.life.shared.lock().map_err(guarded)?;
         require(!life.revoked)?;
         catalog.check_pending()?;
+        if life.catalogs.iter().any(|route| route.same_route(catalog)) {
+            return Ok(());
+        }
         // Retain every route: a second opening cannot sever an earlier one's
         // lock route, including after an unavailable provider or lost response.
         require(life.catalogs.len() < 64)?;
@@ -844,6 +847,14 @@ impl StagedRestore {
             ciphertext_digest: source.ciphertext_digest,
             ciphertext_len: source.ciphertext_len,
         })
+    }
+
+    /// Probe original child presence for choosing Open or Resume. Presence
+    /// alone does not authenticate promotion, current authority or an effect.
+    pub fn catalog_promotion_present(&self) -> Result<bool> {
+        self.life.check()?;
+        let present = self.custody.catalog_promotion_present()?;
+        self.life.publish(|| present)
     }
 
     /// Pure projection of already authenticated local results: no acquisition,

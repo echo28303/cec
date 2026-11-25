@@ -2179,6 +2179,7 @@ impl Driver {
                 || l::is_dpos_b06_root(&root)
                 || l::is_wallet_s09_root(&root)
                 || l::is_wallet_s05b_root(&root)
+                || l::is_wallet_gui_s11_root(&root)
                 || l::is_wallet_s07r1_root(&root)
                 || l::is_wallet_w06_s06_root(&root)
                 || l::is_wallet_w06_s09_root(&root)

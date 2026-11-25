@@ -966,7 +966,7 @@ fn authenticate_current_delivery_original(kit: &Path, scopes: &[OriginalReadScop
     }
 }
 
-// The extension is confined to the two explicitly selected receiver routes.
+// The extension is confined to the explicitly selected receiver routes.
 // The path selects a destination only; its encrypted record is authenticated by
 // the native owner, and the worker receives bounded scoped bytes explicitly.
 fn receiver_discovery_route(kit: &Path) -> Option<(PathBuf, bool)> {
@@ -985,6 +985,10 @@ fn receiver_discovery_route(kit: &Path) -> Option<(PathBuf, bool)> {
         _ => return None,
     };
     let inputs = kit.parent()?;
+    let s11 = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_GUI_S11_ROOT);
+    if inputs.as_os_str() == s11.join("c/recovered/owner").as_os_str() {
+        return Some((s11.join("p"), receive));
+    }
     if inputs.file_name()? != "owner" {
         return None;
     }

@@ -18,6 +18,9 @@ struct Shared {
 #[derive(Clone)]
 pub struct CatalogLifecycle(Arc<Shared>);
 impl CatalogLifecycle {
+    pub(crate) fn same_route(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     /// Move an existing opening's event route to its next opaque native stage.
     /// The revoked bit is never reset, including between two factor prompts.
     pub(super) fn bind_authority(&self, gate: &Arc<InteractiveAuthority>) -> Result<()> {
@@ -95,7 +98,22 @@ pub struct CatalogOpening {
     lifecycle: CatalogLifecycle,
     completed: bool,
 }
+/// Independently installed native selection for resuming one original
+/// owner-preparation candidate while reopening staged Catalog custody.
+pub struct StagedOwnerOriginal<'a> {
+    pub path: cec_wallet_keys::DerivationPath,
+    pub operation: Id,
+    pub destination: &'a Path,
+}
+
 impl CatalogOpening {
+    /// Attach the existing restore lifecycle before collecting a credential.
+    pub fn bind_staged_lifecycle(
+        &self,
+        staged: &crate::native_restore_staging::StagedRestore,
+    ) -> Result<()> {
+        staged.bind_catalog_lifecycle(&self.lifecycle)
+    }
     pub(super) fn finish_owner<T>(
         mut self,
         work: impl FnOnce() -> Result<(T, Arc<InteractiveAuthority>)>,
@@ -175,12 +193,58 @@ impl CatalogOpening {
         current: Credential<'_>,
         endpoints: [PathBuf; 2],
     ) -> Result<(NativeCatalog, Session)> {
+        self.open_staged_catalog_inner(staged, current, endpoints, None)
+    }
+
+    pub fn open_staged_catalog_with_owner_recovery(
+        self,
+        staged: &crate::native_restore_staging::StagedRestore,
+        current: Credential<'_>,
+        endpoints: [PathBuf; 2],
+        original: StagedOwnerOriginal<'_>,
+    ) -> Result<(NativeCatalog, Session)> {
+        self.open_staged_catalog_inner(staged, current, endpoints, Some(original))
+    }
+
+    fn open_staged_catalog_inner(
+        self,
+        staged: &crate::native_restore_staging::StagedRestore,
+        current: Credential<'_>,
+        endpoints: [PathBuf; 2],
+        original: Option<StagedOwnerOriginal<'_>>,
+    ) -> Result<(NativeCatalog, Session)> {
         staged.bind_catalog_lifecycle(&self.lifecycle_handle())?;
         self.finish(|| {
             let (directory, id, material, origin) = staged.promotion_material(&current)?;
-            let master = ProtectedMasterRecovery::open_v3_with_parent(
-                &directory, id, current, &material, &origin,
-            )?;
+            let selected = ProtectedMasterRecovery::open_v3_with_parent(
+                &directory,
+                id,
+                credential(&current),
+                &material,
+                &origin,
+                true,
+            );
+            let master = match (selected, original) {
+                (Err(WalletError::RecoveryGuarded | WalletError::Encryption), Some(original)) => {
+                    let intended = staged.captured_intended()?;
+                    let allocation = intended
+                        .accounts
+                        .iter()
+                        .find(|account| account.allocation.path == original.path)
+                        .ok_or(WalletError::RecoveryGuarded)?;
+                    ProtectedMasterRecovery::resume_owner_preparation(
+                        &directory,
+                        id,
+                        current,
+                        &material,
+                        &origin,
+                        allocation,
+                        original.operation,
+                        original.destination,
+                    )?
+                }
+                (result, _) => result?,
+            };
             let result = NativeCatalog::open_recovered_custody(master, &directory, endpoints)?;
             staged.publish_promotion(|| result)
         })
@@ -199,7 +263,12 @@ impl CatalogOpening {
         self.finish(|| {
             let (directory, id, material, origin) = staged.promotion_material(&current)?;
             let master = ProtectedMasterRecovery::resume_recovery_progress(
-                &directory, id, current, &material, &origin, mutation,
+                &directory,
+                id,
+                current,
+                &material,
+                &origin,
+                Some(mutation),
             )?;
             let result = NativeCatalog::open_recovered_custody(master, &directory, endpoints)?;
             staged.publish_promotion(|| result)

@@ -1,6 +1,7 @@
 //! Authenticated native master Catalog coordination. Opaque sessions authorize
 //! ordinary use; standing enrollment requires a new exact sensitive ceremony.
 //! The protected append journal retains the original operation before dispatch.
+pub use crate::protected_master_recovery::progress::CurrentRestoreAccount;
 use crate::{
     Result, WalletError,
     catalog_client::{CatalogClient, UnixTransport, random, refused, sign},
@@ -47,14 +48,15 @@ fn candidate_boundary() -> Result<()> {
 }
 #[path = "native_catalog_opening.rs"]
 mod opening;
-pub use opening::{CatalogLifecycle, CatalogOpening};
+pub use opening::{CatalogLifecycle, CatalogOpening, StagedOwnerOriginal};
 #[path = "native_catalog_recovery_set.rs"]
 mod recovery_set;
 pub use recovery_set::{HardwareRecoveryDestination, HardwareRecoverySetAction};
 #[path = "native_catalog_owner.rs"]
 mod owner;
+pub(crate) use owner::CatalogStartGuard;
 pub use owner::{
-    MasterOwnerRestore, MasterOwnerSelection, MasterStart, RecoveredMasterOwner,
+    MasterOwnerRestore, MasterOwnerSelection, MasterStart, ReceiverRestoreTrust, RecoveredMasterOwner,
     RecoveredMasterWallet, RecoveredOperationEffect, RecoveredOperationReview,
     RecoveredOperationView, RecoveryReadiness,
 };
@@ -116,11 +118,28 @@ impl CompanionAction {
 pub struct CatalogRecoveryAction {
     approval: ActionPreview,
     binding: Id,
+    terms: CatalogRecoveryTerms,
 }
 impl CatalogRecoveryAction {
     pub fn authorization_preview(&self) -> &ActionPreview {
         &self.approval
     }
+    pub fn terms(&self) -> &CatalogRecoveryTerms {
+        &self.terms
+    }
+}
+/// Selected predecessor and original request for the trusted native review.
+pub struct CatalogRecoveryTerms {
+    pub catalog_generation: u64,
+    pub authority_epoch: u64,
+    pub predecessor: Id,
+    pub request: Id,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CatalogRecoveryStatus {
+    AwaitingApproval,
+    OriginalPending,
+    CheckCurrent,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -623,12 +642,43 @@ impl NativeCatalog {
             .recovery_draft
             .as_ref()
             .ok_or(WalletError::RecoveryGuarded)?;
+        let change = a::Change::parse(&draft.authorization).map_err(refused)?;
         let binding = a::identity(b"native-exact-recovery", &draft.authorization);
         let approval = self
             .gate
             .preview_local(session, LocalAction::CatalogRecovery, &binding)
             .map_err(refused)?;
-        Ok(CatalogRecoveryAction { approval, binding })
+        Ok(CatalogRecoveryAction {
+            approval,
+            binding,
+            terms: CatalogRecoveryTerms {
+                catalog_generation: change.before.generation,
+                authority_epoch: change.epoch,
+                predecessor: change.predecessor,
+                request: change.request,
+            },
+        })
+    }
+    /// A retained local state, independent of current provider availability.
+    pub fn recovery_status(&self, session: &Session) -> Result<CatalogRecoveryStatus> {
+        self.gate.check_session(session).map_err(refused)?;
+        if let Some(pending) = &self.journal.pending {
+            let size = pending
+                .authorization
+                .len()
+                .checked_sub(64)
+                .ok_or(WalletError::RecoveryGuarded)?;
+            let change = a::Change::parse(&pending.authorization[..size]).map_err(refused)?;
+            if change.kind != a::RECOVER {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            return Ok(CatalogRecoveryStatus::OriginalPending);
+        }
+        Ok(if self.journal.recovery_draft.is_some() {
+            CatalogRecoveryStatus::AwaitingApproval
+        } else {
+            CatalogRecoveryStatus::CheckCurrent
+        })
     }
     pub fn recover(
         &mut self,
@@ -645,6 +695,7 @@ impl NativeCatalog {
         if a::identity(b"native-exact-recovery", &draft.authorization) != action.binding {
             return Err(WalletError::RecoveryGuarded);
         }
+        let change = a::Change::parse(&draft.authorization).map_err(refused)?;
         self.sensitive(
             session,
             &action.approval,
@@ -659,6 +710,19 @@ impl NativeCatalog {
                 .as_ref()
                 .ok_or(WalletError::RecoveryGuarded)?,
         );
+        // The proposed writer is not authorized until RECOVER commits. The
+        // retained recovery key challenges both enrolled providers before any
+        // signature or local pending record can escape this worker.
+        let enrollment = self.e()?;
+        let observed = self.client.current(
+            &enrollment,
+            &recovery,
+            self.journal
+                .floor
+                .map(|(index, head)| a::Floor { index, head }),
+        )?;
+        change.check(observed.decision()).map_err(refused)?;
+        self.gate.check_session(session).map_err(refused)?;
         let draft = self
             .journal
             .recovery_draft
@@ -742,6 +806,16 @@ impl NativeCatalog {
         };
         self.remember(observed.decision())?;
         self.publish(session, ())
+    }
+    /// Freshly authenticate the destination before resuming its selected RECOVER.
+    pub fn resume_recovery_protected(
+        &mut self,
+        session: &Session,
+        current: Credential<'_>,
+    ) -> Result<()> {
+        self.gate.check_session(session).map_err(refused)?;
+        self.custody.authenticate(&current)?;
+        self.resume_recovery(session)
     }
     fn open(
         custody: Custody,
@@ -1271,30 +1345,62 @@ impl NativeCatalog {
         mutation: Id,
         current: Credential<'_>,
     ) -> Result<Session> {
+        self.refresh_staged_progress_inner(staged, session, mutation, current, false)
+            .map(|(session, _)| session)
+    }
+    /// Authenticate a single exact writer cut for both the retained progress
+    /// and the native host's current selection. A failure leaves historical
+    /// progress available but provides no writer cut.
+    pub fn refresh_staged_writer_progress(
+        &mut self,
+        staged: &mut crate::native_restore_staging::StagedRestore,
+        session: &Session,
+        mutation: Id,
+        current: Credential<'_>,
+    ) -> Result<(Session, Option<(Current, Vec<CurrentRestoreAccount>)>)> {
+        self.refresh_staged_progress_inner(staged, session, mutation, current, true)
+    }
+    fn refresh_staged_progress_inner(
+        &mut self,
+        staged: &mut crate::native_restore_staging::StagedRestore,
+        session: &Session,
+        mutation: Id,
+        current: Credential<'_>,
+        require_writer: bool,
+    ) -> Result<(Session, Option<(Current, Vec<CurrentRestoreAccount>)>)> {
         self.gate.check_session(session).map_err(refused)?;
         self.custody.authenticate(&current)?;
         staged.check_promotion_lifecycle()?;
         let intended = staged.captured_intended()?.clone();
-        let observed = self.current();
+        let observed = if require_writer {
+            self.current_writer_snapshot(session)
+        } else {
+            self.current()
+        };
         let Custody::Recovered(master) = &mut self.custody else {
             return Err(WalletError::RecoveryGuarded);
         };
-        let evidence = match observed {
+        let (evidence, writer_current) = match observed {
             Ok(observed) => {
-                master.refresh_recovery_progress(mutation, current, &observed, &intended)?
+                let (evidence, accounts) =
+                    master.refresh_recovery_progress(mutation, current, &observed, &intended)?;
+                (evidence, Some((observed, accounts)))
             }
-            Err(error) => master.record_recovery_failure(
-                mutation,
-                current,
-                if matches!(error, WalletError::Io) {
-                    crate::native_restore_staging::RecoveryProgressGap::Unavailable
-                } else {
-                    crate::native_restore_staging::RecoveryProgressGap::Refused
-                },
-            )?,
+            Err(error) => (
+                master.record_recovery_failure(
+                    mutation,
+                    current,
+                    if matches!(error, WalletError::Io) {
+                        crate::native_restore_staging::RecoveryProgressGap::Unavailable
+                    } else {
+                        crate::native_restore_staging::RecoveryProgressGap::Refused
+                    },
+                )?,
+                None,
+            ),
         };
         staged.record_recovery_progress(evidence)?;
-        self.reopen_session()
+        Ok((self.reopen_session()?, writer_current))
     }
     /// Load only previously authenticated progress from the existing protected
     /// child. Display stays pure; this explicit read grants no fresh authority.
@@ -1314,6 +1420,17 @@ impl NativeCatalog {
     pub fn current_snapshot(&self, session: &Session) -> Result<Current> {
         self.gate.check_session(session).map_err(refused)?;
         self.publish(session, self.current()?)
+    }
+    /// A captured or merely promoted Catalog cannot establish current writer authority.
+    pub fn current_writer_snapshot(&self, session: &Session) -> Result<Current> {
+        if self.recovery_status(session)? != CatalogRecoveryStatus::CheckCurrent {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let current = self.current_snapshot(session)?;
+        current
+            .authorize_writer(self.signer().verifying_key().to_bytes())
+            .map_err(refused)?;
+        self.publish(session, current)
     }
     fn current(&self) -> Result<Current> {
         if self.journal.enrollment_payload.is_some() {

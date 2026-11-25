@@ -1331,6 +1331,32 @@ last authenticated/attempted cuts, restore-job pause and suspected exposure.
 partial while the separately supported account is ready. ImportedViewing remains
 viewing-only and unsupported complete-set/imported-spending routes stay guarded.
 
+The Linux S11 adapter binds the Catalog lifecycle to the authenticated parent
+before collecting a credential. `open_staged_catalog` can select an interrupted
+progress candidate only after the native Vault authenticates its identity and
+validates that the exact update changes progress alone. When recovering Catalog,
+`recovery_status` distinguishes the original awaiting consent, a signed pending
+original, and a selected child that needs a fresh Current check.
+`refresh_staged_writer_progress` joins current account labels and the exact
+challenged writer cut to the same retained observation.
+
+If owner preparation was interrupted before its local Vault selection,
+`open_staged_catalog_with_owner_recovery` accepts the independently installed
+original identity. Its candidate must append precisely the covered account's
+bound owner record. Other candidate types and changed fields stay guarded.
+Warm original account recovery checks the installed receiver endpoint artifact
+and independent archive opener through `ReceiverRestoreTrust`. The original
+kit checker remains part of the durable Restore binding. Receiver archive
+opening is confined to the S11 protected workspace. The completed cold
+route reads the same adjunct under destination protection.
+
+Release Catalog's promoted child lease before the account preview opens that
+same Vault. Reacquire current authority across native Restore/FENCE admission
+and use `MasterOwnerRestore::reopen_original` for a retained operation. Reopen
+requires the original operation, allocation path and selected destination in
+protected custody. A new application process still acquires current provenance,
+funding and obligation readiness and reviews its own exact Start.
+
 ## S06 recovered original review caller
 
 For supported pending contact payments, use

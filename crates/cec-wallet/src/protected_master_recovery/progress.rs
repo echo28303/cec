@@ -48,6 +48,12 @@ pub struct RestoreRecoveryObservation {
     pub later_derived_accounts: u32,
     pub later_imported_accounts: u32,
 }
+/// Current metadata joined by the original captured derivation path.
+pub struct CurrentRestoreAccount {
+    pub row: u32,
+    pub label: String,
+    pub archived: bool,
+}
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Cut {
@@ -148,9 +154,9 @@ impl ProtectedMasterRecovery {
         current: Credential<'_>,
         material: &recovery::inactive_v3::PromotedV3Material,
         origin: &inactive::PromotionOrigin,
-        mutation: Id,
+        mutation: Option<Id>,
     ) -> Result<Self> {
-        require(mutation != [0; 32] && material.parent_configuration()())?;
+        require(material.parent_configuration()())?;
         origin.validate(directory, id)?;
         let mut vault = vault::Vault::open_for_initialization_resume(
             &directory.join(VAULT_DIRECTORY),
@@ -158,6 +164,14 @@ impl ProtectedMasterRecovery {
             unlock(&current),
         )
         .map_err(vault_error)?;
+        let mutation = match mutation {
+            Some(mutation) => mutation,
+            None => vault
+                .pending_payload_mutation()
+                .map_err(vault_error)?
+                .ok_or(WalletError::RecoveryGuarded)?,
+        };
+        require(mutation != [0; 32])?;
         let selected: Payload = serde_json::from_slice(vault.payload()).map_err(refused)?;
         require(selected.version == 2 && selected.promotion.as_ref() == Some(origin))?;
         let base = selected
@@ -258,7 +272,7 @@ impl ProtectedMasterRecovery {
         current: Credential<'_>,
         catalog_current: &authority::Current,
         intended: &IntendedCapture,
-    ) -> Result<RecoveryProgressEvidence> {
+    ) -> Result<(RecoveryProgressEvidence, Vec<CurrentRestoreAccount>)> {
         let data = self.load()?;
         require(data.promotion.is_some() && intended.catalog == data.captured)?;
         let catalog = self.catalog(catalog_current)?;
@@ -288,6 +302,22 @@ impl ProtectedMasterRecovery {
             Some(&data.captured),
         )
         .map_err(refused)?;
+        let current_accounts = catalog.accounts().map_err(refused)?;
+        let names = captured
+            .accounts()
+            .iter()
+            .enumerate()
+            .filter_map(|(row, original)| {
+                current_accounts
+                    .iter()
+                    .find(|account| account.path == original.path)
+                    .map(|account| CurrentRestoreAccount {
+                        row: row as u32,
+                        label: account.label.clone(),
+                        archived: account.archived,
+                    })
+            })
+            .collect();
         for expected in &intended.accounts {
             let row = captured
                 .accounts()
@@ -324,17 +354,23 @@ impl ProtectedMasterRecovery {
                 .find(|o| o.allocation == expected.allocation)
             {
                 observed.stage = RestoreRecoveryStage::OriginalPrepared;
-                let records = SelectedRecordKey::from_persisted(
-                    owner.record_key,
-                    self.id,
-                    owner.association,
-                    owner.context,
-                    &owner.directory,
-                )
-                .map_err(refused)?;
-                self.check_owner_custody(&records, owner.binding)?;
                 use crate::protected_recovered_owner::{RecoveryProgressState, recovery_progress};
-                match recovery_progress(&records, owner.operation, owner.binding) {
+                let observed_owner = (|| {
+                    if owner_preparation_has_no_records(&owner.directory)? {
+                        return Ok(None);
+                    }
+                    let records = SelectedRecordKey::from_persisted(
+                        owner.record_key,
+                        self.id,
+                        owner.association,
+                        owner.context,
+                        &owner.directory,
+                    )
+                    .map_err(refused)?;
+                    self.check_owner_custody(&records, owner.binding)?;
+                    recovery_progress(&records, owner.operation, owner.binding)
+                })();
+                match observed_owner {
                     Ok(Some(RecoveryProgressState::Pending)) => {
                         observed.stage = RestoreRecoveryStage::OriginalPending
                     }
@@ -394,7 +430,24 @@ impl ProtectedMasterRecovery {
         if let Some(view) = &mut evidence.view {
             view.current_catalog_established = true;
         }
-        Ok(evidence)
+        Ok((evidence, names))
+    }
+}
+
+/// The protected original can be retained before its directory or marker was
+/// written. An empty private prefix does not authenticate a FENCE or writer.
+fn owner_preparation_has_no_records(directory: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Ok(_) => {
+            setup::private_directory(directory)?;
+            Ok(!files::exists(&directory.join(MARKER))?
+                && std::fs::read_dir(directory)
+                    .map_err(refused)?
+                    .next()
+                    .is_none())
+        }
+        Err(_) => Err(WalletError::Io),
     }
 }
 

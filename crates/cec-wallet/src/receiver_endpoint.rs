@@ -1,7 +1,12 @@
-//! Destination-protected adjunct for the explicit S09-R2 recovery route.
+//! Destination-protected adjunct for the explicit receiver recovery routes.
 //! Acquisition owns the full signed source check; reopen never reads its files.
 use crate::{Result, WalletError, protected_records::SelectedRecordKey};
-use cec_core::{Id, pndr_s28_grant as grant};
+use cec_abci::{
+    genesis::ApplicationGenesis,
+    pndr_publication as publication,
+    pndr_transport::{ArchiveCodec, UnixTransport},
+};
+use cec_core::{Id, pndr_publication::Capacity, pndr_s28_grant as grant};
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Arc};
 use zeroize::Zeroizing;
@@ -15,16 +20,51 @@ pub(crate) struct Evidence {
     pub(crate) expected: grant::ReceiverEndpointExpectations,
 }
 pub(crate) fn selected(path: &Path) -> bool {
-    cec_core::pndr_wallet_w06_s09_binding::R2_ROUTES
-        .into_iter()
-        .any(|route| {
-            path == Path::new(route.restored)
-                || (path.starts_with(route.root)
-                    && cec_core::pndr_wallet_w06_s09_binding::is_shared_destination(path))
-        })
+    gui_s11_destination(path)
+        || cec_core::pndr_wallet_w06_s09_binding::R2_ROUTES
+            .into_iter()
+            .any(|route| {
+                path == Path::new(route.restored)
+                    || (path.starts_with(route.root)
+                        && cec_core::pndr_wallet_w06_s09_binding::is_shared_destination(path))
+            })
+}
+
+pub(crate) fn gui_s11_destination(path: &Path) -> bool {
+    path.as_os_str()
+        == Path::new(cec_core::pndr_wallet_gui_s11_binding::RESTORED_OWNER_ROOT).as_os_str()
+}
+
+fn gui_s11_installation_path() -> std::path::PathBuf {
+    Path::new(cec_core::pndr_wallet_gui_s11_binding::RUN_ROOT)
+        .join("trust")
+        .join(NAME)
 }
 
 impl Evidence {
+    pub(crate) fn owner_transport(
+        &self,
+        endpoint: &Path,
+        capacity: Capacity,
+        codec: ArchiveCodec,
+        genesis: Option<&ApplicationGenesis>,
+    ) -> publication::Result<UnixTransport> {
+        let transport = UnixTransport::new_for_capacity_with_receiver_evidence(
+            endpoint,
+            capacity,
+            codec,
+            self.bytes.clone(),
+            self.expected,
+        )?;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if endpoint == Path::new(cec_core::pndr_wallet_gui_s11_binding::RUN_ROOT).join("p/c.sock") {
+            let genesis = genesis.ok_or(publication::Error::Guarded)?;
+            return transport.with_gui_s11_recovery_deadline(genesis);
+        }
+        let _ = genesis;
+        Ok(transport)
+    }
+
     pub(crate) fn verify(&self) -> Result<()> {
         grant::verify_dpos_receiver_endpoint_evidence(&self.bytes, &self.expected)
             .map(|_| ())
@@ -110,6 +150,9 @@ pub(crate) fn acquire_or_reopen(
     endpoint: &Path,
     completed: bool,
 ) -> Result<Option<Evidence>> {
+    if gui_s11_destination(records.root()) {
+        return Err(WalletError::RecoveryGuarded);
+    }
     if !selected(records.root()) {
         return Ok(None);
     }
@@ -131,6 +174,10 @@ pub(crate) fn acquire_or_reopen(
     // Only the installer can reconstruct the deterministic original candidate.
     // retain() compares both selected and pending authenticated bytes exactly;
     // ordinary readers and every completed selection keep refusing pending state.
+    Ok(Some(project_original(original, kit, endpoint)?))
+}
+
+fn project_original(original: &[u8; 160], kit: &[u8], endpoint: &Path) -> Result<Evidence> {
     let read = |name: &str| crate::secret_store::read_private(&endpoint.join(name), 16384);
     let enrollment = Zeroizing::new(read("enrollment")?);
     let a = Zeroizing::new(read("sa/config")?);
@@ -157,7 +204,85 @@ pub(crate) fn acquire_or_reopen(
         bytes: Arc::from(raw),
     };
     evidence.verify()?;
-    Ok(Some(evidence))
+    Ok(evidence)
+}
+
+/// Setup verifies the full original selection before attenuating its grants.
+#[cfg(test)]
+pub(crate) fn project_gui_s11_installation(
+    original: &[u8; 160],
+    endpoint: &Path,
+) -> Result<Zeroizing<Vec<u8>>> {
+    if endpoint.as_os_str()
+        != Path::new(cec_core::pndr_wallet_gui_s11_binding::RUN_ROOT).join("p").as_os_str()
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let kit = Zeroizing::new(crate::secret_store::read_private(
+        &endpoint.join("original-recovery-kit"),
+        16384,
+    )?);
+    Ok(project_original(original, &kit, endpoint)?.encode())
+}
+
+/// The owner-installed pin authenticates setup provenance. The independently
+/// opened original factor binds the evidence to this account. Once accepted,
+/// all ordinary opens take the exact selected bytes from destination custody.
+pub(crate) fn acquire_or_reopen_gui_s11(
+    records: &SelectedRecordKey,
+    original: &[u8; 160],
+    kit: &[u8],
+    installation: Option<&crate::pndr_owner_runtime::PinnedFile>,
+    completed: bool,
+) -> Result<Evidence> {
+    if !gui_s11_destination(records.root()) {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let pin = installation
+        .map(|pin| {
+            if pin.path.as_os_str() != gui_s11_installation_path().as_os_str() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let mut digest = [0; 32];
+            hex::decode_to_slice(&pin.sha256_hex, &mut digest)
+                .map_err(|_| WalletError::RecoveryGuarded)?;
+            Ok((pin, digest))
+        })
+        .transpose()?;
+    match reopen(records, original, kit) {
+        Ok(Some(evidence)) => {
+            if pin
+                .is_some_and(|(_, digest)| <Id>::from(Sha256::digest(&*evidence.encode())) != digest)
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            return Ok(evidence);
+        }
+        Ok(None) if !completed => (),
+        Err(_)
+            if !completed
+                && records
+                    .root()
+                    .join(NAME)
+                    .with_extension("authority-stage")
+                    .exists() =>
+        {
+            ()
+        }
+        _ => return Err(WalletError::RecoveryGuarded),
+    }
+    let (pin, digest) = pin.ok_or(WalletError::RecoveryGuarded)?;
+    let raw = Zeroizing::new(crate::secret_store::read_private(&pin.path, MAX)?);
+    if <Id>::from(Sha256::digest(&*raw)) != digest {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let evidence = Evidence::decode(&raw)?;
+    if evidence.expected.original != *original
+        || evidence.expected.original_kit_digest != <Id>::from(Sha256::digest(kit))
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(evidence)
 }
 pub(crate) fn reopen_custody(records: &SelectedRecordKey, original_digest: Id) -> Result<Evidence> {
     let raw = crate::private_authority_store::read_selected_protected(
@@ -202,6 +327,23 @@ pub(crate) fn reopen(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn gui_s11_receiver_admission_names_one_exact_destination() {
+        let root = Path::new(cec_core::pndr_wallet_gui_s11_binding::RUN_ROOT);
+        let destination = root.join("c/recovered");
+        assert!(selected(&destination));
+        for other in [
+            root.join("a/vault/account"),
+            root.join("p"),
+            root.join("c/recovered/"),
+            root.join("c/recovered/."),
+            root.join("c/recovered/owner"),
+        ] {
+            assert!(!selected(&other));
+        }
+    }
+
     #[test]
     fn encrypted_adjunct_pending_selection_reconciles_exact_original_only() {
         let root = std::env::temp_dir().join(format!(

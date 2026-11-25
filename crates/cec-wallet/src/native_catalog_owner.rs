@@ -5,13 +5,22 @@ use crate::{
     native_session::{LifecycleEvent, RecoveredPolicy, SessionTimers},
     native_session_recovered_master as recovered,
     pndr_owner_restore::OwnerRestoreRequest,
-    pndr_owner_runtime::{OwnerRuntimeConfig, OwnerRuntimeReport},
+    pndr_owner_runtime::{OwnerRuntimeConfig, OwnerRuntimeReport, PinnedFile},
+    pndr_recovery_kit::ArchiveWorkerPin,
     runtime_client::RuntimeClient,
     runtime_ipc::TypedRuntimeCommand,
     wallet_recovery_package::{IntendedCapture, OfflineChecker},
 };
 use cec_wallet_keys::DerivationPath;
 use std::time::Instant;
+
+/// Independent installation pins for the receiver-only archive path. The
+/// opener is separate from the original factor checker retained by Restore.
+#[derive(Clone, Copy)]
+pub struct ReceiverRestoreTrust<'a> {
+    pub endpoint: &'a PinnedFile,
+    pub archive_opener: &'a ArchiveWorkerPin,
+}
 
 /// Trusted, nonserializable construction inputs. `catalog_current`, `intended`
 /// and checker/helper pins come from independent host selection, not candidates.
@@ -41,6 +50,9 @@ pub struct MasterOwnerRestore {
     lifecycle: CatalogLifecycle,
     directory: PathBuf,
     id: Id,
+    path: DerivationPath,
+    operation: Id,
+    destination: PathBuf,
 }
 
 impl CatalogOpening {
@@ -69,6 +81,7 @@ impl CatalogOpening {
             credential(&current),
             &material,
             &origin,
+            false,
         )?;
         let owner = self.preview_owner_with_master(
             current,
@@ -123,6 +136,7 @@ impl CatalogOpening {
                 selection.helpers,
                 &selection.catalog_current,
             )?;
+            let destination = selection.request.destination.clone();
             // Opening already authenticated the same exact current credential.
             // NativeOwnerRestore still owns all selection and request checks.
             let (admission, session, action) = recovered::NativeOwnerRestore::preview(
@@ -145,6 +159,9 @@ impl CatalogOpening {
                     lifecycle,
                     directory: selection.directory.into(),
                     id: selection.vault_id,
+                    path: selection.path,
+                    operation: selection.operation,
+                    destination,
                 },
                 gate,
             ))
@@ -171,6 +188,23 @@ fn fresh_catalog(master: &ProtectedMasterRecovery, endpoints: [PathBuf; 2]) -> R
         .authorize_writer(signer.verifying_key().to_bytes())
         .map_err(refused)?;
     Ok(observed)
+}
+
+fn require_catalog_head(
+    master: &ProtectedMasterRecovery,
+    lifecycle: &CatalogLifecycle,
+    endpoints: [PathBuf; 2],
+    head: Id,
+) -> Result<()> {
+    lifecycle.check_pending()?;
+    let observed = fresh_catalog(master, endpoints)?;
+    lifecycle.publish_pending(|| {
+        if observed.decision().head() == head && (master.configuration_check()?)() {
+            Ok(())
+        } else {
+            Err(WalletError::RecoveryGuarded)
+        }
+    })
 }
 
 impl MasterOwnerRestore {
@@ -220,16 +254,62 @@ impl MasterOwnerRestore {
     }
 
     pub fn restore(&mut self, current: Credential<'_>) -> Result<RecoveredMasterOwner> {
-        self.recheck_catalog()?;
+        self.restore_selected(current, None)
+    }
+
+    /// The selected local receiver-only route admits an independently
+    /// installed projection before the exact original FENCE.
+    pub fn restore_with_endpoint_trust(
+        &mut self,
+        current: Credential<'_>,
+        receiver: ReceiverRestoreTrust<'_>,
+    ) -> Result<RecoveredMasterOwner> {
+        self.restore_selected(current, Some(receiver))
+    }
+
+    fn restore_selected(
+        &mut self,
+        current: Credential<'_>,
+        receiver: Option<ReceiverRestoreTrust<'_>>,
+    ) -> Result<RecoveredMasterOwner> {
+        self.lifecycle.check_pending()?;
         let master = self.master.as_mut().ok_or(WalletError::RecoveryGuarded)?;
-        let owner = self.admission.restore(
+        let endpoints = &self.catalog_endpoints;
+        let expected = self.current.decision().head();
+        let lifecycle = &self.lifecycle;
+        let owner = self.admission.restore_with_catalog(
             master,
             current,
             &self.session,
             &mut self.action,
             &self.current,
+            receiver,
+            |master| require_catalog_head(master, lifecycle, endpoints.clone(), expected),
         )?;
         self.finish(owner)
+    }
+    /// Continue or open only the already selected original operation. A cold
+    /// reauthentication cannot use this entry point to create an owner.
+    pub fn reopen_original(&mut self, current: Credential<'_>) -> Result<RecoveredMasterOwner> {
+        self.require_original()?;
+        self.restore_selected(current, None)
+    }
+
+    pub fn reopen_original_with_endpoint_trust(
+        &mut self,
+        current: Credential<'_>,
+        receiver: ReceiverRestoreTrust<'_>,
+    ) -> Result<RecoveredMasterOwner> {
+        self.require_original()?;
+        self.restore_selected(current, Some(receiver))
+    }
+
+    fn require_original(&self) -> Result<()> {
+        self.lifecycle.check_pending()?;
+        self.master
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?
+            .require_original_owner(self.path, self.operation, &self.destination)
     }
     pub fn confirm_unprotected_restore(&mut self) -> Result<RecoveredMasterOwner> {
         self.recheck_catalog()?;
@@ -294,6 +374,11 @@ pub struct RecoveryReadiness {
 }
 
 impl RecoveredMasterOwner {
+    /// Compare a fresh challenged Catalog observation with the selection used
+    /// for this original account. Captured or cached views are insufficient.
+    pub fn require_catalog_head(&self, endpoints: [PathBuf; 2], head: Id) -> Result<()> {
+        require_catalog_head(&self.master, &self.lifecycle, endpoints, head)
+    }
     /// Test-only private accounting assertion; never exported by the normal
     /// library consumer or a UI projection. Uses the same current authenticated
     /// note/eligibility boundary as recovery_readiness.
@@ -415,7 +500,7 @@ impl RecoveredMasterOwner {
         self.lifecycle
             .bind_authority(&wallet.lifecycle_authority())?;
         Ok(RecoveredMasterWallet {
-            master: self.master,
+            master: Arc::new(self.master),
             wallet,
             session,
             lifecycle: self.lifecycle,
@@ -448,8 +533,38 @@ pub use crate::native_session_operation_review::{
     RecoveredOperationEffect, RecoveredOperationView,
 };
 pub use recovered::RecoveredOperationReview;
+
+/// Exact current Catalog cut held within a local recovered Start action.
+/// The runtime receives this same check under its actual writer lease.
+pub(crate) struct CatalogStartGuard {
+    master: Arc<ProtectedMasterRecovery>,
+    lifecycle: CatalogLifecycle,
+    endpoints: [PathBuf; 2],
+    pub(crate) head: Id,
+}
+
+impl CatalogStartGuard {
+    pub(crate) fn check(&self, deadline: Instant) -> Result<()> {
+        let _deadline = cec_abci::pndr_transport::request_deadline_scope(deadline);
+        let deadline = cec_abci::pndr_transport::current_request_deadline().unwrap_or(deadline);
+        if Instant::now() >= deadline {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        require_catalog_head(
+            &self.master,
+            &self.lifecycle,
+            self.endpoints.clone(),
+            self.head,
+        )?;
+        if Instant::now() >= deadline {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+}
+
 pub struct RecoveredMasterWallet {
-    master: ProtectedMasterRecovery,
+    master: Arc<ProtectedMasterRecovery>,
     wallet: recovered::NativeRecoveredWallet,
     session: Session,
     lifecycle: CatalogLifecycle,
@@ -457,6 +572,9 @@ pub struct RecoveredMasterWallet {
     id: Id,
 }
 impl RecoveredMasterWallet {
+    pub fn require_catalog_head(&self, endpoints: [PathBuf; 2], head: Id) -> Result<()> {
+        require_catalog_head(&self.master, &self.lifecycle, endpoints, head)
+    }
     /// Acquire genuine recovered original-side custody. This does not enroll a
     /// relationship, select an epoch, or revive the old installation's grant.
     pub fn shared_writer_endpoint(
@@ -671,6 +789,36 @@ impl RecoveredMasterWallet {
         self.lifecycle.check_pending()?;
         self.wallet
             .recovered_start_preview(&self.session, config, genesis, pause_first, deadline)
+            .map(MasterStart)
+    }
+    /// Bind the independently selected exact Catalog head to recovered Start.
+    /// Preview and both owning admission boundaries challenge current authority.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recovered_start_preview_at_catalog(
+        &self,
+        config: &OwnerRuntimeConfig,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+        pause_first: bool,
+        deadline: Instant,
+        endpoints: [PathBuf; 2],
+        head: Id,
+    ) -> Result<MasterStart> {
+        self.lifecycle.check_pending()?;
+        let catalog = CatalogStartGuard {
+            master: self.master.clone(),
+            lifecycle: self.lifecycle.clone(),
+            endpoints,
+            head,
+        };
+        self.wallet
+            .recovered_start_preview_at_catalog(
+                &self.session,
+                config,
+                genesis,
+                pause_first,
+                deadline,
+                catalog,
+            )
             .map(MasterStart)
     }
     /// Open the sole recovered owner with an observation-only scheduler. The

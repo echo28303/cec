@@ -4241,7 +4241,7 @@ impl PinnedArchiveWorker {
         Ok(worker)
     }
 
-    fn verify_archive_authority(
+    pub(crate) fn verify_archive_authority(
         &self,
         path: &Path,
         original: &Original,
@@ -4574,13 +4574,19 @@ impl PinnedArchiveWorker {
         }
         let mut selected_paths = Vec::new();
         let receiver_route = tag == b"PNDRS17A\x07" && self.receiver_evidence.is_some();
+        let receiver_archive = receiver_route && role == 3;
         let tag = if receiver_route {
             b"PNDRS17A\x09".as_slice()
         } else {
             tag
         };
         if receiver_route {
-            if !matches!(role, 4 | 5) || !self.protected {
+            let selected_archive = receiver_archive
+                && self
+                    .authority_root
+                    .as_deref()
+                    .is_some_and(crate::receiver_endpoint::gui_s11_destination);
+            if (!matches!(role, 4 | 5) && !selected_archive) || !self.protected {
                 return Err(WalletError::RecoveryGuarded);
             }
             let evidence = self
@@ -4672,11 +4678,16 @@ impl PinnedArchiveWorker {
         } else {
             tag.to_vec()
         };
+        let worker_namespace = if receiver_archive {
+            Path::new(cec_core::pndr_s28_grant::WALLET_GUI_S11_PROTECTED_WORKER_ROOT)
+        } else {
+            self.protected_namespace()?
+        };
         request.push(role);
         for path in selected_paths {
             let translated;
             let path = if self.protected {
-                translated = self.protected_namespace()?.join(
+                translated = worker_namespace.join(
                     path.strip_prefix(root)
                         .map_err(|_| WalletError::Permissions)?,
                 );
@@ -4740,7 +4751,7 @@ impl PinnedArchiveWorker {
         let mut command = if self.protected {
             let (mut sandbox, descriptors) = self.protected_command(
                 workspace.as_ref().ok_or(WalletError::Permissions)?,
-                self.protected_namespace()?,
+                worker_namespace,
                 self.component.as_ref(),
                 component_marker.as_ref(),
             )?;
@@ -4752,10 +4763,7 @@ impl PinnedArchiveWorker {
                     .arg(scope.root())
                     .arg(hex::encode(scope.session()));
             }
-            sandbox.arg(
-                self.protected_namespace()?
-                    .join(format!("{prefix}.request")),
-            );
+            sandbox.arg(worker_namespace.join(format!("{prefix}.request")));
             sandbox
         } else {
             let mut command = Command::new(format!("/proc/self/fd/{fd}"));
@@ -5952,6 +5960,7 @@ fn s09_protected_authority_scope(path: &Path) -> bool {
     }
     use cec_core::pndr_dpos_b04_binding as b04;
     use cec_core::pndr_dpos_b06_binding as b06;
+    use cec_core::pndr_wallet_gui_s11_binding as s11;
     use cec_core::pndr_wallet_s05b_binding as s05b;
     use cec_core::pndr_wallet_s09_binding as s09;
     use cec_core::pndr_wallet_s10_binding as s10;
@@ -5971,8 +5980,11 @@ fn s09_protected_authority_scope(path: &Path) -> bool {
         || path == Path::new(s10::RESTORED_OWNER_ROOT)
         || path == Path::new(s10::RUN_ROOT).join("p")
         || path == Path::new(s05b::OWNER_ROOT)
+        || path == Path::new(s11::OWNER_ROOT)
         || path == Path::new(s05b::RESTORED_OWNER_ROOT)
+        || path == Path::new(s11::RESTORED_OWNER_ROOT)
         || path == Path::new(s05b::RUN_ROOT).join("p")
+        || path == Path::new(s11::RUN_ROOT).join("p")
         || path.as_os_str()
             == Path::new(cec_core::pndr_wallet_s07r1_binding::OWNER_ROOT).as_os_str()
         || path.as_os_str()
@@ -6089,6 +6101,7 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         cec_core::pndr_wallet_s09_binding::RUN_ROOT,
         cec_core::pndr_wallet_s10_binding::RUN_ROOT,
         cec_core::pndr_wallet_s05b_binding::RUN_ROOT,
+        cec_core::pndr_wallet_gui_s11_binding::RUN_ROOT,
         cec_core::pndr_wallet_s07r1_binding::RUN_ROOT,
         cec_core::pndr_wallet_w06_s06_binding::RUN_ROOT,
         cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY.root,
@@ -6222,6 +6235,7 @@ fn s28_archive_roles(run: &Path, recovering: bool) -> &'static [&'static str] {
         || cec_core::pndr_wallet_s09_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_s10_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_s05b_binding::is_fixture_root(run)
+        || cec_core::pndr_wallet_gui_s11_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_w06_s10_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_s07r1_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_w06_s06_binding::is_fixture_root(run)

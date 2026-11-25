@@ -3,6 +3,7 @@
 use crate::pndr_owner_setup as setup;
 use crate::{
     Result, WalletError,
+    native_catalog::ReceiverRestoreTrust,
     pndr_owner_restore::{OwnerRestoreReport, OwnerRestoreRequest},
     pndr_owner_runtime::{
         ArchiveCodecSettings, OpenMode, OwnerRuntimeConfig, PinnedFile, ProtectedRuntimeCustody,
@@ -187,6 +188,7 @@ fn recovery_profile(directory: &Path) -> Result<crate::pndr_owner_restore::Recov
             | RecoveryProfile::WalletW04W05S09
             | RecoveryProfile::WalletW04W05S10
             | RecoveryProfile::WalletW06W10S05b
+            | RecoveryProfile::WalletGuiS11
             | RecoveryProfile::WalletW06W10S06R2Primary
             | RecoveryProfile::WalletW06W10S06R2Replacement
             | RecoveryProfile::WalletW06W10S06R3
@@ -435,17 +437,25 @@ impl PendingRecoveredOwner {
             wrapping,
         })
     }
-    pub(crate) fn restore(self, request: OwnerRestoreRequest) -> Result<RecoveredOwner> {
+    pub(crate) fn restore(
+        self,
+        request: OwnerRestoreRequest,
+        receiver: Option<ReceiverRestoreTrust<'_>>,
+        before_new_fence: Option<&dyn Fn() -> Result<()>>,
+    ) -> Result<RecoveredOwner> {
         if request.destination != self.records.root()
             || !matches!(
                 request.kit.factor,
                 crate::pndr_recovery_kit::RecoveryFactor::SoftwareRecoveryKitV1
             )
             || request.kit.trust != self.selected.summary().trust
+            || (receiver.is_some()
+                && !crate::receiver_endpoint::gui_s11_destination(self.records.root()))
         {
             return Err(WalletError::RecoveryGuarded);
         }
         let summary = self.selected.summary().clone();
+        let s11 = crate::receiver_endpoint::gui_s11_destination(self.records.root());
         let pending = Pending {
             operation: self.operation,
             binding: self.binding,
@@ -500,20 +510,33 @@ impl PendingRecoveredOwner {
             234,
         )?)?;
         let completed = crate::pndr_owner_restore::shared_restore_finished(&request.destination)?;
+        if s11 && !completed && receiver.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
         let service_kit = Zeroizing::new(crate::secret_store::read_private(
             &inputs.path().join("service-recovery"),
             16384,
         )?);
-        let endpoint_evidence = crate::receiver_endpoint::acquire_or_reopen(
-            &self.records,
-            &summary.trust.original,
-            &service_kit,
-            request
-                .coordinator
-                .parent()
-                .ok_or(WalletError::Permissions)?,
-            completed,
-        )?;
+        let endpoint_evidence = if s11 {
+            Some(crate::receiver_endpoint::acquire_or_reopen_gui_s11(
+                &self.records,
+                &summary.trust.original,
+                &service_kit,
+                receiver.map(|trust| trust.endpoint),
+                completed,
+            )?)
+        } else {
+            crate::receiver_endpoint::acquire_or_reopen(
+                &self.records,
+                &summary.trust.original,
+                &service_kit,
+                request
+                    .coordinator
+                    .parent()
+                    .ok_or(WalletError::Permissions)?,
+                completed,
+            )?
+        };
         if let Some(evidence) = &endpoint_evidence {
             evidence.retain(&self.records)?;
         }
@@ -558,6 +581,9 @@ impl PendingRecoveredOwner {
                         MAX_READY,
                     )
                 },
+                endpoint_evidence.as_ref().filter(|_| s11),
+                receiver.map(|trust| trust.archive_opener),
+                before_new_fence,
             )
             .inspect_err(|error| {
                 eprintln!("PNDR_RECOVERED_OWNER stage=RESTORE_ENGINE class={error}")
@@ -1526,7 +1552,11 @@ impl ProtectedRuntimeCustody for RecoveredOwner {
         view: &mut cec_abci::incremental::VerifiedIncremental,
         contact: Id,
     ) -> Result<()> {
-        if self.start_admitted.is_none() || contact != self.contact_root() {
+        let admission = self
+            .start_admitted
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if contact != self.contact_root() {
             return Err(WalletError::RecoveryGuarded);
         }
         check_store(store, &self.selected)?;
@@ -1535,15 +1565,10 @@ impl ProtectedRuntimeCustody for RecoveredOwner {
         } else {
             crate::pndr_owner_backend::recovered_start_checkpoint(store, view, contact)?
         };
-        if self
-            .start_admitted
-            .as_ref()
-            .map(|admission| admission.checkpoint())
-            != Some(current)
-        {
+        if admission.checkpoint() != current {
             return Err(WalletError::JournalRollback);
         }
-        Ok(())
+        admission.check_catalog(self.directory())
     }
 
     fn check_effect_capable_start_with_genesis(
@@ -1566,8 +1591,11 @@ impl ProtectedRuntimeCustody for RecoveredOwner {
         } else {
             cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT
         };
-        if self.start_admitted.is_none()
-            || contact != self.contact_root()
+        let admission = self
+            .start_admitted
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if contact != self.contact_root()
             || self.directory().as_os_str() != Path::new(restored).as_os_str()
         {
             return Err(WalletError::RecoveryGuarded);
@@ -1576,15 +1604,10 @@ impl ProtectedRuntimeCustody for RecoveredOwner {
         let current = crate::pndr_owner_backend::recovered_native_start_checkpoint(
             store, view, contact, genesis,
         )?;
-        if self
-            .start_admitted
-            .as_ref()
-            .map(|admission| admission.checkpoint())
-            != Some(current)
-        {
+        if admission.checkpoint() != current {
             return Err(WalletError::JournalRollback);
         }
-        Ok(())
+        admission.check_catalog(self.directory())
     }
 }
 

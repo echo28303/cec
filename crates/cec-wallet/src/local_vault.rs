@@ -1613,6 +1613,18 @@ impl Vault {
         }
         self.apply(mutation, expected_generation, current, change)
     }
+    /// Identity lookup under the selected Vault lock. The identity is a hint
+    /// until the typed resume verifies the candidate and its exact payload.
+    pub(crate) fn pending_payload_mutation(&self) -> Result<Option<[u8; 32]>> {
+        self.check_lock()?;
+        if !exists(&self.dir, "CANDIDATE")? {
+            return Ok(None);
+        }
+        let raw = read(&self.dir, "CANDIDATE")?;
+        let candidate = Envelope::decode(&raw, &self.envelope.id)?;
+        Ok(Some(candidate.mutation))
+    }
+
     /// Resume only an exact payload mutation. The trusted typed caller owns
     /// initialization-phase and identity checks; it sees authenticated bytes
     /// before the shared exact mutation path can select the candidate.
@@ -4366,6 +4378,7 @@ mod tests {
             Err(Error::Authentication)
         ));
         let mut v = Vault::open_for_initialization_resume(&dir, ID, pw(A, b"a")).unwrap();
+        assert_eq!(v.pending_payload_mutation().unwrap(), Some([30; 32]));
         let before = read(&dir, "CURRENT").unwrap();
         let candidate = read(&dir, "CANDIDATE").unwrap();
         assert!(matches!(
@@ -4398,6 +4411,7 @@ mod tests {
         .unwrap();
         assert_eq!(v.generation(), 2);
         assert_eq!(v.payload(), b"persisted-next-phase");
+        assert_eq!(v.pending_payload_mutation().unwrap(), None);
         let completed = read(&dir, "CURRENT").unwrap();
         v.resume_payload([30; 32], 1, pw(A, b"a"), |old, new| {
             assert_eq!(old, b"persisted-next-phase");

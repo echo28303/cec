@@ -10,7 +10,7 @@ use crate::{
     wallet_accounts::{AccountBinding, AccountContext},
     wallet_w04_w05_s01b_native::{self as base, NativeFixture, ServiceProcess},
 };
-use cec_core::{Id, cj, pndr_wallet_s05b_binding as binding};
+use cec_core::{Id, cj, pndr_wallet_gui_s11_binding as s11, pndr_wallet_s05b_binding as binding};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -26,21 +26,26 @@ use zeroize::Zeroizing;
 pub(crate) const ROLES_SCHEMA: &str = "cec-wallet-w06-w10-s05b-artifacts-v1";
 pub(crate) const SLOT: [u8; 16] = [0x5b; 16];
 pub(crate) fn root() -> &'static Path {
-    Path::new(
-        if let Some(route) = crate::wallet_w06_w10_s06_native::r2_route() {
-            route.root
-        } else if is_s06() {
-            cec_core::pndr_wallet_w06_s06_binding::RUN_ROOT
-        } else {
-            binding::RUN_ROOT
-        },
-    )
+    Path::new(if is_gui_s11() {
+        s11::RUN_ROOT
+    } else if let Some(route) = crate::wallet_w06_w10_s06_native::r2_route() {
+        route.root
+    } else if is_s06() {
+        cec_core::pndr_wallet_w06_s06_binding::RUN_ROOT
+    } else {
+        binding::RUN_ROOT
+    })
+}
+pub(crate) fn is_gui_s11() -> bool {
+    std::env::var("CEC_WALLET_GUI_S11_FIXTURE").as_deref() == Ok("1")
 }
 pub(crate) fn is_s06() -> bool {
     crate::wallet_w06_w10_s06_native::selected()
 }
 pub(crate) fn selected_roles_schema() -> &'static str {
-    if crate::wallet_w06_w10_s06_native::is_r5() {
+    if is_gui_s11() {
+        gui_s11::ROLES_SCHEMA
+    } else if crate::wallet_w06_w10_s06_native::is_r5() {
         crate::wallet_w06_w10_s06_native::R5_ROLES_SCHEMA
     } else if crate::wallet_w06_w10_s06_native::is_r4() {
         crate::wallet_w06_w10_s06_native::R4_ROLES_SCHEMA
@@ -55,7 +60,9 @@ pub(crate) fn selected_roles_schema() -> &'static str {
     }
 }
 pub(crate) fn restored_owner_root() -> &'static str {
-    if let Some(route) = crate::wallet_w06_w10_s06_native::r2_route() {
+    if is_gui_s11() {
+        s11::RESTORED_OWNER_ROOT
+    } else if let Some(route) = crate::wallet_w06_w10_s06_native::r2_route() {
         route.restored
     } else if is_s06() {
         cec_core::pndr_wallet_w06_s06_binding::RESTORED_OWNER_ROOT
@@ -64,7 +71,9 @@ pub(crate) fn restored_owner_root() -> &'static str {
     }
 }
 fn owner_root() -> &'static str {
-    if let Some(route) = crate::wallet_w06_w10_s06_native::r2_route() {
+    if is_gui_s11() {
+        s11::OWNER_ROOT
+    } else if let Some(route) = crate::wallet_w06_w10_s06_native::r2_route() {
         route.owner
     } else if is_s06() {
         cec_core::pndr_wallet_w06_s06_binding::OWNER_ROOT
@@ -73,7 +82,9 @@ fn owner_root() -> &'static str {
     }
 }
 fn authorization_schema() -> &'static str {
-    if let Some(route) = crate::wallet_w06_w10_s06_native::r2_route() {
+    if is_gui_s11() {
+        s11::AUTHORIZATION_SCHEMA
+    } else if let Some(route) = crate::wallet_w06_w10_s06_native::r2_route() {
         route.authorization
     } else if is_s06() {
         cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
@@ -82,7 +93,9 @@ fn authorization_schema() -> &'static str {
     }
 }
 fn verify_binding(value: &serde_json::Value) -> cec_core::Result<binding::Binding> {
-    if crate::wallet_w06_w10_s06_native::r2_route().is_some() {
+    if is_gui_s11() {
+        s11::verify(value)
+    } else if crate::wallet_w06_w10_s06_native::r2_route().is_some() {
         cec_core::pndr_wallet_w06_s06_r2_binding::verify(value)
     } else if is_s06() {
         cec_core::pndr_wallet_w06_s06_binding::verify(value)
@@ -136,6 +149,40 @@ pub(crate) struct SourceServices {
     _history: Option<ServiceProcess>,
     _signed: Option<crate::wallet_w06_w10_s06_native::SignedChain>,
 }
+impl SourceServices {
+    fn gui_s11_live(&mut self) -> bool {
+        self._coordinator.is_live() && self._history.as_mut().unwrap().is_live()
+    }
+
+    fn stop_gui_s11(mut self) {
+        use std::os::{fd::AsRawFd, unix::net::UnixStream};
+        assert!(is_gui_s11() && self._signed.is_none());
+        let socket = UnixStream::connect(root().join("p/c.sock")).unwrap();
+        let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of_val(&credentials) as libc::socklen_t;
+        assert_eq!(
+            unsafe {
+                libc::getsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    (&mut credentials as *mut libc::ucred).cast(),
+                    &mut len,
+                )
+            },
+            0
+        );
+        drop(socket);
+        self._coordinator.stop_peer(
+            credentials.pid.try_into().unwrap(),
+            Instant::now() + Duration::from_secs(30),
+        );
+        self._history
+            .as_mut()
+            .unwrap()
+            .stop_child(Instant::now() + Duration::from_secs(30));
+    }
+}
 pub(crate) struct Source {
     pub fixture: NativeFixture,
     pub vault: ProtectedSetup,
@@ -152,11 +199,18 @@ impl Source {
         mut carrier: Option<&mut crate::wallet_w06_w10_s06_native::BootstrapCarrier>,
     ) -> Self {
         assert!(std::env::var_os("CEC_W06_W10_S05B_RESUME_INITIALIZED").is_none());
-        assert!(is_s06() || std::env::var("CEC_W06_W10_S05B").as_deref() == Ok("1"));
+        assert!(
+            is_gui_s11() || is_s06() || std::env::var("CEC_W06_W10_S05B").as_deref() == Ok("1")
+        );
         assert!(unsafe { libc::getpid() } <= 2);
         crate::protected_worker::require_tmpfs(Path::new("/")).unwrap();
         crate::protected_worker::require_tmpfs(root()).unwrap();
-        assert!(!Path::new("/home").exists() && !Path::new("/run").exists());
+        assert!(!Path::new("/home").exists());
+        if is_gui_s11() {
+            assert!(cec_core::pndr_s28_grant::wallet_gui_s11_isolated_run_tree());
+        } else {
+            assert!(!Path::new("/run").exists());
+        }
         if let Some(owner) = carrier.as_mut() {
             owner.funded = true;
         }
@@ -170,7 +224,11 @@ impl Source {
             },
             base::random(),
             base::random(),
-            "S05B original master",
+            if is_gui_s11() {
+                "Original protected wallet"
+            } else {
+                "S05B original master"
+            },
         )
         .unwrap();
         let (fixture, driver) = if let Some(carrier) = carrier.as_mut() {
@@ -188,6 +246,14 @@ impl Source {
                 vault.public_owner().unwrap(),
             );
             (fixture, Some(driver))
+        } else if is_gui_s11() {
+            (
+                NativeFixture::build_gui_s11(
+                    base::selected_roles(selected_roles_schema()),
+                    vault.public_owner().unwrap(),
+                ),
+                None,
+            )
         } else {
             (
                 NativeFixture::build_s05b(
@@ -250,12 +316,19 @@ impl Source {
             std::env::var("CEC_W06_W10_S05B_RESUME_CAPTURE").as_deref(),
             Ok("1")
         );
-        assert!(is_s06() || std::env::var("CEC_W06_W10_S05B").as_deref() == Ok("1"));
+        assert!(
+            is_gui_s11() || is_s06() || std::env::var("CEC_W06_W10_S05B").as_deref() == Ok("1")
+        );
         assert!(unsafe { libc::getpid() } <= 2);
         crate::protected_worker::require_tmpfs(Path::new("/")).unwrap();
         crate::protected_worker::require_tmpfs(root()).unwrap();
         assert!(!root().join("recovery/full-wallet.cec").exists());
         assert!(!root().join("recovery/expectations").exists());
+        if is_gui_s11() {
+            assert!(cec_core::pndr_s28_grant::wallet_gui_s11_isolated_run_tree());
+            assert!(!root().join("trust/expectations").exists());
+            assert!(!root().join("witness/fixture-ready.json").exists());
+        }
         assert!(fs::read_dir(root().join("c")).unwrap().next().is_none());
         let fixture = recovered_fixture();
         let secret = password("a");
@@ -272,14 +345,24 @@ impl Source {
         let account = vault
             .verifier_diagnostic_account_binding(&fixture.environment())
             .unwrap();
-        let selected = vault
-            .recovery_custody(
+        let selected = if is_gui_s11() {
+            // The original protection context was retained before the failed
+            // bootstrap. The saved-kit recovery route starts after this phase.
+            vault.selected_owner(
                 credential(&secret),
                 &account,
                 &request,
                 &fixture.environment(),
             )
-            .unwrap();
+        } else {
+            vault.recovery_custody(
+                credential(&secret),
+                &account,
+                &request,
+                &fixture.environment(),
+            )
+        }
+        .unwrap();
         Self {
             fixture,
             vault,
@@ -518,7 +601,9 @@ pub(crate) fn source_denied_peer(fixture: &NativeFixture, phase: &str) -> u32 {
         assert!(parsed["diagnosis"].as_str().is_some_and(|s| !s.is_empty()));
         match parsed["action"].as_str() {
             Some("retry") => {
-                if crate::wallet_w06_w10_s06_native::is_r4() || crate::wallet_w06_w10_s06_native::is_r5() {
+                if crate::wallet_w06_w10_s06_native::is_r4()
+                    || crate::wallet_w06_w10_s06_native::is_r5()
+                {
                     assert!(
                         matches!(
                             phase,
@@ -876,5 +961,7 @@ pub(crate) fn require_source_denied() {
     }
 }
 
+#[path = "wallet_gui_s11_fixture.rs"]
+pub(crate) mod gui_s11;
 #[path = "wallet_w06_w10_s05b_journey.rs"]
 pub(crate) mod journey;

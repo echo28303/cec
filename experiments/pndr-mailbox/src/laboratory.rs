@@ -137,6 +137,9 @@ pub fn is_wallet_w06_s10_root(path: &Path) -> bool {
 pub fn is_wallet_s07r1_root(path: &Path) -> bool {
     path.as_os_str() == Path::new(crate::pndr_s28_grant::WALLET_W06_W10_S07R1_ROOT).as_os_str()
 }
+pub fn is_wallet_gui_s11_root(path: &Path) -> bool {
+    path.as_os_str() == Path::new(crate::pndr_s28_grant::WALLET_GUI_S11_ROOT).as_os_str()
+}
 pub fn is_wallet_s05b_root(path: &Path) -> bool {
     path.as_os_str() == Path::new(crate::pndr_s28_grant::WALLET_W06_W10_S05B_ROOT).as_os_str()
 }
@@ -232,6 +235,7 @@ fn wallet_local_root(path: &Path) -> Option<&'static Path> {
         crate::pndr_s28_grant::DPOS_B06_ROOT,
         crate::pndr_s28_grant::WALLET_W04_W05_S10_ROOT,
         crate::pndr_s28_grant::WALLET_W06_W10_S05B_ROOT,
+        crate::pndr_s28_grant::WALLET_GUI_S11_ROOT,
         crate::pndr_s28_grant::WALLET_W06_W10_S07R1_ROOT,
         crate::pndr_s28_grant::WALLET_W06_W10_S06_ROOT,
         crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[0],
@@ -269,6 +273,7 @@ fn wallet_local_root(path: &Path) -> Option<&'static Path> {
         } else if is_wallet_s09_root(root)
             || is_wallet_s10_root(root)
             || is_wallet_s05b_root(root)
+            || is_wallet_gui_s11_root(root)
             || is_wallet_w06_s06_root(root)
             || is_wallet_w06_s09_root(root)
         {
@@ -302,6 +307,7 @@ fn wallet_local_root(path: &Path) -> Option<&'static Path> {
                 || is_wallet_s09_root(root)
                 || is_wallet_s10_root(root)
                 || is_wallet_s05b_root(root)
+                || is_wallet_gui_s11_root(root)
                 || is_wallet_w06_s10_root(root)
                 || is_wallet_s07r1_root(root)
                 || is_wallet_w06_s06_root(root)
@@ -414,6 +420,7 @@ pub fn is_current_same_pair_recovery_root(path: &Path) -> bool {
         || is_wallet_s09_root(path)
         || is_wallet_s10_root(path)
         || is_wallet_s05b_root(path)
+        || is_wallet_gui_s11_root(path)
         || is_wallet_w06_s06_root(path)
         || is_wallet_w06_s09_root(path)
 }
@@ -457,6 +464,7 @@ pub fn uses_dpos_local_capacity(path: &Path) -> bool {
         || is_wallet_s09_root(path)
         || is_wallet_s10_root(path)
         || is_wallet_s05b_root(path)
+        || is_wallet_gui_s11_root(path)
         || is_wallet_w06_s10_root(path)
         || is_wallet_s07r1_root(path)
         || is_wallet_w06_s06_root(path)
@@ -764,7 +772,6 @@ fn is_wallet_s01b_channel(path: &Path) -> bool {
                     && !matches!(name, "." | "..")
             })
         || Path::new("/home").exists()
-        || Path::new("/run").exists()
     {
         return false;
     }
@@ -776,6 +783,7 @@ fn is_wallet_s01b_channel(path: &Path) -> bool {
         crate::pndr_s28_grant::DPOS_B06_ROOT,
         crate::pndr_s28_grant::WALLET_W04_W05_S10_ROOT,
         crate::pndr_s28_grant::WALLET_W06_W10_S05B_ROOT,
+        crate::pndr_s28_grant::WALLET_GUI_S11_ROOT,
         crate::pndr_s28_grant::WALLET_W06_W10_S07R1_ROOT,
         crate::pndr_s28_grant::WALLET_W06_W10_S06_ROOT,
         crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[0],
@@ -792,6 +800,13 @@ fn is_wallet_s01b_channel(path: &Path) -> bool {
     let Some(fixture) = fixture else {
         return false;
     };
+    if Path::new("/run").exists()
+        && !(is_wallet_gui_s11_root(fixture)
+            && crate::pndr_s28_grant::wallet_gui_s11_isolated_run_tree())
+    {
+        return false;
+    }
+
     for probe in [Path::new("/"), fixture, parent] {
         let Ok(name) = CString::new(probe.as_os_str().as_bytes()) else {
             return false;
@@ -974,7 +989,12 @@ pub fn require_protected_local_namespace(root: &Path) -> Result<()> {
                 && stat.f_type == libc::TMPFS_MAGIC,
         )?;
     }
-    need(!Path::new("/home").exists() && !Path::new("/run").exists())?;
+    need(
+        !Path::new("/home").exists()
+            && (!Path::new("/run").exists()
+                || (is_wallet_gui_s11_root(root)
+                    && crate::pndr_s28_grant::wallet_gui_s11_isolated_run_tree())),
+    )?;
     let interfaces = std::fs::read_to_string("/proc/net/dev").map_err(|_| Error::Denied)?;
     need(interfaces.lines().skip(2).all(|line| {
         line.split(':')

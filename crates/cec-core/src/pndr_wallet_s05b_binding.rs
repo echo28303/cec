@@ -30,6 +30,16 @@ pub fn verify(value: &Value) -> Result<Binding> {
 
 /// Shared exact sandbox layout; each caller retains its own permit purpose.
 pub(crate) fn verify_layout(value: &Value, schema: &str) -> Result<Binding> {
+    verify_layout_at(value, schema, RUN_ROOT, OWNER_ROOT, RESTORED_OWNER_ROOT)
+}
+
+pub(crate) fn verify_layout_at(
+    value: &Value,
+    schema: &str,
+    run_root: &str,
+    owner_root: &str,
+    restored_owner_root: &str,
+) -> Result<Binding> {
     let mut original = value.clone();
     let fields = original.as_object_mut().ok_or(Error::Malformed)?;
     if fields
@@ -41,27 +51,26 @@ pub(crate) fn verify_layout(value: &Value, schema: &str) -> Result<Binding> {
             .remove("restored_owner_root")
             .as_ref()
             .and_then(Value::as_str)
-            != Some(RESTORED_OWNER_ROOT)
+            != Some(restored_owner_root)
     {
         return Err(Error::InvalidAuthorization);
     }
     // The protected owner lives in its selected vault account. The coordinator
     // uses w/p only as separate transient staging; it is not financial custody.
-    let owner_root = PathBuf::from(OWNER_ROOT);
     let owners = original["owners"].as_array_mut().ok_or(Error::Malformed)?;
-    if owners.len() != 1 || owners[0]["owner_root"].as_str() != owner_root.to_str() {
+    if owners.len() != 1 || owners[0]["owner_root"].as_str() != Some(owner_root) {
         return Err(Error::InvalidAuthorization);
     }
     // Reuse the complete fixed-role/pin parser, supplying its internal layout
     // only after checking the actual selected protected destination above.
-    owners[0]["owner_root"] = serde_json::json!(Path::new(RUN_ROOT).join("w/p"));
+    owners[0]["owner_root"] = serde_json::json!(Path::new(run_root).join("w/p"));
     let mut binding = pndr_p6_binding::verify_for_capacity(
         &original,
-        RUN_ROOT,
+        run_root,
         &[("alice", "p", "p")],
         crate::pndr_publication::Capacity::DposI5LocalV1.identity(),
     )?;
-    binding.owners[0].owner_root = owner_root;
+    binding.owners[0].owner_root = PathBuf::from(owner_root);
     Ok(binding)
 }
 

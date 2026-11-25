@@ -200,6 +200,7 @@ fn admitted_deadline(budget: Duration) -> Result<Instant> {
 enum DeadlineMode {
     Legacy,
     CheckedPublication,
+    CheckedHistoryPublication,
 }
 
 #[cfg(test)]
@@ -560,9 +561,13 @@ impl UnixTransport {
     ) -> Result<Self> {
         if capacity != Capacity::DposI5LocalV1
             || archive_codec != ArchiveCodec::DposI5LocalV1
-            || !cec_core::pndr_s28_grant::WALLET_W06_W10_S09_R2_ROUTES
-                .iter()
-                .any(|route| endpoint == Path::new(route.root).join("p/c.sock"))
+            || !(endpoint.as_os_str()
+                == Path::new(cec_core::pndr_wallet_gui_s11_binding::RUN_ROOT)
+                    .join("p/c.sock")
+                    .as_os_str()
+                || cec_core::pndr_s28_grant::WALLET_W06_W10_S09_R2_ROUTES
+                    .iter()
+                    .any(|route| endpoint == Path::new(route.root).join("p/c.sock")))
         {
             return Err(Error::Guarded);
         }
@@ -577,6 +582,41 @@ impl UnixTransport {
             in_process: None,
             receiver_evidence: Some((evidence, expectations)),
         })
+    }
+    /// The signed S11 receiver route can use its remaining native deadline
+    /// for exact history publication. The transport's upper bound and all
+    /// existing writer, archive and provider verification still apply.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn with_gui_s11_recovery_deadline(
+        mut self,
+        genesis: &crate::genesis::ApplicationGenesis,
+    ) -> Result<Self> {
+        use cec_core::pndr_wallet_gui_s11_binding as s11;
+        let ledger = genesis.ledger();
+        let descriptor = ledger.descriptor();
+        let permit = descriptor.local_pndr_authorization().ok_or(Error::Guarded)?;
+        let (_, selected) = self.receiver_evidence.as_ref().ok_or(Error::Guarded)?;
+        let original = &selected.original;
+        let context = ledger.context();
+        if !descriptor.dpos_s06_local()
+            || !descriptor.network_admission_allowed()
+            || permit.manifest()["schema_version"] != s11::AUTHORIZATION_SCHEMA
+            || original[..32] != context.network
+            || original[32..64] != context.config
+            || original[64..96] != context.profile
+            || original[96..128] != ledger.genesis_hash()
+        {
+            return Err(Error::Guarded);
+        }
+        let binding = s11::verify(&permit.manifest()["pndr_binding"]).map_err(|_| Error::Guarded)?;
+        if binding.capacity != self.capacity.identity()
+            || binding.owners.len() != 1
+            || self.endpoint != binding.owners[0].endpoint_root.join("c.sock")
+        {
+            return Err(Error::Guarded);
+        }
+        self.deadline_mode = DeadlineMode::CheckedHistoryPublication;
+        Ok(self)
     }
     fn check_static_authority(&self) -> Result<()> {
         if let Some((evidence, expectations)) = &self.receiver_evidence {
@@ -708,6 +748,9 @@ impl UnixTransport {
         Ok(transport)
     }
     fn request(&self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
+        self.request_with_mode(op, body, self.deadline_mode)
+    }
+    fn request_with_mode(&self, op: u8, body: &[u8], deadline_mode: DeadlineMode) -> Result<Vec<u8>> {
         if let Some(endpoint) = &self.in_process {
             let maximum = if op == 24 {
                 cec_core::pndr_publication::S28Local::MAX_INVENTORY_BYTES
@@ -718,7 +761,7 @@ impl UnixTransport {
                 op,
                 body,
                 maximum,
-                admitted_s28_deadline_mode(op, self.deadline_mode)?,
+                admitted_s28_deadline_mode(op, deadline_mode)?,
             );
         }
         validate_endpoint(&self.endpoint)?;
@@ -731,7 +774,7 @@ impl UnixTransport {
         } else {
             self.capacity.max_body()
         };
-        let deadline = admitted_s28_deadline_mode(op, self.deadline_mode)?;
+        let deadline = admitted_s28_deadline_mode(op, deadline_mode)?;
         let stream = connect_owner_nonblocking(&self.endpoint).inspect_err(|error| {
             let _ = writeln!(
                 std::io::stderr().lock(),
@@ -745,7 +788,7 @@ impl UnixTransport {
             deadline,
             maximum,
             true,
-            self.deadline_mode,
+            deadline_mode,
         )
     }
 }
@@ -934,8 +977,12 @@ impl Transport for UnixTransport {
         request.extend(descriptor);
         request.extend((archive.len() as u64).to_be_bytes());
         request.extend(archive);
+        let deadline_mode = match (self.deadline_mode, candidate.command_kind) {
+            (DeadlineMode::CheckedHistoryPublication, 2) => DeadlineMode::CheckedPublication,
+            (selected, _) => selected,
+        };
         let result = self
-            .request(3, &request)
+            .request_with_mode(3, &request, deadline_mode)
             .and_then(|raw| publication(&raw, self.capacity));
         // Descriptor contains native owner material. Never leave a routine log.
         for byte in &mut request {

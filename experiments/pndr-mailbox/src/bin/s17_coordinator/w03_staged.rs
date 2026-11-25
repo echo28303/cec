@@ -13,6 +13,7 @@ pub(super) fn is_root(root: &Path) -> bool {
         || l::is_dpos_b06_root(root)
         || l::is_wallet_s09_root(root)
         || l::is_wallet_s05b_root(root)
+        || l::is_wallet_gui_s11_root(root)
         || l::is_wallet_s07r1_root(root)
         || l::is_wallet_w06_s06_root(root)
         || l::is_wallet_w06_s09_root(root)
@@ -65,6 +66,7 @@ impl Selection {
             || l::is_dpos_b06_root(&root)
             || l::is_wallet_s09_root(&root)
             || l::is_wallet_s05b_root(&root)
+            || l::is_wallet_gui_s11_root(&root)
             || l::is_wallet_s07r1_root(&root)
             || l::is_wallet_w06_s06_root(&root)
             || l::is_wallet_w06_s09_root(&root)
@@ -276,6 +278,7 @@ fn exports_initial_catalog_providers(root: &Path, mode: u8) -> bool {
             || l::is_dpos_s02_root(root)
             || l::is_wallet_s09_root(root)
             || l::is_wallet_s05b_root(root)
+            || l::is_wallet_gui_s11_root(root)
             || l::is_wallet_s07r1_root(root)
             || l::is_wallet_w06_s06_root(root)
             || l::is_wallet_w06_s09_root(root)
@@ -1220,6 +1223,7 @@ fn initial_catalog_provider_export_selects_exact_protected_routes() {
         pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S09_ROOT,
         pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S10_ROOT,
         pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S05B_ROOT,
+        pndr_mailbox::pndr_s28_grant::WALLET_GUI_S11_ROOT,
         pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S07R1_ROOT,
         pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S06_ROOT,
         pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[0],

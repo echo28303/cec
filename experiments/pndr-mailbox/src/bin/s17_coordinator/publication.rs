@@ -850,6 +850,7 @@ pub(super) fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
                     || (((l::is_dpos_b04_root(&root) || l::is_dpos_b06_root(&root))
                         || l::is_wallet_s09_root(&root)
                         || l::is_wallet_s05b_root(&root)
+                        || l::is_wallet_gui_s11_root(&root)
                         || (l::is_wallet_w06_s06_root(&root) || l::is_wallet_w06_s09_root(&root)))
                         || l::is_wallet_s10_root(&root)))
                     && work == root.join("p/send")

@@ -564,6 +564,13 @@ impl InactiveMasterRecovery {
         self.load_payload(digest)?;
         Ok((intent.source, intent.operation))
     }
+    pub(crate) fn catalog_promotion_present(&self) -> Result<bool> {
+        match std::fs::symlink_metadata(self.directory.join("recovered-master")) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            _ => Err(WalletError::RecoveryGuarded),
+        }
+    }
     fn load_payload(&self, digest: Id) -> Result<InactivePayload> {
         let data: InactivePayload =
             serde_json::from_slice(self.vault.payload()).map_err(refused)?;

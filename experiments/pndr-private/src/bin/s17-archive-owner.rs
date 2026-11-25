@@ -2,6 +2,7 @@
 //! Providers receive only
 //! the resulting hybrid capsule and stream, never this worker or its backend.
 use pndr_private::authority_vault::{recovery_contents::financial_journal::s28_local_v1 as s28, *};
+use pndr_private::s28_grant::WALLET_GUI_S11_PROTECTED_WORKER_ROOT as GUI_S11_PROTECTED_ROOT;
 use std::{
     fs::{self, File, OpenOptions},
     io::{Cursor, Read, Write},
@@ -53,8 +54,9 @@ const S05B_PROTECTED_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w5b1/protected-worker";
 const S10_PROTECTED_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w10r1/protected-worker";
 const S09_PROTECTED_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w09r3/protected-worker";
-const ROOTS: [&str; 37] = [
+const ROOTS: [&str; 38] = [
     S05B_PROTECTED_ROOT,
+    GUI_S11_PROTECTED_ROOT,
     S07R1_PROTECTED_ROOT,
     W06_S06_PROTECTED_ROOT,
     W06_S06_R2_PRIMARY_PROTECTED_ROOT,
@@ -122,6 +124,7 @@ fn protected_roots() -> impl Iterator<Item = &'static str> {
         S09_PROTECTED_ROOT,
         S10_PROTECTED_ROOT,
         S05B_PROTECTED_ROOT,
+        GUI_S11_PROTECTED_ROOT,
         S07R1_PROTECTED_ROOT,
         W06_S06_PROTECTED_ROOT,
         W06_S06_R2_PRIMARY_PROTECTED_ROOT,
@@ -426,7 +429,10 @@ fn protected_isolation(root: &Path) -> Result<()> {
     )?;
     // A private mount root must not accidentally expose the host's mount tree.
     need(
-        !Path::new("/home").exists() && !Path::new("/run").exists(),
+        !Path::new("/home").exists()
+            && (!Path::new("/run").exists()
+                || (root.as_os_str() == Path::new(GUI_S11_PROTECTED_ROOT).as_os_str()
+                    && pndr_private::s28_grant::wallet_gui_s11_isolated_run_tree())),
         Error::Permission,
     )
 }
@@ -616,7 +622,8 @@ fn run(raw: &[u8]) -> Result<u8> {
                 || original_path.starts_with(NAM_S12_ROOT)
                 || original_path.starts_with(DPOS_S06_PREFLIGHT_ROOT)
                 || original_path.starts_with(DPOS_S06_ROOT)
-                || pndr_private::s28_grant::w16_w20_dpos_financial_roots().any(|root| original_path.starts_with(root))
+                || pndr_private::s28_grant::w16_w20_dpos_financial_roots()
+                    .any(|root| original_path.starts_with(root))
                 || pndr_private::s28_grant::VIEW_S03_ROOTS
                     .iter()
                     .chain(pndr_private::s28_grant::VIEW_S07_ROOTS.iter())
@@ -644,7 +651,14 @@ fn run(raw: &[u8]) -> Result<u8> {
     // S28 binds the maintained current enrollment to its actual signed kit and
     // configurations. A request tag/root name cannot widen parser authority.
     let receiver_authority = if tag == RECEIVER_TAG {
-        need(matches!(role, 4 | 5), Error::Permission)?;
+        // Role 3 is the selected S11 archive opening. The historical
+        // receiver dialect still handles only its local control records.
+        need(
+            matches!(role, 4 | 5)
+                || (role == 3
+                    && original_path.parent() == Some(Path::new(GUI_S11_PROTECTED_ROOT))),
+            Error::Permission,
+        )?;
         let evidence = r.path()?;
         let expected = r.path()?;
         s28_scope(&[&original_path, &backend_path, &evidence, &expected])?;

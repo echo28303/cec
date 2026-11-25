@@ -47,7 +47,7 @@ fn original_command() -> [u8; 16] {
         [0xbc; 16]
     }
 }
-fn endpoints() -> [PathBuf; 2] {
+pub(super) fn endpoints() -> [PathBuf; 2] {
     [root().join("p/sa/m.sock"), root().join("p/sb/m.sock")]
 }
 fn package_secret() -> Zeroizing<Vec<u8>> {
@@ -59,7 +59,7 @@ fn method() -> MethodMaterial {
         password: package_secret(),
     }
 }
-fn checker(fixture: &NativeFixture) -> OfflineChecker {
+pub(super) fn checker(fixture: &NativeFixture) -> OfflineChecker {
     OfflineChecker {
         worker: fixture.roles["archive"].archive(),
         workspace: root().join("check"),
@@ -187,7 +187,7 @@ impl Drop for LostReply {
     }
 }
 
-fn view_helpers(fixture: &NativeFixture) -> cec_disclosure::account_view::PinnedHelpers {
+pub(super) fn view_helpers(fixture: &NativeFixture) -> cec_disclosure::account_view::PinnedHelpers {
     let crypto = &fixture.roles["view_crypto"];
     let scopes = &fixture.roles["view_scopes"];
     cec_disclosure::account_view::PinnedHelpers::pin(
@@ -245,6 +245,102 @@ pub(crate) fn supported_derived_recovery() {
         source.protect()
     };
     phase("original-financial-protection", started);
+    let (fixture, _, _) = capture_source(source, started, resume);
+    let proxy = LostReply::start(endpoints()[0].clone());
+    proxy.armed.store(true, Ordering::SeqCst);
+    let lost = source_denied_peer(&fixture, "outage");
+    assert!(root().join("lost-reply-durable").exists());
+    let recovered = source_denied_peer(&fixture, "recover");
+    let cold = source_denied_peer(&fixture, "cold");
+    assert!(lost != recovered && recovered != cold && lost != cold);
+    if is_s06() {
+        if crate::wallet_w06_w10_s06_native::is_review_followup() {
+            assert!(
+                deadline().saturating_duration_since(Instant::now())
+                    >= if finite_carrier {
+                        crate::wallet_w06_w10_s06_native::r4_required_remaining(
+                            "before_explicit_hold",
+                        )
+                    } else {
+                        Duration::from_secs(5100)
+                    },
+                "preparation/startup and fresh observation must preserve the 4200-second monetary/cold tail"
+            );
+            source_denied_peer(&fixture, "hold-original");
+        }
+        if crate::wallet_w06_w10_s06_native::is_review_followup() {
+            assert!(
+                deadline().saturating_duration_since(Instant::now())
+                    >= if finite_carrier {
+                        crate::wallet_w06_w10_s06_native::r4_required_remaining(
+                            "before_fresh_observation",
+                        )
+                    } else {
+                        Duration::from_secs(4800)
+                    },
+                "fresh observation must preserve the 4200-second monetary/cold tail"
+            );
+        }
+        source_denied_peer(&fixture, "observe");
+        assert!(
+            deadline().saturating_duration_since(Instant::now())
+                >= Duration::from_secs(if crate::wallet_w06_w10_s06_native::is_r5() {
+                    2400
+                } else if finite_carrier {
+                    2100
+                } else if crate::wallet_w06_w10_s06_native::r2_route().is_some() {
+                    4200
+                } else {
+                    3000
+                }),
+            "S06 full monetary/protection/cold tail does not fit original parent"
+        );
+        source_denied_peer(&fixture, "continue");
+        assert!(
+            deadline().saturating_duration_since(Instant::now())
+                >= Duration::from_secs(if finite_carrier {
+                    600
+                } else if crate::wallet_w06_w10_s06_native::r2_route().is_some() {
+                    900
+                } else {
+                    600
+                }),
+            "S06 terminal cold tail does not fit original parent"
+        );
+        if finite_carrier {
+            source_denied_peer(&fixture, "accounting");
+        }
+        source_denied_peer(&fixture, "terminal");
+        assert!(root().join("native/monetary-inclusion").exists());
+        drop(proxy);
+        drop(services);
+        drop(carrier);
+        phase("s06-complete-healthy-closed", started);
+        return;
+    }
+    let pending = source_denied_peer(&fixture, "pending");
+    assert_ne!(cold, pending);
+    assert!(root().join("c/pending-refused").exists());
+    let result: serde_json::Value = read(&root().join("c/s05b-result"));
+    assert_eq!(result["new_payments"], 0);
+    assert_eq!(result["quote_amount"], 5);
+    drop(proxy);
+    drop(services);
+    let _ = card;
+    phase("complete-healthy-closed", started);
+}
+
+/// Capture one original covered account and its uncovered sibling using the
+/// same owning setup APIs in S05B and the separately admitted desktop fixture.
+pub(super) fn capture_source(
+    source: Source,
+    started: Instant,
+    resume: bool,
+) -> (
+    NativeFixture,
+    crate::wallet_recovery_package::IntendedCapture,
+    a::Enrollment,
+) {
     let Source {
         fixture,
         vault,
@@ -260,7 +356,9 @@ pub(crate) fn supported_derived_recovery() {
     if !resume {
         for name in ["receive-bundle", "change-bundle"] {
             base::write(
-                &root().join("recovery").join(name),
+                &root()
+                    .join(if is_gui_s11() { "trust" } else { "recovery" })
+                    .join(name),
                 &selected
                     .read(
                         &selected.directory().join(name),
@@ -479,15 +577,32 @@ pub(crate) fn supported_derived_recovery() {
         raw.len() as u64,
     )
     .unwrap();
-    base::write(
-        &root().join("recovery/expectations"),
-        &expectations.encode().unwrap(),
-    );
+    let expected_path = root().join(if is_gui_s11() {
+        "trust/expectations"
+    } else {
+        "recovery/expectations"
+    });
+    base::write(&expected_path, &expectations.encode().unwrap());
+    if is_gui_s11() {
+        let independently_saved =
+            crate::native_restore_staging::RestoreExpectations::read_selected(
+                &expected_path,
+                Sha256::digest(expectations.encode().unwrap()).into(),
+            )
+            .unwrap();
+        independently_saved
+            .verify_saved(&package, method(), &check, &helpers)
+            .unwrap();
+    }
     wallet.close().unwrap();
     drop(personal);
     let identity = x25519::Identity::generate();
     base::write(
-        Path::new("/inputs/companion"),
+        &if is_gui_s11() {
+            root().join("inputs/companion")
+        } else {
+            PathBuf::from("/inputs/companion")
+        },
         identity.to_string().expose_secret().as_bytes(),
     );
     let (mut native, session) = NativeCatalog::begin_opening()
@@ -521,7 +636,11 @@ pub(crate) fn supported_derived_recovery() {
         .unwrap();
     let before = native.current_snapshot(&session).unwrap();
     save(
-        &root().join("recovery/expected-latest"),
+        &root().join(if is_gui_s11() {
+            "witness/expected-latest"
+        } else {
+            "recovery/expected-latest"
+        }),
         &json!({"generation":before.decision().state().generation,
         "digest":before.decision().state().digest,"owner":intended.accounts[0].expected.owner,
         "captured_generation":intended.catalog.generation}),
@@ -529,88 +648,7 @@ pub(crate) fn supported_derived_recovery() {
     drop(native);
     drop(selected);
     phase("saved-v3-and-companion", started);
-    let proxy = LostReply::start(endpoints()[0].clone());
-    proxy.armed.store(true, Ordering::SeqCst);
-    let lost = source_denied_peer(&fixture, "outage");
-    assert!(root().join("lost-reply-durable").exists());
-    let recovered = source_denied_peer(&fixture, "recover");
-    let cold = source_denied_peer(&fixture, "cold");
-    assert!(lost != recovered && recovered != cold && lost != cold);
-    if is_s06() {
-        if crate::wallet_w06_w10_s06_native::is_review_followup() {
-            assert!(
-                deadline().saturating_duration_since(Instant::now())
-                    >= if finite_carrier {
-                        crate::wallet_w06_w10_s06_native::r4_required_remaining(
-                            "before_explicit_hold",
-                        )
-                    } else {
-                        Duration::from_secs(5100)
-                    },
-                "preparation/startup and fresh observation must preserve the 4200-second monetary/cold tail"
-            );
-            source_denied_peer(&fixture, "hold-original");
-        }
-        if crate::wallet_w06_w10_s06_native::is_review_followup() {
-            assert!(
-                deadline().saturating_duration_since(Instant::now())
-                    >= if finite_carrier {
-                        crate::wallet_w06_w10_s06_native::r4_required_remaining(
-                            "before_fresh_observation",
-                        )
-                    } else {
-                        Duration::from_secs(4800)
-                    },
-                "fresh observation must preserve the 4200-second monetary/cold tail"
-            );
-        }
-        source_denied_peer(&fixture, "observe");
-        assert!(
-            deadline().saturating_duration_since(Instant::now())
-                >= Duration::from_secs(if crate::wallet_w06_w10_s06_native::is_r5() {
-                    2400
-                } else if finite_carrier {
-                    2100
-                } else if crate::wallet_w06_w10_s06_native::r2_route().is_some() {
-                    4200
-                } else {
-                    3000
-                }),
-            "S06 full monetary/protection/cold tail does not fit original parent"
-        );
-        source_denied_peer(&fixture, "continue");
-        assert!(
-            deadline().saturating_duration_since(Instant::now())
-                >= Duration::from_secs(if finite_carrier {
-                    600
-                } else if crate::wallet_w06_w10_s06_native::r2_route().is_some() {
-                    900
-                } else {
-                    600
-                }),
-            "S06 terminal cold tail does not fit original parent"
-        );
-        if finite_carrier {
-            source_denied_peer(&fixture, "accounting");
-        }
-        source_denied_peer(&fixture, "terminal");
-        assert!(root().join("native/monetary-inclusion").exists());
-        drop(proxy);
-        drop(services);
-        drop(carrier);
-        phase("s06-complete-healthy-closed", started);
-        return;
-    }
-    let pending = source_denied_peer(&fixture, "pending");
-    assert_ne!(cold, pending);
-    assert!(root().join("c/pending-refused").exists());
-    let result: serde_json::Value = read(&root().join("c/s05b-result"));
-    assert_eq!(result["new_payments"], 0);
-    assert_eq!(result["quote_amount"], 5);
-    drop(proxy);
-    drop(services);
-    let _ = card;
-    phase("complete-healthy-closed", started);
+    (fixture, intended, before.decision().enrollment().clone())
 }
 
 #[test]

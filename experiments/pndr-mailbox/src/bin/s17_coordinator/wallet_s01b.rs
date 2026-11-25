@@ -41,6 +41,7 @@ pub(super) fn admission(root: &Path) -> Result<()> {
             || l::is_dpos_b06_root(root)
             || l::is_wallet_s09_root(root)
             || l::is_wallet_s05b_root(root)
+            || l::is_wallet_gui_s11_root(root)
             || l::is_wallet_s07r1_root(root)
             || l::is_wallet_w06_s06_root(root)
             || l::is_wallet_w06_s09_root(root)
@@ -93,6 +94,7 @@ pub(super) fn worker(driver: &Driver, role: u8, paths: &[&Path]) -> Result<Worke
         || l::is_wallet_w06_s06_root(&root)
         || l::is_wallet_w06_s09_root(&root)
         || l::is_wallet_w06_s10_root(&root)
+        || l::is_wallet_gui_s11_root(&root)
     {
         selected_workspace.to_str().ok_or(Error::Denied)?
     } else if l::is_wallet_s07r1_root(&root) {
@@ -272,6 +274,7 @@ pub(super) fn rebind_inputs(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
         || s02
         || l::is_wallet_s09_root(&root)
         || l::is_wallet_s05b_root(&root)
+        || l::is_wallet_gui_s11_root(&root)
         || (l::is_wallet_w06_s06_root(&root) || l::is_wallet_w06_s09_root(&root)))
         || l::is_wallet_s10_root(&root)
     {

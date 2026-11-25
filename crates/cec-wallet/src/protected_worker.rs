@@ -117,6 +117,7 @@ fn selected_endpoint_scope(endpoint: &Path) -> bool {
         cec_core::pndr_dpos_b06_binding::RUN_ROOT,
         cec_core::pndr_wallet_s10_binding::RUN_ROOT,
         cec_core::pndr_wallet_s05b_binding::RUN_ROOT,
+        cec_core::pndr_wallet_gui_s11_binding::RUN_ROOT,
         cec_core::pndr_wallet_s07r1_binding::RUN_ROOT,
         cec_core::pndr_wallet_w06_s06_binding::RUN_ROOT,
         cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY.root,

@@ -6,6 +6,7 @@ use crate::{
         ActionClass, ActionPreview, InteractiveAuthority, LocalAction, Session, WireAuthorization,
         classify,
     },
+    native_catalog::{CatalogStartGuard, ReceiverRestoreTrust},
     pndr_owner_restore::OwnerRestoreRequest,
     pndr_owner_runtime::{OwnerRuntimeConfig, OwnerRuntimeHandle, OwnerRuntimeReport},
     pndr_recovery_kit::RecoveryFactor,
@@ -51,6 +52,7 @@ fn s18_restore_scope_keeps_exact_run_and_coordinator_pair() {
 pub(crate) struct StartAdmission {
     checkpoint: Id,
     pub(crate) observation_only: bool,
+    catalog: Option<(CatalogStartGuard, Instant)>,
 }
 impl StartAdmission {
     pub(crate) fn checkpoint(&self) -> Id {
@@ -59,6 +61,74 @@ impl StartAdmission {
     pub(crate) fn observation_only(&self) -> bool {
         self.observation_only
     }
+    pub(crate) fn check_catalog(&self, directory: &Path) -> Result<()> {
+        match (&self.catalog, catalog_bound_destination(directory)) {
+            (Some((catalog, deadline)), true) => catalog.check(*deadline),
+            (None, false) => Ok(()),
+            _ => Err(WalletError::RecoveryGuarded),
+        }
+    }
+}
+
+fn catalog_bound_destination(directory: &Path) -> bool {
+    directory.as_os_str()
+        == Path::new(cec_core::pndr_wallet_gui_s11_binding::RESTORED_OWNER_ROOT).as_os_str()
+}
+
+fn recovered_start_catalog_binding(base: Id, head: Option<Id>) -> Id {
+    let Some(head) = head else {
+        return base;
+    };
+    let mut hash = Sha256::new();
+    hash.update(b"CEC-RECOVERED-CATALOG-START-v1\0");
+    hash.update(base);
+    hash.update(head);
+    hash.finalize().into()
+}
+
+#[test]
+fn recovered_catalog_start_grant_binds_the_exact_head_and_preserves_legacy_binding() {
+    let base = [4; 32];
+    let first = recovered_start_catalog_binding(base, Some([5; 32]));
+    let successor = recovered_start_catalog_binding(base, Some([6; 32]));
+    assert_eq!(recovered_start_catalog_binding(base, None), base);
+    let gate = InteractiveAuthority::new([1; 32], true, [2; 32]).unwrap();
+    let session = gate
+        .open_session_if(&gate.authentication_stamp().unwrap())
+        .unwrap();
+    let approve = || {
+        let action = gate
+            .preview_local(&session, LocalAction::RecoveryStart, &first)
+            .unwrap();
+        gate.approve_sensitive_authenticated(&session, &action)
+            .unwrap()
+    };
+    for crossed in [successor, base] {
+        let grant = approve();
+        assert!(
+            gate.consume_local(&grant, LocalAction::RecoveryStart, &crossed)
+                .is_err()
+        );
+    }
+    gate.consume_local(&approve(), LocalAction::RecoveryStart, &first)
+        .unwrap();
+    let unscoped = StartAdmission {
+        checkpoint: [7; 32],
+        observation_only: false,
+        catalog: None,
+    };
+    assert!(
+        unscoped
+            .check_catalog(Path::new(
+                cec_core::pndr_wallet_gui_s11_binding::RESTORED_OWNER_ROOT
+            ))
+            .is_err()
+    );
+    unscoped
+        .check_catalog(Path::new(
+            cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT,
+        ))
+        .unwrap();
 }
 /// B04 keeps its already authenticated opening under the same sole writer.
 /// Dropping the opaque action drops this reader and its read-only native guard.
@@ -312,6 +382,7 @@ pub(crate) struct RecoveredStart {
     checkpoint: Id,
     observation_only: bool,
     shared_binding: Option<Id>,
+    catalog: Option<CatalogStartGuard>,
     prepared: Option<PreparedB04Start>,
     #[cfg(feature = "pndr-local-network-candidate")]
     prepared_s18: Option<PreparedS18Start>,
@@ -461,6 +532,10 @@ impl NativeOwnerRestore {
                 (
                     cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT,
                     cec_core::pndr_wallet_s05b_binding::RUN_ROOT,
+                ),
+                (
+                    cec_core::pndr_wallet_gui_s11_binding::RESTORED_OWNER_ROOT,
+                    cec_core::pndr_wallet_gui_s11_binding::RUN_ROOT,
                 ),
                 (
                     cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT,
@@ -645,13 +720,15 @@ impl NativeOwnerRestore {
 
     /// The explicit native completion authenticates the current factor and
     /// consumes this exact Restore action before destination custody or FENCE.
-    pub(crate) fn restore(
+    pub(crate) fn restore_with_catalog(
         &self,
         master: &mut ProtectedMasterRecovery,
         current: Credential<'_>,
         session: &Session,
         action: &mut OwnerRestoreAction,
         catalog_current: &catalog_authority::Current,
+        receiver: Option<ReceiverRestoreTrust<'_>>,
+        fresh_catalog: impl Fn(&ProtectedMasterRecovery) -> Result<()>,
     ) -> Result<RecoveredOwner> {
         if !self.protected || matches!(current, Credential::Unprotected) {
             return Err(WalletError::RecoveryGuarded);
@@ -660,7 +737,17 @@ impl NativeOwnerRestore {
             .inspect_err(|error| {
                 eprintln!("PNDR_RECOVERED_OWNER stage=NATIVE_ACTION class={error}")
             })?;
+        let request = action.request.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        let selected = crate::receiver_endpoint::gui_s11_destination(&request.destination);
+        if (receiver.is_some() && !selected)
+            || (receiver.is_none()
+                && selected
+                && !crate::pndr_owner_restore::shared_restore_finished(&request.destination)?)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
         master.authenticate(credential_again(&current))?;
+        fresh_catalog(master)?;
         let approved = self
             .authority
             .approve_sensitive_authenticated(session, &action.approval)
@@ -668,7 +755,41 @@ impl NativeOwnerRestore {
         self.authority
             .consume_local(&approved, LocalAction::Restore, &action.binding)
             .map_err(refused)?;
-        self.finish(master, current, session, action, catalog_current)
+        self.finish(
+            master,
+            current,
+            session,
+            action,
+            catalog_current,
+            receiver,
+            Some(&fresh_catalog),
+        )
+    }
+    #[cfg(test)]
+    pub(crate) fn restore(
+        &self,
+        master: &mut ProtectedMasterRecovery,
+        current: Credential<'_>,
+        session: &Session,
+        action: &mut OwnerRestoreAction,
+        catalog_current: &catalog_authority::Current,
+    ) -> Result<RecoveredOwner> {
+        if action
+            .request
+            .as_ref()
+            .is_some_and(|request| catalog_bound_destination(&request.destination))
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.restore_with_catalog(
+            master,
+            current,
+            session,
+            action,
+            catalog_current,
+            None,
+            |_| Ok(()),
+        )
     }
     /// An intentionally unprotected master needs explicit confirmed consent;
     /// failed protected authentication cannot choose this route.
@@ -697,6 +818,8 @@ impl NativeOwnerRestore {
             session,
             action,
             catalog_current,
+            None,
+            None,
         )
     }
     fn finish(
@@ -706,9 +829,15 @@ impl NativeOwnerRestore {
         session: &Session,
         action: &mut OwnerRestoreAction,
         catalog_current: &catalog_authority::Current,
+        receiver: Option<ReceiverRestoreTrust<'_>>,
+        fresh_catalog: Option<&dyn Fn(&ProtectedMasterRecovery) -> Result<()>>,
     ) -> Result<RecoveredOwner> {
         let selected = action.selected.take().ok_or(WalletError::RecoveryGuarded)?;
         let request = action.request.take().ok_or(WalletError::RecoveryGuarded)?;
+        let check_current_catalog = catalog_bound_destination(&request.destination);
+        if check_current_catalog && fresh_catalog.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
         let transition = self
             .authority
             .begin_configuration_transition(session)
@@ -736,7 +865,19 @@ impl NativeOwnerRestore {
             )
             .map_err(refused)?;
         self.authority.check_session(session).map_err(refused)?;
-        let owner = pending.restore(request)?;
+        if let Some(check) = fresh_catalog {
+            check(master)?;
+        }
+        let before_new_fence = || {
+            self.authority.check_session(session).map_err(refused)?;
+            fresh_catalog.ok_or(WalletError::RecoveryGuarded)?(master)?;
+            self.authority.check_session(session).map_err(refused)
+        };
+        let owner = pending.restore(
+            request,
+            receiver,
+            check_current_catalog.then_some(&before_new_fence as &dyn Fn() -> Result<()>),
+        )?;
         // An admitted durable recovery can finish after an OS event, but its
         // late result cannot become interactive custody for a revoked session.
         // Dropping the returned owner preserves the original on-disk outcome.
@@ -1039,6 +1180,7 @@ impl NativeRecoveredWallet {
                 checkpoint,
                 observation_only: false,
                 shared_binding: Some(ready.binding),
+                catalog: None,
                 prepared: None,
                 #[cfg(feature = "pndr-local-network-candidate")]
                 prepared_s18: None,
@@ -1116,6 +1258,7 @@ impl NativeRecoveredWallet {
         ready.owner.admit_recovered_start(StartAdmission {
             checkpoint,
             observation_only: false,
+            catalog: None,
         })?;
         let handle = OwnerRuntimeHandle::start_protected(
             ready.config,
@@ -1292,7 +1435,26 @@ impl NativeRecoveredWallet {
         pause_first: bool,
         deadline: Instant,
     ) -> Result<RecoveredStart> {
-        self.recovered_opening_preview(session, config, genesis, pause_first, false, deadline)
+        self.recovered_opening_preview(session, config, genesis, pause_first, false, deadline, None)
+    }
+    pub(crate) fn recovered_start_preview_at_catalog(
+        &self,
+        session: &Session,
+        config: &OwnerRuntimeConfig,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+        pause_first: bool,
+        deadline: Instant,
+        catalog: CatalogStartGuard,
+    ) -> Result<RecoveredStart> {
+        self.recovered_opening_preview(
+            session,
+            config,
+            genesis,
+            pause_first,
+            false,
+            deadline,
+            Some(catalog),
+        )
     }
     /// Explicit Start for a sole owner whose scheduler stays restricted before
     /// it can inspect pending originals. This grants no original continuation.
@@ -1304,8 +1466,9 @@ impl NativeRecoveredWallet {
         pause_first: bool,
         deadline: Instant,
     ) -> Result<RecoveredStart> {
-        self.recovered_opening_preview(session, config, genesis, pause_first, true, deadline)
+        self.recovered_opening_preview(session, config, genesis, pause_first, true, deadline, None)
     }
+    #[allow(clippy::too_many_arguments)]
     fn recovered_opening_preview(
         &self,
         session: &Session,
@@ -1314,11 +1477,15 @@ impl NativeRecoveredWallet {
         pause_first: bool,
         observation_only: bool,
         deadline: Instant,
+        catalog: Option<CatalogStartGuard>,
     ) -> Result<RecoveredStart> {
         if self.runtime.is_some() {
             return Err(WalletError::RecoveryGuarded);
         }
         let selected = self.selected(session)?;
+        if catalog_bound_destination(&selected.report().destination) != catalog.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
         use crate::native_session_operation_review::RecoveredOperationAcquisition as Acquisition;
         let b04 = genesis.ledger().descriptor().dpos_b04_local();
         let opened_at = Instant::now();
@@ -1462,6 +1629,15 @@ impl NativeRecoveredWallet {
         // Bind the opaque held selection, including its entire launch config,
         // before minting the grant. B04/legacy preserve their exact old bytes.
         let binding = recovered_start_held_binding(binding, held_selection);
+        if let Some(catalog) = &catalog {
+            catalog.check(deadline).inspect_err(|_| {
+                if let Ok(mut latest) = self.last_operation_acquisition.lock() {
+                    *latest = Some(Acquisition::UnavailableOrGuarded);
+                }
+            })?;
+        }
+        let binding =
+            recovered_start_catalog_binding(binding, catalog.as_ref().map(|catalog| catalog.head));
         let approval = self
             .authority
             .preview_local(session, LocalAction::RecoveryStart, &binding)
@@ -1477,6 +1653,7 @@ impl NativeRecoveredWallet {
                 checkpoint,
                 observation_only,
                 shared_binding: None,
+                catalog,
                 prepared,
                 #[cfg(feature = "pndr-local-network-candidate")]
                 prepared_s18,
@@ -1595,6 +1772,9 @@ impl NativeRecoveredWallet {
             .check_session(&action.session)
             .map_err(refused)?;
         let selected = self.selected(session)?;
+        if catalog_bound_destination(&selected.report().destination) != action.catalog.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
         let b04 = genesis.ledger().descriptor().dpos_b04_local();
         let recheck_at = Instant::now();
         let mut preview_at = None;
@@ -1759,6 +1939,9 @@ impl NativeRecoveredWallet {
                 .ok_or(WalletError::RecoveryGuarded)?
                 .check_before_join(&current)?;
         }
+        if let Some(catalog) = &action.catalog {
+            catalog.check(runtime_deadline)?;
+        }
         let consume_at = Instant::now();
         let consumed = self.authority.consume_local(
             authorization,
@@ -1814,6 +1997,7 @@ impl NativeRecoveredWallet {
         selected.admit_recovered_start(StartAdmission {
             checkpoint,
             observation_only: action.observation_only,
+            catalog: action.catalog.map(|catalog| (catalog, runtime_deadline)),
         });
         let handle = match ready {
             Some(ready) => OwnerRuntimeHandle::start_protected_with_native_ready(
@@ -1862,6 +2046,7 @@ impl NativeRecoveredWallet {
         selected.admit_recovered_start(StartAdmission {
             checkpoint: [0; 32],
             observation_only: false,
+            catalog: None,
         });
         let attempted =
             OwnerRuntimeHandle::start_protected(config, selected, deadline, self.authority.clone());

@@ -61,6 +61,13 @@ fn random() -> Result<Id> {
 fn hash(bytes: &[u8]) -> Id {
     Sha256::digest(bytes).into()
 }
+fn allocation_binding(allocation: &Receipt, association: Id, root: Id) -> Result<Id> {
+    let mut bytes = b"CEC-S09-RECOVERED-ALLOCATION-v1\0".to_vec();
+    bytes.extend(serde_json::to_vec(allocation).map_err(refused)?);
+    bytes.extend(association);
+    bytes.extend(root);
+    Ok(hash(&bytes))
+}
 fn location(path: &Path) -> Id {
     hash(path.as_os_str().as_encoded_bytes())
 }
@@ -828,13 +835,31 @@ impl ProtectedMasterRecovery {
         current: Credential<'_>,
         material: &recovery::inactive_v3::PromotedV3Material,
         origin: &inactive::PromotionOrigin,
+        resume_progress: bool,
     ) -> Result<Self> {
         require(material.parent_configuration()())?;
         origin.validate(directory, id)?;
         setup::private_directory(directory)?;
         require(local_custody::read_marker(directory).map_err(refused)? == Some(id))?;
-        let vault = vault::Vault::open(&directory.join(VAULT_DIRECTORY), id, unlock(&current))
-            .map_err(vault_error)?;
+        let vault = match vault::Vault::open(&directory.join(VAULT_DIRECTORY), id, unlock(&current))
+        {
+            Err(vault::Error::Pending) if resume_progress => {
+                return Self::resume_recovery_progress(
+                    directory, id, current, material, origin, None,
+                );
+            }
+            result => result.map_err(vault_error)?,
+        };
+        Self::from_v3_with_parent(directory, id, material, origin, vault)
+    }
+
+    fn from_v3_with_parent(
+        directory: &Path,
+        id: Id,
+        material: &recovery::inactive_v3::PromotedV3Material,
+        origin: &inactive::PromotionOrigin,
+        vault: vault::Vault,
+    ) -> Result<Self> {
         let custody = Self {
             directory: directory.into(),
             id,
@@ -851,6 +876,86 @@ impl ProtectedMasterRecovery {
         })?;
         custody.promoted_personal(&data)?;
         Ok(custody)
+    }
+
+    /// The selected Catalog opener can complete only the original, already
+    /// authenticated owner-preparation payload. This never opens the account
+    /// or contacts its FENCE providers.
+    pub(crate) fn resume_owner_preparation(
+        directory: &Path,
+        id: Id,
+        current: Credential<'_>,
+        material: &recovery::inactive_v3::PromotedV3Material,
+        origin: &inactive::PromotionOrigin,
+        allocation: &AccountExpectation,
+        operation: Id,
+        destination: &Path,
+    ) -> Result<Self> {
+        require(
+            material.parent_configuration()() && operation != [0; 32] && destination.is_absolute(),
+        )?;
+        origin.validate(directory, id)?;
+        setup::private_directory(directory)?;
+        require(local_custody::read_marker(directory).map_err(refused)? == Some(id))?;
+        let mut vault = vault::Vault::open_for_initialization_resume(
+            &directory.join(VAULT_DIRECTORY),
+            id,
+            unlock(&current),
+        )
+        .map_err(vault_error)?;
+        require(vault.pending_payload_mutation().map_err(vault_error)? == Some(operation))?;
+        let base = vault.generation();
+        vault
+            .resume_payload(operation, base, unlock(&current), |old, new| {
+                let verify = || -> Result<()> {
+                    let before: Payload = serde_json::from_slice(old).map_err(refused)?;
+                    let mut after: Payload = serde_json::from_slice(new).map_err(refused)?;
+                    require(
+                        before.version == 2
+                            && before.promotion.as_ref() == Some(origin)
+                            && before.captured.scope == allocation.allocation.command.scope
+                            && before.root_binding == material.master().lineage()?
+                            && before.owners.len() < recovery::MAX_ACCOUNTS
+                            && !before
+                                .owners
+                                .iter()
+                                .any(|owner| owner.allocation.path == allocation.allocation.path),
+                    )?;
+                    material.master().with_original(|root, key, raw| {
+                        require(
+                            root == &before.root
+                                && key == &before.catalog_key
+                                && hash(raw) == before.body_digest,
+                        )
+                    })?;
+                    let appended = after.owners.pop().ok_or(WalletError::RecoveryGuarded)?;
+                    let association = allocation.expected.association;
+                    require(
+                        appended.operation == operation
+                            && appended.directory == destination
+                            && appended.allocation == allocation.allocation
+                            && appended.association == association
+                            && appended.context == hash(&allocation.trust.original[..128])
+                            && appended.binding
+                                == allocation_binding(
+                                    &allocation.allocation,
+                                    association,
+                                    before.root_binding,
+                                )?
+                            && appended.record_key != [0; 32],
+                    )?;
+                    std::str::from_utf8(&appended.wrapping)
+                        .map_err(refused)?
+                        .parse::<x25519::Identity>()
+                        .map_err(refused)?;
+                    let previous = Zeroizing::new(serde_json::to_vec(&before).map_err(refused)?);
+                    let remainder = Zeroizing::new(serde_json::to_vec(&after).map_err(refused)?);
+                    require(previous == remainder)
+                };
+                verify().map_err(|_| vault::Error::Authentication)
+            })
+            .map_err(vault_error)?;
+        Self::from_v3_with_parent(directory, id, material, origin, vault)
     }
     fn install_promoted_personal(&self, material: &ValidatedMasterMaterial) -> Result<()> {
         let data = self.load()?;
@@ -1307,6 +1412,19 @@ impl ProtectedMasterRecovery {
             .ok_or(WalletError::RecoveryGuarded)?;
         selected.check_current_catalog_row(row)
     }
+    pub(crate) fn require_original_owner(
+        &self,
+        path: cec_wallet_keys::DerivationPath,
+        operation: Id,
+        directory: &Path,
+    ) -> Result<()> {
+        let data = self.load()?;
+        require(data.owners.iter().any(|owner| {
+            owner.allocation.path == path
+                && owner.operation == operation
+                && owner.directory == directory
+        }))
+    }
     pub(crate) fn prepare_owner(
         &mut self,
         selected: SelectedRecoveryAccount,
@@ -1324,11 +1442,7 @@ impl ProtectedMasterRecovery {
         let association = summary.association;
         let context = hash(&summary.trust.original[..128]);
         let allocation = selected.allocation().clone();
-        let mut binding_bytes = b"CEC-S09-RECOVERED-ALLOCATION-v1\0".to_vec();
-        binding_bytes.extend(serde_json::to_vec(&allocation).map_err(refused)?);
-        binding_bytes.extend(association);
-        binding_bytes.extend(data.root_binding);
-        let binding = hash(&binding_bytes);
+        let binding = allocation_binding(&allocation, association, data.root_binding)?;
         require(operation != [0; 32] && destination.is_absolute())?;
         let found = data
             .owners
@@ -1430,3 +1544,11 @@ fn prepare_prefix(directory: &Path, id: Id) -> Result<()> {
 pub(crate) mod inactive;
 
 pub(crate) mod progress;
+
+#[cfg(all(
+    test,
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests"
+))]
+#[path = "wallet_gui_s11_audit.rs"]
+mod wallet_gui_s11_audit;

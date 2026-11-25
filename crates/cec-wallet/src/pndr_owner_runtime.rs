@@ -169,6 +169,7 @@ fn local_api_endpoint(
                     | cec_core::pndr_wallet_s09_binding::AUTHORIZATION_SCHEMA
                     | cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
                     | cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
+                    | cec_core::pndr_wallet_gui_s11_binding::AUTHORIZATION_SCHEMA
                     | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
                     | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
                     | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
@@ -476,6 +477,12 @@ impl CheckedLocalSelection {
                     cec_core::pndr_wallet_s05b_binding::verify(&permit.manifest()["pndr_binding"])
                         .map_err(|_| Error::Configuration)?;
                     cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
+                } else if permit.manifest()["schema_version"]
+                    == cec_core::pndr_wallet_gui_s11_binding::AUTHORIZATION_SCHEMA
+                {
+                    cec_core::pndr_wallet_gui_s11_binding::verify(&permit.manifest()["pndr_binding"])
+                        .map_err(|_| Error::Configuration)?;
+                    cec_core::pndr_wallet_gui_s11_binding::AUTHORIZATION_SCHEMA
                 } else if permit.manifest()["schema_version"]
                     == cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
                 {
@@ -1411,6 +1418,9 @@ fn protected_wallet_binding(
         Some(cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA) => {
             cec_core::pndr_wallet_s05b_binding::verify(&manifest["pndr_binding"])
         }
+        Some(cec_core::pndr_wallet_gui_s11_binding::AUTHORIZATION_SCHEMA) => {
+            cec_core::pndr_wallet_gui_s11_binding::verify(&manifest["pndr_binding"])
+        }
         Some(
             cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
             | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
@@ -1512,6 +1522,10 @@ fn check_protected_wallet_restored_runtime(
         == cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
     {
         Path::new(cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT)
+    } else if permit.manifest()["schema_version"]
+        == cec_core::pndr_wallet_gui_s11_binding::AUTHORIZATION_SCHEMA
+    {
+        Path::new(cec_core::pndr_wallet_gui_s11_binding::RESTORED_OWNER_ROOT)
     } else if permit.manifest()["schema_version"]
         == cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
     {
@@ -1941,6 +1955,7 @@ fn check_runtime_writer_context(
                         | cec_core::pndr_wallet_s09_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_gui_s11_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
@@ -1999,6 +2014,10 @@ fn check_runtime_writer_context(
             == cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
         {
             cec_core::pndr_wallet_s05b_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if permit.manifest()["schema_version"]
+            == cec_core::pndr_wallet_gui_s11_binding::AUTHORIZATION_SCHEMA
+        {
+            cec_core::pndr_wallet_gui_s11_binding::verify(&permit.manifest()["pndr_binding"])
         } else if permit.manifest()["schema_version"]
             == cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
         {
@@ -2430,6 +2449,7 @@ fn compose_after_genesis(
                         | cec_core::pndr_wallet_s09_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_gui_s11_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
@@ -3283,6 +3303,7 @@ impl OwnerRuntimeHandle {
                                 | cec_core::pndr_wallet_s09_binding::AUTHORIZATION_SCHEMA
                                 | cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
                                 | cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_gui_s11_binding::AUTHORIZATION_SCHEMA
                                 | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
                                 | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
                                 | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
