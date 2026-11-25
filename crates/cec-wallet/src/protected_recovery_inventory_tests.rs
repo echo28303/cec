@@ -71,7 +71,7 @@ fn opening() -> MethodMaterial {
 // application implementation is source-included by that integration target.
 #[path = "../tests/support/saved_copy_fixture.rs"]
 mod saved_copy_fixture;
-use saved_copy_fixture::{content, helper};
+use saved_copy_fixture::{content, helper, nd1_helper};
 
 const PRIVATE_MARKER: &str = "S02_PRIVATE_PERSONAL_RECORD_MARKER";
 
@@ -322,12 +322,7 @@ fn genuine_saved_viewing_package_projects_owning_validation() {
         "scopes",
         "35a7ad289a46d813b1ac43db55ec7486f9290166f42309f3eec48f25a119fc46",
     );
-    let (fixture, fixture_hash) = helper(
-        &root.0,
-        "CEC_S01_ND1_FIXTURE",
-        "nd1",
-        "be88fe429884c62b034a5137648372b05187e331650493d880d2e348503b61b3",
-    );
+    let (fixture, fixture_hash) = nd1_helper(&root.0);
     let helpers = PinnedHelpers::pin(&crypto, crypto_hash, &scope, scope_hash).unwrap();
     let fixture = PinnedSealWorker::pin(&fixture, fixture_hash)
         .unwrap_or_else(|error| panic!("S01 ND1 pin refused: {:?}", error.kind()));
@@ -617,8 +612,24 @@ fn genuine_saved_viewing_package_projects_owning_validation() {
             "private predecessor P",
         )
         .unwrap();
-    wallet
-        .export_saved_copy_composed(
+    let expected_file = root.0.join("independent-restore-expectations");
+    assert!(
+        wallet
+            .retain_saved_copy_expectations(&session, &copies, [72; 32], &expected_file)
+            .is_err()
+    );
+    assert!(!expected_file.exists());
+    let original = action.package_id();
+    drop(action);
+    let action = wallet
+        .resume_registered_saved_copy(&session, &copies, [72; 32], current(), &checker, &helpers)
+        .unwrap();
+    assert_eq!(action.package_id(), original);
+    assert_eq!(action.destination(), saved.as_path());
+    assert!(!saved.exists());
+    crate::protected_setup::copies::fail_next_candidate_selection();
+    assert!(matches!(
+        wallet.export_saved_copy_composed(
             &session,
             &mut copies,
             [72; 32],
@@ -631,9 +642,69 @@ fn genuine_saved_viewing_package_projects_owning_validation() {
                 check()?;
                 Ok(vec![opening()])
             },
-        )
+        ),
+        Err(WalletError::PersistenceUncertain)
+    ));
+    let landed = fs::read(&saved).unwrap();
+    assert!(matches!(
+        wallet.resume_registered_saved_copy(
+            &session,
+            &copies,
+            [72; 32],
+            current(),
+            &checker,
+            &helpers
+        ),
+        Err(WalletError::PersistenceUncertain)
+    ));
+    assert!(matches!(
+        wallet.refresh_copy_records(&session, &mut copies),
+        Err(WalletError::PersistenceUncertain)
+    ));
+    let selected_predecessor = wallet.copy_list(&session, &copies).unwrap();
+    let pending_saved = selected_predecessor.pending_operation.unwrap();
+    assert_eq!(selected_predecessor.pending_copy, Some([72; 32]));
+    assert_eq!(
+        selected_predecessor.copies[0].latest,
+        CopyCheckState::Prepared
+    );
+    let unavailable = root.0.join("temporarily-unavailable-package");
+    fs::rename(&saved, &unavailable).unwrap();
+    assert!(
+        wallet
+            .reconcile_copy_records(&session, &mut copies, pending_saved)
+            .is_err()
+    );
+    assert!(
+        wallet
+            .reconcile_exported_saved_copy(&session, &mut copies, [72; 32], current(), None)
+            .is_err()
+    );
+    let mut changed = landed.clone();
+    changed[0] ^= 1;
+    fs::write(&saved, changed).unwrap();
+    fs::set_permissions(&saved, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        wallet
+            .reconcile_copy_records(&session, &mut copies, pending_saved)
+            .is_err()
+    );
+    assert_eq!(
+        wallet.copy_list(&session, &copies).unwrap(),
+        selected_predecessor
+    );
+    fs::remove_file(&saved).unwrap();
+    fs::rename(&unavailable, &saved).unwrap();
+    let saved_only = wallet
+        .reconcile_exported_saved_copy(&session, &mut copies, [72; 32], current(), None)
         .unwrap();
-    let saved_only = wallet.copy_list(&session, &copies).unwrap();
+    assert_eq!(fs::read(&saved).unwrap(), landed);
+    assert_eq!(
+        wallet
+            .reconcile_exported_saved_copy(&session, &mut copies, [72; 32], current(), None)
+            .unwrap(),
+        saved_only
+    );
     assert_eq!(saved_only.copies.len(), 1);
     assert_eq!(saved_only.copies[0].latest, CopyCheckState::Saved);
     assert!(saved_only.copies[0].last_success.is_none());
@@ -712,6 +783,39 @@ fn genuine_saved_viewing_package_projects_owning_validation() {
         &package, &saved, &intended, &checker, &helpers, &root.0,
     );
     let receipt = package.saved_file_verification().unwrap();
+    let expected_digest = wallet
+        .retain_saved_copy_expectations(&session, &copies, [72; 32], &expected_file)
+        .unwrap();
+    let restore_expected = crate::native_restore_staging::RestoreExpectations::read_selected(
+        &expected_file,
+        expected_digest,
+    )
+    .unwrap();
+    assert_eq!(restore_expected.password_slot().unwrap(), [3; 16]);
+    assert_eq!(
+        wallet
+            .retain_saved_copy_expectations(&session, &copies, [72; 32], &expected_file)
+            .unwrap(),
+        expected_digest
+    );
+    let mut wrong_digest = expected_digest;
+    wrong_digest[0] ^= 1;
+    assert!(
+        crate::native_restore_staging::RestoreExpectations::read_selected(
+            &expected_file,
+            wrong_digest
+        )
+        .is_err()
+    );
+    let other = root.0.join("occupied-expectations");
+    fs::write(&other, b"unrelated owner data").unwrap();
+    fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        wallet
+            .retain_saved_copy_expectations(&session, &copies, [72; 32], &other)
+            .is_err()
+    );
+    assert_eq!(fs::read(other).unwrap(), b"unrelated owner data");
     receipt.verify_location(&saved).unwrap();
     assert_eq!(receipt.body_version(), 3);
     assert_eq!(receipt.package_id(), plan.package_id());

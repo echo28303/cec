@@ -28,6 +28,17 @@ pub(crate) fn helper(root: &Path, variable: &str, name: &str, expected: &str) ->
     fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).unwrap();
     (path, digest)
 }
+pub(crate) fn nd1_helper(root: &Path) -> (PathBuf, Id) {
+    const HISTORICAL: &str = "be88fe429884c62b034a5137648372b05187e331650493d880d2e348503b61b3";
+    match std::env::var("CEC_SAVED_COPY_ND1_FIXTURE_SHA256") {
+        Ok(digest) => helper(root, "CEC_SAVED_COPY_ND1_FIXTURE", "nd1", &digest),
+        Err(std::env::VarError::NotPresent) => {
+            assert!(std::env::var_os("CEC_SAVED_COPY_ND1_FIXTURE").is_none());
+            helper(root, "CEC_S01_ND1_FIXTURE", "nd1", HISTORICAL)
+        }
+        Err(_) => panic!("invalid independently selected ND1 fixture digest"),
+    }
+}
 fn delivery(worker: &PinnedSealWorker) -> (Zeroizing<[u8; 32]>, Vec<u8>) {
     let response = bounded_worker::exchange(
         worker,

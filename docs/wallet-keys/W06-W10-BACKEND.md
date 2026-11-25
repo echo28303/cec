@@ -546,6 +546,13 @@ reuse existing local persistence. Explicit `reconcile_copy_records` selects only
 the retained original, without resealing or refreshing its successful timestamp.
 Unknown writes never grant authority to discard a candidate or repeat encryption.
 
+`reconcile_exported_saved_copy` joins an already-landed export to its exact
+frozen plan and protected candidate under fresh source authentication. It
+selects the original Saved observation without another package enrollment,
+encryption or file publish. `retain_saved_copy_expectations` derives the native
+restore record from an actual successful verification for the selected copy.
+The record's digest must be retained independently for trusted restore input.
+
 `copy_list` is a pure cached projection. Only explicit `refresh_copy_records`
 reacquires protected copy data; failure preserves the prior facts with a gap.
 `record_copy_observation` attaches same-session owning records to S01, including
@@ -682,6 +689,12 @@ provides `RestoreOpening::begin` before prompts, `prepare_saved`, native consent
 `RestoreOpening::open_password`. `RestoreExpectations` carries independently
 retained plan, schema-3 intended capture/approval and exact ciphertext identity;
 its codec is private native transport, never proof of provenance by itself.
+`read_selected` opens the private record against a separately retained digest.
+An inspection starts with `begin_inspection` and leaves custody untouched.
+`select_destination` binds an inspected capture to a fresh destination before
+native consent. An existing original uses the protected marker/intent lookup
+through `begin_existing`. A trusted host's optional full-context selection is
+checked against the authenticated capture before cold candidate selection.
 The owning saved-file validator authenticates the selected file, original root,
 Catalog key/snapshot, complete captured roster, original receipts, imports/full
 contexts and mandatory personal history before destination effects. Destination

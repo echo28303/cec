@@ -82,7 +82,7 @@ fn genuine_saved_v3_source_denied_destination_and_cold_reopen() {
             portable::{self, MethodDescriptor, MethodMaterial, PortablePlan},
         },
     };
-    use saved_copy_fixture::{content, helper};
+    use saved_copy_fixture::{content, helper, nd1_helper};
     use zeroize::Zeroizing;
 
     let root = Scratch(PathBuf::from("/dev/shm").join(format!(
@@ -103,12 +103,7 @@ fn genuine_saved_v3_source_denied_destination_and_cold_reopen() {
         "scopes",
         "35a7ad289a46d813b1ac43db55ec7486f9290166f42309f3eec48f25a119fc46",
     );
-    let (fixture, fixture_hash) = helper(
-        &root.0,
-        "CEC_S01_ND1_FIXTURE",
-        "nd1",
-        "be88fe429884c62b034a5137648372b05187e331650493d880d2e348503b61b3",
-    );
+    let (fixture, fixture_hash) = nd1_helper(&root.0);
     let helpers = PinnedHelpers::pin(&crypto, crypto_hash, &scopes, scope_hash).unwrap();
     let worker = PinnedSealWorker::pin(&fixture, fixture_hash)
         .unwrap_or_else(|_| panic!("S03 ND1 helper pin refused"));
@@ -595,21 +590,64 @@ fn source_denied_restore_child() {
             .is_err()
     );
     assert!(!target.exists());
-    let preview = opening()
-        .prepare_saved(
-            Path::new("/input/package"),
-            expected(),
-            package(),
-            &checker,
-            &helpers,
-        )
-        .unwrap();
+    let inspect = |id: u8, operation: u8| {
+        RestoreOpening::begin_inspection([id; 32], [operation; 32])
+            .unwrap()
+            .with_context([[1; 32], [2; 32], [3; 32], [4; 32]])
+            .unwrap()
+            .prepare_saved(
+                Path::new("/input/package"),
+                expected(),
+                package(),
+                &checker,
+                &helpers,
+            )
+            .unwrap()
+    };
+    let blank_target = Path::new("/destination/blank-password");
+    let mut blank = inspect(60, 61);
+    blank.select_destination(blank_target).unwrap();
+    assert!(matches!(
+        blank.confirm_password([7; 16], b""),
+        Err(cec_wallet::WalletError::Limit)
+    ));
+    assert!(!blank_target.exists());
+    let refilled_parent = Path::new("/destination/refilled-parent");
+    let prior_parent = Path::new("/destination/prior-parent");
+    let forwarded_target = refilled_parent.join("fresh-target");
+    let make_private = |path: &Path| fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    make_private(refilled_parent);
+    let mut stale_parent = inspect(62, 63);
+    stale_parent.select_destination(&forwarded_target).unwrap();
+    fs::rename(refilled_parent, prior_parent).unwrap();
+    make_private(refilled_parent);
+    assert!(
+        stale_parent
+            .confirm_password([7; 16], b"S05A independent destination protection")
+            .is_err()
+    );
+    assert!(!forwarded_target.exists());
+    assert!(!prior_parent.join("fresh-target").exists());
+    fs::remove_dir(refilled_parent).unwrap();
+    fs::remove_dir(prior_parent).unwrap();
+    let mut preview = inspect(70, 71);
+    let inspected = preview.captured_rows().unwrap();
+    assert!(preview.inspect_scope().unwrap().personal.is_some());
+    assert!(preview.native_consent([7; 16]).is_err());
+    assert!(!target.exists());
+    let broken_link = Path::new("/destination/reserved-link");
+    std::os::unix::fs::symlink("/absent", broken_link).unwrap();
+    assert!(preview.select_destination(broken_link).is_err());
+    fs::remove_file(broken_link).unwrap();
+    preview.select_destination(target).unwrap();
     let consent = preview.native_consent([7; 16]).unwrap();
     assert_eq!(consent.destination, target);
     assert!(consent.capture.personal.is_some());
     let mut staged = preview
         .confirm_password([7; 16], b"S05A independent destination protection")
         .unwrap();
+    assert_eq!(staged.progress().unwrap().rows, inspected);
+    assert_eq!(staged.source_identity().unwrap().operation, [71; 32]);
     verify_capture(&staged);
     assert!(
         opening()
@@ -738,6 +776,7 @@ fn source_denied_restore_child() {
         .unwrap();
     assert!(staged.progress().is_err());
     assert!(staged.personal_records().is_err());
+    assert!(staged.source_identity().is_err());
     assert!(files(Path::new("/destination")) == before);
 }
 fn verify_capture(staged: &cec_wallet::native_restore_staging::StagedRestore) {
@@ -817,15 +856,35 @@ fn destination_only_cold_child() {
             )
             .is_err()
     );
-    let staged = opening([71; 32])
+    let (selected, slot) = RestoreOpening::begin_existing(target).unwrap();
+    assert_eq!(slot, [7; 16]);
+    assert!(selected.require_original_operation([99; 32]).is_err());
+    assert!(
+        selected
+            .with_context([[9; 32], [2; 32], [3; 32], [4; 32]])
+            .unwrap()
+            .open_password(
+                slot,
+                b"S05A independent destination protection",
+                &checker,
+                &helpers,
+            )
+            .is_err()
+    );
+    let (selected, slot) = RestoreOpening::begin_existing(target).unwrap();
+    selected.require_original_operation([71; 32]).unwrap();
+    let staged = selected
+        .with_context([[1; 32], [2; 32], [3; 32], [4; 32]])
+        .unwrap()
         .open_password(
-            [7; 16],
+            slot,
             b"S05A independent destination protection",
             &checker,
             &helpers,
         )
         .unwrap();
     verify_capture(&staged);
+    assert_eq!(staged.source_identity().unwrap().operation, [71; 32]);
     assert!(staged.progress().unwrap().paused);
     let safe = serde_json::to_string(&staged.progress().unwrap()).unwrap();
     assert!(safe.contains("UserDeclaredPossible"));

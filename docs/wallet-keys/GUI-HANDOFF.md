@@ -797,6 +797,14 @@ lifecycle registered before credentials are acquired.
 5. Use a fresh operation for a genuinely new verification observation. A lost
    bookkeeping reply uses `reconcile_copy_records` with the exact original ID;
    it must not acquire material, reseal or manufacture another timestamp.
+   After a Prepared reply is lost, `resume_registered_saved_copy` authenticates
+   the registered original and returns its same destination for a fresh exact
+   review. A present file requires exact readback. A consumed seal with no
+   retained candidate stays guarded.
+   If export landed and Saved bookkeeping is uncertain, use
+   `reconcile_exported_saved_copy` with the registered copy and fresh current
+   source authentication. It reads the frozen candidate and exact registered
+   bytes and selects the same Saved operation. Missing or changed bytes refuse.
 6. `copy_list` reads cached facts only. `refresh_copy_records` explicitly acquires
    protected records and surfaces failures while retaining historical facts.
    `record_copy_observation` explicitly joins owning copy records into S01;
@@ -816,6 +824,14 @@ verification, not a denial of S05B's separate supported v3 recovery path.
 Conceal/discard copied private views on revocation.
 No path, opening material, root, raw package or trust object belongs in renderer
 serialization. See the [backend contract](W06-W10-BACKEND.md#s03-explicit-saved-copies).
+
+`retain_saved_copy_expectations` exports the private native trust record from an
+actual successful verification history to a private location outside installed
+source custody. Retain the returned digest independently of the package and
+record. Exporting the record does not refresh the verification observation.
+At restore, `RestoreExpectations::read_selected` checks the private record
+against that independently selected digest. The selected record supplies the
+password slot when exactly one password method is enrolled.
 
 <a id="s04-bounded-backup-policy-caller"></a>
 
@@ -1246,18 +1262,25 @@ authorized by this handoff.
 ## W06–W10 S05A Restore wallet caller
 
 Use [RestoreOpening](../../crates/cec-wallet/src/native_restore_staging.rs) before
-prompts and register its lifecycle endpoint. Supply independently retained
-`RestoreExpectations` and the package credential to `prepare_saved`. Show the
-native-only exact capture/destination/password-slot consent, then explicitly
-confirm new destination protection with `confirm_password`. The host must conceal
-previously copied personal DTOs when revoked. Never serialize native consent or
-expectation bytes as ordinary progress or infer trust from an adjacent file.
+prompts and register its lifecycle endpoint, including the inherited desktop
+relay where selected. `begin_inspection` takes no destination. Supply
+independently retained `RestoreExpectations` and the package credential to
+`prepare_saved`. Inspect publishes captured rows and performs no destination
+operation. Use a trusted picker and `select_destination` on that same preview
+before showing the exact native capture/destination/password-slot consent.
+Confirm independently enrolled destination protection with `confirm_password`.
+The host must conceal previously copied personal DTOs when revoked. Keep
+native consent and expectation bytes inside the trusted native boundary.
 
-Cold reopen uses `open_password` with only destination protection and selected
-compatible installed validators. Exact candidate resume reacquires only the
-original saved input and expectations via `prepare_saved`/`resume_password`.
-Retain original operation and destination IDs; do not invent replacements after
-missing replies. `StagedRestore` has no financial owner/allocator conversion.
+Cold reopen uses `begin_existing` and `open_password` with destination protection
+and compatible installed validators. The selected marker supplies lookup claims
+that protected Vault opening authenticates. Bind a separately configured network,
+configuration, profile and genesis using `with_context` when the trusted host
+selects that context. Exact candidate resume reuses the original saved input and
+expectations via `prepare_saved` and `resume_password`. Retain the operation
+before staging and compare it through `require_original_operation` when
+reconciling a lost reply. `source_identity` reads back the authenticated original
+and ciphertext identity for that same staged job.
 `progress` is pure; `personal_records` is an intentional S02 allowlisted view.
 `set_paused` and `declare_possible_exposure` persist local job facts;
 `recheck_saved` performs one explicit unchanged local acquisition while unpaused.
