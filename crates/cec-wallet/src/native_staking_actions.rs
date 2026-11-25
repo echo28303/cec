@@ -5,18 +5,24 @@ use crate::{
     dpos_owner::{Command, DepositRole, OwnerStakeAssociation, OwnerStakeQuote},
     native_network::{AccountRoute, NativeNetwork, ViewToken},
     native_privacy_display::DisplayValue,
+    native_staking::StakingPositionSelection,
     native_staking_public::{
         StakingPoolRow, StakingPoolStatus, StakingPublicCut, StakingPublicCutDisplay,
         StakingPublicQuery,
     },
     pndr_owner_backend::ChainDispatch,
+    restricted_holdings::StakingPositionAction,
     runtime_ipc::{self, RuntimeRequest, TypedRuntimeCommand},
     wallet_accounts::AccountContext,
+    wallet_store::{dpos_owner_store::PlanData, pndr_recovery::staking_position_id},
 };
 use cec_core::Id;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 #[path = "native_staking_group.rs"]
 mod group;
@@ -72,6 +78,8 @@ pub struct StakeActionReview {
     pub cut: StakingPublicCutDisplay,
     pub pool: StakingPoolRow,
     pub claim: Option<String>,
+    /// Keyed display identity of the precise consumed owning position.
+    pub position: Option<String>,
     pub principal_atoms: Option<String>,
     pub protocol_units: String,
     pub remainder_units: String,
@@ -166,9 +174,27 @@ pub struct StakeOriginalStatus {
     pub confirmed_height: Option<String>,
     pub outputs: Vec<String>,
     pub fee_change: Option<String>,
+    pub action: StakeActionKind,
+    pub pool: String,
+    pub fee_atoms: String,
+    pub admission_through_height: Option<String>,
+    /// Signed inclusion can precede the protected owner's adoption.
+    pub signed_inclusion_height: Option<String>,
+    /// Retained transport observations are independent of signed inclusion.
+    pub submission: Option<StakeSubmissionObservation>,
+    pub available_stages: Vec<StakeStage>,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+/// Audited discovery within the current selected owner. A roster is returned
+/// only when enumeration is complete within the acquisition resource bound.
+#[derive(Serialize)]
+pub struct StakeRoster {
+    pub cut: StakingPublicCutDisplay,
+    pub originals: Vec<StakeOriginalStatus>,
+    pub groups: Vec<UnstakeGroupStatus>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StakeStage {
     Prove,
@@ -180,13 +206,109 @@ pub enum StakeStage {
 
 /// Native transport observation. The original's signed confirmation is read
 /// separately from the selected owner's checked history.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StakeSubmissionObservation {
     Pending,
     FinalityReported,
     Deferred,
     Unknown,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn protected_progress_never_offers_another_proof_or_submit_after_its_barrier() {
+        let admission = WalletAdmissionPolicy::ThroughHeight(30);
+        let progress =
+            |value, height, included| original_progress(value, admission, height, included);
+        assert_eq!(
+            progress(&json!({}), Some(20), false),
+            (StakeOriginalPhase::Reserved, None, vec![StakeStage::Prove])
+        );
+        let proof_started = json!({"proof_started": true});
+        assert_eq!(
+            progress(&proof_started, Some(20), false),
+            (StakeOriginalPhase::ProofStarted, None, vec![])
+        );
+        let retained = json!({"proof_started": true, "candidate_sha256": "digest", "submission_reply": {
+            "submission": {"status": "NOT_SUBMITTED", "observation": "PROOF_COMMITTED_NO_SUBMIT"}
+        }});
+        assert_eq!(
+            progress(&retained, Some(20), false),
+            (
+                StakeOriginalPhase::ProofRetained,
+                None,
+                vec![StakeStage::Check, StakeStage::Submit]
+            )
+        );
+        assert_eq!(
+            progress(&retained, Some(30), false),
+            (
+                StakeOriginalPhase::ProofRetained,
+                None,
+                vec![StakeStage::Check]
+            )
+        );
+        let unknown = json!({"proof_started": true, "candidate_sha256": "digest", "submission_reply": {
+            "submission": {"status": "UNKNOWN", "observation": "SUBMIT_INTENT_RETAINED"}
+        }});
+        assert_eq!(
+            progress(&unknown, Some(20), false),
+            (
+                StakeOriginalPhase::SubmissionUnknown,
+                Some(StakeSubmissionObservation::Unknown),
+                vec![]
+            )
+        );
+        assert_eq!(
+            progress(&unknown, Some(30), true),
+            (
+                StakeOriginalPhase::SubmissionUnknown,
+                Some(StakeSubmissionObservation::Unknown),
+                vec![StakeStage::Confirm]
+            )
+        );
+        assert!(progress(&unknown, None, false).2.is_empty());
+    }
+
+    #[test]
+    fn exact_readiness_deferral_is_eligible_only_before_continuation_or_expiry() {
+        let mut plan = json!({"candidate_sha256": "digest", "transaction": "transaction", "submission_reply": {
+            "submission": {"status": "DEFERRED", "observation": "NATIVE_ERROR_REPLY", "api_code": "NOT_READY"}
+        }});
+        let admission = WalletAdmissionPolicy::ThroughHeight(30);
+        assert_eq!(
+            original_progress(&plan, admission, Some(29), false).2,
+            vec![StakeStage::ContinueSubmission]
+        );
+        assert!(
+            original_progress(&plan, admission, Some(30), false)
+                .2
+                .is_empty()
+        );
+        plan["submission_continuation"] = json!({"result": null});
+        assert_eq!(
+            original_progress(&plan, admission, Some(29), false),
+            (
+                StakeOriginalPhase::SubmissionUnknown,
+                Some(StakeSubmissionObservation::Unknown),
+                vec![]
+            )
+        );
+        plan["submission_continuation"]["result"]["submission"]["status"] = json!("CHECKPOINTED");
+        assert_eq!(
+            original_progress(&plan, admission, Some(29), false),
+            (
+                StakeOriginalPhase::SubmittedAwaitingConfirmation,
+                Some(StakeSubmissionObservation::FinalityReported),
+                vec![]
+            )
+        );
+    }
 }
 impl StakeSubmissionObservation {
     fn from_status(value: &serde_json::Value) -> Self {
@@ -280,6 +402,133 @@ fn funding_sources(scope: &Scope, quote: &OwnerStakeQuote) -> Vec<String> {
         .collect()
 }
 
+struct OriginalTerms {
+    action: StakeActionKind,
+    pool: Id,
+    fee: u64,
+    admission: WalletAdmissionPolicy,
+}
+
+fn original_terms(plan: &PlanData) -> Result<Option<OriginalTerms>> {
+    use cec_nam::{
+        dpos::{Action, Class},
+        genesis_partition::Role,
+    };
+
+    let statement = plan.public()?;
+    let (action, required_input) = match statement.action {
+        Action::Deposit => (StakeActionKind::Delegate, None),
+        Action::RealizeEntry => (StakeActionKind::RealizeEntry, Some(Class::PendingEntry)),
+        Action::RequestExit => (StakeActionKind::RequestExit, Some(Class::Active)),
+        Action::RealizeExit => (StakeActionKind::RealizeExit, Some(Class::Reserved)),
+        _ => return Ok(None),
+    };
+    match (required_input, statement.inputs.as_slice()) {
+        (None, []) => (),
+        (Some(class), [input]) if input.class == class && input.role == Role::Delegation => (),
+        _ => return Ok(None),
+    }
+    let Some((_, output)) = statement.outputs.first() else {
+        return Ok(None);
+    };
+    if statement
+        .outputs
+        .iter()
+        .any(|(_, row)| row.role != Role::Delegation)
+    {
+        return Ok(None);
+    }
+    if statement
+        .outputs
+        .iter()
+        .any(|(_, row)| row.pool != output.pool)
+        || statement.inputs.iter().any(|row| row.pool != output.pool)
+    {
+        return Err(WalletError::History);
+    }
+    Ok(Some(OriginalTerms {
+        action,
+        pool: output.pool,
+        fee: plan.fee,
+        admission: plan.admission,
+    }))
+}
+
+fn admission_open(admission: WalletAdmissionPolicy, height: u64) -> bool {
+    match admission {
+        WalletAdmissionPolicy::NoExpiration => true,
+        WalletAdmissionPolicy::ThroughHeight(cutoff) => height < cutoff,
+    }
+}
+
+fn readiness_deferred(value: &serde_json::Value) -> bool {
+    let observation = &value["submission_reply"]["submission"];
+    value["confirmed"].is_null()
+        && value["submission_continuation"].is_null()
+        && observation["status"] == "DEFERRED"
+        && observation["observation"] == "NATIVE_ERROR_REPLY"
+        && observation["api_code"] == "NOT_READY"
+        && !value["transaction"].is_null()
+        && !value["candidate_sha256"].is_null()
+}
+
+fn original_progress(
+    value: &serde_json::Value,
+    admission: WalletAdmissionPolicy,
+    height: Option<u64>,
+    signed_inclusion: bool,
+) -> (
+    StakeOriginalPhase,
+    Option<StakeSubmissionObservation>,
+    Vec<StakeStage>,
+) {
+    let original = &value["submission_reply"]["submission"];
+    let continuation = &value["submission_continuation"];
+    let proof_retained = continuation.is_null()
+        && original["status"] == "NOT_SUBMITTED"
+        && original["observation"] == "PROOF_COMMITTED_NO_SUBMIT";
+    let submission = if !continuation.is_null() {
+        Some(StakeSubmissionObservation::from_status(
+            &continuation["result"]["submission"],
+        ))
+    } else if original.is_null() || proof_retained {
+        None
+    } else {
+        Some(StakeSubmissionObservation::from_status(original))
+    };
+    let phase = if !value["confirmed"].is_null() {
+        StakeOriginalPhase::Confirmed
+    } else if proof_retained {
+        StakeOriginalPhase::ProofRetained
+    } else if submission == Some(StakeSubmissionObservation::FinalityReported) {
+        StakeOriginalPhase::SubmittedAwaitingConfirmation
+    } else if submission.is_some() || !value["candidate_sha256"].is_null() {
+        StakeOriginalPhase::SubmissionUnknown
+    } else if value["proof_started"] == true {
+        StakeOriginalPhase::ProofStarted
+    } else {
+        StakeOriginalPhase::Reserved
+    };
+    let stages = height.map_or_else(Vec::new, |height| {
+        let current = admission_open(admission, height);
+        if signed_inclusion && phase != StakeOriginalPhase::Confirmed {
+            return vec![StakeStage::Confirm];
+        }
+        match phase {
+            StakeOriginalPhase::Reserved if current => vec![StakeStage::Prove],
+            StakeOriginalPhase::ProofRetained if current => {
+                vec![StakeStage::Check, StakeStage::Submit]
+            }
+            StakeOriginalPhase::ProofRetained => vec![StakeStage::Check],
+            StakeOriginalPhase::SubmissionUnknown if current && readiness_deferred(value) => {
+                vec![StakeStage::ContinueSubmission]
+            }
+            _ => Vec::new(),
+        }
+    });
+    (phase, submission, stages)
+}
+
 impl LocalStakingWallet<'_> {
     fn action_scope(&self, network: &NativeNetwork, account: &AccountRoute) -> Result<Scope> {
         self.native.check_account_capability_scope()?;
@@ -311,6 +560,90 @@ impl LocalStakingWallet<'_> {
 
     fn capture_staking_chain(&self) -> Result<ChainDispatch> {
         ChainDispatch::capture_startup(self.native.authority.clone(), self.wallet.genesis.clone())
+    }
+
+    fn check_position_selection(
+        &self,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+        position: &StakingPositionSelection,
+    ) -> Result<()> {
+        let selected = self.action_scope(network, account)?;
+        let captured = &position.scope;
+        if captured.account != selected.account
+            || captured.wallet != selected.wallet
+            || network.recipient_trust_context(&captured.token, self.native)? != selected.context
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.native
+            .authority
+            .check_chain_epoch(captured.chain_epoch)
+            .map_err(refused)?;
+        self.native
+            .authority
+            .chain_trust()
+            .map_err(refused)?
+            .ok_or(WalletError::RecoveryGuarded)?
+            .with_staking_cut(&captured.cut, || ())
+            .map_err(refused)
+    }
+
+    /// Prepare an exact exit for a native-selected visible position.
+    pub fn preview_position_exit(
+        &mut self,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+        position: &StakingPositionSelection,
+        amount: ExitAmount,
+        fee: u64,
+        admission: WalletAdmissionPolicy,
+        deadline: Instant,
+    ) -> Result<StakeActionPreview> {
+        if position.action != StakingPositionAction::RequestExit {
+            return Err(WalletError::Request);
+        }
+        self.check_position_selection(network, account, position)?;
+        self.preview_exit(
+            network,
+            account,
+            ExitRequest {
+                claim: position.claim,
+                amount,
+                fee,
+                admission,
+            },
+            deadline,
+        )
+    }
+
+    /// The selected native position determines the allowed realization kind.
+    pub fn preview_position_realization(
+        &mut self,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+        position: &StakingPositionSelection,
+        fee: u64,
+        admission: WalletAdmissionPolicy,
+        deadline: Instant,
+    ) -> Result<StakeActionPreview> {
+        let kind = match position.action {
+            StakingPositionAction::RequestExit => return Err(WalletError::Request),
+            StakingPositionAction::RealizeEntry => StakeRealization::Entry,
+            StakingPositionAction::RealizeExit => StakeRealization::Exit,
+        };
+        self.check_position_selection(network, account, position)?;
+        self.preview_stake_realization(
+            network,
+            account,
+            StakeRealizationRequest {
+                claim: position.claim,
+                kind,
+                fee,
+                admission,
+            },
+            deadline,
+        )
     }
 
     pub fn preview_delegation(
@@ -386,7 +719,7 @@ impl LocalStakingWallet<'_> {
     }
 
     fn finish_preview(
-        &self,
+        &mut self,
         network: &NativeNetwork,
         account: &AccountRoute,
         scope: Scope,
@@ -457,6 +790,12 @@ impl LocalStakingWallet<'_> {
         {
             return Err(WalletError::RecoveryGuarded);
         }
+        let position = quote
+            .claim
+            .map(|claim| {
+                staking_position_id(self.wallet.wallet.nam_secret()?, claim).map(hex::encode)
+            })
+            .transpose()?;
         let config = self
             .wallet
             .genesis
@@ -472,6 +811,7 @@ impl LocalStakingWallet<'_> {
             cut: cut.display(false),
             pool,
             claim: quote.claim.map(hex::encode),
+            position,
             principal_atoms: principal.map(|v| v.to_string()),
             protocol_units: quote.units.to_string(),
             remainder_units: quote.remainder_units.to_string(),
@@ -699,17 +1039,7 @@ impl LocalStakingWallet<'_> {
             }
         };
         let original = hex::encode(original);
-        let observation = &value["submission_reply"]["submission"];
-        if value["plan"] != original
-            || value["audited"] != true
-            || !value["confirmed"].is_null()
-            || !value["submission_continuation"].is_null()
-            || observation["status"] != "DEFERRED"
-            || observation["observation"] != "NATIVE_ERROR_REPLY"
-            || observation["api_code"]
-                != serde_json::to_value(cec_api::Code::NotReady)
-                    .map_err(|_| WalletError::Artifact)?
-        {
+        if value["plan"] != original || value["audited"] != true || !readiness_deferred(&value) {
             return Err(WalletError::RecoveryGuarded);
         }
         let transaction = id_text(&value["transaction"])?.ok_or(WalletError::Artifact)?;
@@ -851,33 +1181,10 @@ impl LocalStakingWallet<'_> {
     }
 
     fn check_stake_original_kind(&mut self, original: Id) -> Result<()> {
-        use cec_nam::{
-            dpos::{Action, Class},
-            genesis_partition::Role,
-        };
         let plan = self.wallet.wallet.store.dpos_plan(&original)?;
-        let statement = plan.public()?;
-        let required_input = match statement.action {
-            Action::Deposit => None,
-            Action::RealizeEntry => Some(Class::PendingEntry),
-            Action::RequestExit => Some(Class::Active),
-            Action::RealizeExit => Some(Class::Reserved),
-            _ => return Err(WalletError::RecoveryGuarded),
-        };
-        match (required_input, statement.inputs.as_slice()) {
-            (None, []) => (),
-            (Some(class), [input]) if input.class == class && input.role == Role::Delegation => (),
-            _ => return Err(WalletError::RecoveryGuarded),
-        }
-        if statement.outputs.is_empty()
-            || statement
-                .outputs
-                .iter()
-                .any(|(_, row)| row.role != Role::Delegation)
-        {
-            return Err(WalletError::RecoveryGuarded);
-        }
-        Ok(())
+        original_terms(&plan)?
+            .map(|_| ())
+            .ok_or(WalletError::RecoveryGuarded)
     }
 
     fn stake_original_status(
@@ -885,54 +1192,69 @@ impl LocalStakingWallet<'_> {
         original: Id,
         deadline: Instant,
     ) -> Result<StakeOriginalStatus> {
+        let plan = self.wallet.wallet.store.dpos_plan(&original)?;
+        let terms = original_terms(&plan)?.ok_or(WalletError::RecoveryGuarded)?;
+        let chain = match self.action_chain() {
+            Ok(chain) => Some(chain),
+            Err(WalletError::History) => None,
+            Err(error) => return Err(error),
+        };
+        self.read_stake_original(original, terms, chain.as_ref(), deadline)
+    }
+
+    fn read_stake_original(
+        &mut self,
+        original: Id,
+        terms: OriginalTerms,
+        chain: Option<&ChainDispatch>,
+        deadline: Instant,
+    ) -> Result<StakeOriginalStatus> {
         unexpired(deadline)?;
-        self.check_stake_original_kind(original)?;
         let plan = hex::encode(original);
         let value =
             self.wallet
                 .lookup_staking_action(original, &self.native.authority, self.session)?;
-        if value["plan"].as_str() != Some(plan.as_str()) || value["audited"] != true {
+        if !crate::dpos_owner::retained_plan_observation(&value, &plan)
+            || serde_json::to_value(terms.admission).map_err(|_| WalletError::Artifact)?
+                != value["admission"]
+        {
             return Err(WalletError::History);
         }
         let transaction = id_text(&value["transaction"])?;
-        let (phase, confirmed_height, outputs, fee_change) = if !value["confirmed"].is_null() {
-            let chain = self.action_chain()?;
+        let signed_inclusion = match (chain, &transaction) {
+            (Some(_), Some(transaction)) => self
+                .wallet
+                .view
+                .applied(&cec_api::id(transaction).map_err(|_| WalletError::Artifact)?)
+                .map_err(|_| WalletError::History)?,
+            _ => None,
+        };
+        let (phase, submission, available_stages) = original_progress(
+            &value,
+            terms.admission,
+            chain.map(ChainDispatch::height),
+            signed_inclusion.is_some(),
+        );
+        let (confirmed_height, outputs, fee_change) = if phase == StakeOriginalPhase::Confirmed {
+            let chain = chain.ok_or(WalletError::History)?.clone();
             let confirmed = self.wallet.staking_confirmed_outputs(original, chain)?;
-            if transaction.as_deref() != Some(hex::encode(confirmed.transaction).as_str()) {
+            if transaction.as_deref() != Some(hex::encode(confirmed.transaction).as_str())
+                || signed_inclusion.is_none_or(|(height, _)| height != confirmed.height)
+            {
                 return Err(WalletError::History);
             }
             (
-                StakeOriginalPhase::Confirmed,
                 Some(confirmed.height.to_string()),
                 confirmed.outputs.into_iter().map(hex::encode).collect(),
                 confirmed.fee_change.map(hex::encode),
             )
         } else {
-            let phase =
-                if let Some(status) = value["submission_reply"]["submission"]["status"].as_str() {
-                    match status {
-                        "NOT_SUBMITTED"
-                            if value["submission_reply"]["submission"]["observation"]
-                                == "PROOF_COMMITTED_NO_SUBMIT" =>
-                        {
-                            StakeOriginalPhase::ProofRetained
-                        }
-                        "FINAL_NOT_YET_SPENDABLE" | "CHECKPOINTED" => {
-                            StakeOriginalPhase::SubmittedAwaitingConfirmation
-                        }
-                        _ => StakeOriginalPhase::SubmissionUnknown,
-                    }
-                } else if !value["submission_continuation"].is_null()
-                    || !value["candidate_sha256"].is_null()
-                {
-                    StakeOriginalPhase::SubmissionUnknown
-                } else if value["proof_started"] == true {
-                    StakeOriginalPhase::ProofStarted
-                } else {
-                    StakeOriginalPhase::Reserved
-                };
-            (phase, None, Vec::new(), None)
+            (None, Vec::new(), None)
         };
+        if let Some(chain) = chain {
+            chain.check_selected_view(&self.wallet.view)?;
+        }
+        unexpired(deadline)?;
         Ok(StakeOriginalStatus {
             original: plan,
             phase,
@@ -941,6 +1263,16 @@ impl LocalStakingWallet<'_> {
             outputs,
             fee_change,
             candidate_sha256: id_text(&value["candidate_sha256"])?,
+            action: terms.action,
+            pool: hex::encode(terms.pool),
+            fee_atoms: terms.fee.to_string(),
+            admission_through_height: match terms.admission {
+                WalletAdmissionPolicy::NoExpiration => None,
+                WalletAdmissionPolicy::ThroughHeight(height) => Some(height.to_string()),
+            },
+            signed_inclusion_height: signed_inclusion.map(|(height, _)| height.to_string()),
+            submission,
+            available_stages,
         })
     }
 
@@ -958,5 +1290,93 @@ impl LocalStakingWallet<'_> {
         network.publish_activity(&scope.token, |hide| {
             publish(&DisplayValue::project(status, hide))
         })
+    }
+
+    /// Discover this account's durable staking originals and groups. This is
+    /// a passive read. It cannot allocate plans, prove or submit anything.
+    pub fn publish_stake_roster<T>(
+        &mut self,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+        deadline: Instant,
+        publish: impl FnOnce(&DisplayValue<StakeRoster>) -> T,
+    ) -> Result<T> {
+        const MAX_RECORDS: usize = 256;
+        const MAX_GROUPS: usize = 64;
+
+        unexpired(deadline)?;
+        let scope = self.action_scope(network, account)?;
+        let chain = self.action_chain()?;
+        let trust = self
+            .native
+            .authority
+            .chain_trust()
+            .map_err(refused)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let cut = trust.staking_cut().map_err(refused)?;
+        if (cut.height, cut.state, cut.root)
+            != (
+                self.wallet.view.height(),
+                self.wallet.view.state_hash(),
+                self.wallet.view.root(),
+            )
+        {
+            return Err(WalletError::History);
+        }
+        let selection = self.wallet.view.selection_hash();
+        let store = &mut self.wallet.wallet.store;
+        store.check_joint_selection(selection)?;
+        store.audit_dpos_owner()?;
+        let mut cursor = None;
+        let mut originals = Vec::new();
+        let mut phases = BTreeMap::new();
+        let mut scanned = 0;
+        loop {
+            unexpired(deadline)?;
+            let page = self
+                .wallet
+                .wallet
+                .store
+                .dpos_history_page(cursor.as_ref(), 32)?;
+            for plan in page.plans {
+                scanned += 1;
+                if scanned > MAX_RECORDS {
+                    return Err(WalletError::Limit);
+                }
+                if let Some(terms) = original_terms(&plan)? {
+                    let status =
+                        self.read_stake_original(plan.id, terms, Some(&chain), deadline)?;
+                    if phases.insert(plan.id, status.phase).is_some() {
+                        return Err(WalletError::History);
+                    }
+                    originals.push(status);
+                }
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let mut groups = Vec::new();
+        for group in self.wallet.wallet.store.staking_group_ids(MAX_GROUPS)? {
+            unexpired(deadline)?;
+            groups.push(self.unstake_group_status(&scope, group, deadline, Some(&phases))?);
+        }
+        scope.check(self, network, account)?;
+        chain.check_selected_view(&self.wallet.view)?;
+        self.wallet.wallet.store.check_joint_selection(selection)?;
+        network.publish_activity(&scope.token, |hide| {
+            trust
+                .with_staking_cut(&cut, || {
+                    unexpired(deadline)?;
+                    let roster = StakeRoster {
+                        cut: cut.display(false),
+                        originals,
+                        groups,
+                    };
+                    Ok(publish(&DisplayValue::project(roster, hide)))
+                })
+                .map_err(refused)
+        })??
     }
 }

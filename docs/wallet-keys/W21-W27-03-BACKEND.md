@@ -510,6 +510,11 @@ context must agree. The owner retains the stopped head lease through publication
 Private display covers confirmed claims with exact ledger valuation, shares or
 quanta, origin and applicable reservation, entry and maturity facts. Simple
 displays confirmed restricted value, pending entries, locks and coverage.
+The supported retained-frontier inventory can also publish held, reserved and
+available amounts of locally known ordinary CEC. These come from the same
+audited unspent-note enumeration, with retained staking funding reservations
+included. These values establish neither external discovery nor claim
+spendability.
 
 Account reward totals, unmaterialized reserve and adoption rights, and other
 private profiles remain unqualified. An adopted commission share can carry its
@@ -567,6 +572,11 @@ readiness deferral with an unexpired admission policy can qualify for a fresh
 single same-candidate continuation. The original fee stays bound to those bytes.
 Entry and exit realization, where eligible, use
 `preview_stake_realization` and a separate exact review and approval.
+The selected local account's Advanced view emits an opaque native
+`position_selection` only for a checked claim transition. Hosts can use this
+with `preview_position_exit` or `preview_position_realization` so commitment
+identity stays out of the renderer. These methods recheck ownership, the
+publication's network token and signed cut, and the existing quote rules.
 
 `preview_unstake_all` requires the complete owning claim inventory at one
 checked cut. It includes eligible claims from every pool, plus exclusions and
@@ -578,6 +588,15 @@ progress. `observe_unstake_all` reads durable membership and per-original
 progress after a cold reopen. Group completion means every listed exit request
 is confirmed. The owning inventory separately reports effective or realized
 exits, maturity and any remaining evidence hold.
+
+`publish_stake_roster` acquires a complete bounded census of the current
+protected owner's applicable durable originals and groups. It validates the
+group manifest and child-plan backlinks and publishes at the selected signed
+cut, subject to Hide Amounts. The original phase and retained transport result
+are independent of signed inclusion and native confirmation. The next-stage
+projection never offers a new proof after proof start or a second Submit after
+the original submission intent. An eligible, unconsumed NotReady deferral
+requires the existing exact continuation review.
 
 The host example is `staking_actions` with
 `wallet-accounts-candidate,pndr-local-network-candidate`. Its fixture driver

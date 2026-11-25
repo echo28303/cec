@@ -17,6 +17,7 @@ pub use dpos_inventory::StakingActionExclusionReason;
 pub(crate) use dpos_inventory::{
     InventoryCompletion, StakingActionCensus, StakingActionCut, audit_commission_inventory,
     collect_staking_action_census, collect_staking_holdings, collect_staking_inventory,
+    staking_position_id,
 };
 pub(crate) const DESCRIPTOR_CAP: usize = 4096;
 

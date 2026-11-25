@@ -401,7 +401,7 @@ impl CurrentWallet {
     pub(crate) fn read_staking_group(
         &mut self,
         group: Id,
-    ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    ) -> Result<Option<crate::wallet_store::dpos_owner_store::OwnerStakeGroupRead>> {
         self.wallet
             .store
             .check_joint_selection(self.view.selection_hash())?;

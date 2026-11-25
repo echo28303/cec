@@ -455,7 +455,8 @@ fn ordinary(
     state: &State,
     secret: FieldBytes,
     completion: InventoryCompletion,
-) -> Result<()> {
+    staking_balance: bool,
+) -> Result<Option<crate::restricted_holdings::StakingLiquidCec>> {
     audit_export_engine(&mut store.engine)?;
     audit_joint_keys(store)?;
     audit_joint_deliveries(store)?;
@@ -615,6 +616,7 @@ fn ordinary(
             break;
         }
     }
+    let (mut held, mut reserved) = (0u128, 0u128);
     let prefix = b"p/nam-note/";
     let mut cursor = None;
     loop {
@@ -659,6 +661,15 @@ fn ordinary(
                         <= view.applied(&n.origin)?.ok_or(WalletError::History)?
                 {
                     return Err(WalletError::History);
+                }
+            } else if staking_balance {
+                let opening = n.opening()?;
+                if opening.asset == cec_nam::note::NATIVE {
+                    let atoms = u128::from(opening.amount);
+                    held = held.checked_add(atoms).ok_or(WalletError::Arithmetic)?;
+                    if store.lock_data(&n.nullifier)?.is_some() {
+                        reserved = reserved.checked_add(atoms).ok_or(WalletError::Arithmetic)?;
+                    }
                 }
             }
         }
@@ -709,7 +720,15 @@ fn ordinary(
         }
     }
     ordinary_reverse_indexes(store)?;
-    Ok(())
+    let available = held.checked_sub(reserved).ok_or(WalletError::Arithmetic)?;
+    let amount = cec_nam::amount::Atomic;
+    Ok(
+        staking_balance.then(|| crate::restricted_holdings::StakingLiquidCec {
+            held_atoms: amount(held).into(),
+            reserved_atoms: amount(reserved).into(),
+            available_atoms: amount(available).into(),
+        }),
+    )
 }
 
 fn ordinary_reverse_indexes(store: &mut WalletStore) -> Result<()> {
@@ -881,7 +900,7 @@ fn current_claim(
             &s,
             (candidate.id, at, index),
             assets,
-            store.dpos_claim_locked(&nf)?,
+            (nf, store.dpos_claim_locked(&nf)?),
             signed_seconds,
         )?),
         _ => None,
@@ -959,7 +978,15 @@ fn audit_owned(
         _ => Domain::select(genesis.descriptor())?,
     };
     let spent_outputs = plans(store, view, genesis, &state, completion, secret, domain)?;
-    ordinary(store, view, genesis, &state, secret, completion)?;
+    let liquid_cec = ordinary(
+        store,
+        view,
+        genesis,
+        &state,
+        secret,
+        completion,
+        matches!(projection, Projection::Staking { .. }),
+    )?;
     let mut summary = InventorySummary {
         claims: Vec::new(),
         results: Vec::new(),
@@ -970,6 +997,7 @@ fn audit_owned(
     };
     if let Some(inventory) = &mut summary.staking {
         inventory.spent_claims = spent_outputs;
+        inventory.liquid_cec = liquid_cec;
     }
     let mut positions = BTreeMap::new();
     for retained in store.dpos_current_claims()? {

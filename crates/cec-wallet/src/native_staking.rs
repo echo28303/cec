@@ -5,15 +5,48 @@ use crate::{
     native_network::{AccountRoute, NativeNetwork, ViewToken},
     native_privacy_display::DisplayValue,
     native_session::{NativeWallet, Session},
-    native_staking_public::{StakingPublicDisplay, StakingPublicQuery},
-    restricted_holdings::{EconomicValue, FamilyCoverage},
+    native_staking_public::{StakingPublicCut, StakingPublicDisplay, StakingPublicQuery},
+    restricted_holdings::{EconomicValue, FamilyCoverage, StakingInventory, StakingPositionAction},
 };
 use cec_abci::{genesis::ApplicationGenesis, joint_head::Context};
+use cec_core::Id;
 use serde::Serialize;
 use std::time::Instant;
 
 /// A native selection only. This owns no projected private data or command.
 pub struct StakingSelection(ViewToken);
+
+/// A current native action target from the selected protected inventory.
+/// Only its keyed display identity travels through a renderer.
+#[derive(Clone)]
+pub struct StakingPositionSelection {
+    pub(crate) scope: StakingPositionScope,
+    pub(crate) claim: Id,
+    pub(crate) action: StakingPositionAction,
+}
+
+#[derive(Clone)]
+pub(crate) struct StakingPositionScope {
+    pub(crate) token: ViewToken,
+    pub(crate) account: Id,
+    pub(crate) wallet: Id,
+    pub(crate) cut: StakingPublicCut,
+    pub(crate) chain_epoch: u64,
+}
+
+impl StakingInventory {
+    /// A selection can be retained only by the trusted native host. It becomes
+    /// stale when the selection or its signed cut changes.
+    pub fn position_selection(&self, id: Id) -> Option<StakingPositionSelection> {
+        let scope = self.position_scope.as_ref()?;
+        let position = self.positions.iter().find(|position| position.id == id)?;
+        Some(StakingPositionSelection {
+            scope: scope.clone(),
+            claim: position.claim,
+            action: position.action?,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StakingDetail {
@@ -138,6 +171,7 @@ impl NativeNetwork {
                 }))
             })?;
         };
+        let chain_epoch = wallet.authority.chain_epoch().map_err(refused)?;
         let Some(pools) = chain.staking_public(query).map_err(refused)? else {
             return self.publish_activity(&selection.0, |_| {
                 check_deadline(deadline)?;
@@ -151,11 +185,38 @@ impl NativeNetwork {
             return Err(WalletError::Network);
         }
 
-        let finish = |inventory: AccountRead| {
+        let finish = |mut inventory: AccountRead| {
             let _current = crate::protected_setup::current_read_lease(&wallet.directory)?;
             wallet.authority.check_session(session).map_err(refused)?;
             if let StakingAccount::Selected(account) = &account {
-                self.ordinary_balance_binding(wallet, session, account)?;
+                let (_, account_id, wallet_id, _) =
+                    self.ordinary_balance_binding(wallet, session, account)?;
+                if let AccountRead::Inventory(inventory) = &mut inventory {
+                    let descriptor = ledger.descriptor();
+                    let selected = wallet.selected(session)?;
+                    let owner = selected.public_owner()?;
+                    if descriptor.dpos_b10_retained_live_local()
+                        && descriptor.dpos_b10_owner_caller()
+                        && descriptor
+                            .local_pndr_authorization()
+                            .and_then(|permit| permit.b10_owner())
+                            .is_some_and(|(key, path)| {
+                                key == owner && std::path::Path::new(path) == selected.directory()
+                            })
+                    {
+                        inventory.position_scope = Some(StakingPositionScope {
+                            token: selection.0.clone(),
+                            account: account_id,
+                            wallet: wallet_id,
+                            cut: cut.clone(),
+                            chain_epoch,
+                        });
+                    } else {
+                        for position in &mut inventory.positions {
+                            position.action = None;
+                        }
+                    }
+                }
             }
             self.publish_activity(&selection.0, |hide| {
                 let simple = detail == StakingDetail::Simple;
@@ -166,6 +227,9 @@ impl NativeNetwork {
                 chain
                     .with_staking_cut(&cut, || {
                         check_deadline(deadline)?;
+                        if wallet.authority.chain_epoch().map_err(refused)? != chain_epoch {
+                            return Err(WalletError::RecoveryGuarded);
+                        }
                         Ok(publish(&view))
                     })
                     .map_err(refused)?

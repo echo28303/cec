@@ -99,10 +99,25 @@ impl StakingHoldings {
 pub struct StakingInventory {
     pub positions: Vec<StakingPosition>,
     pub spent_claims: u64,
+    /// Locally held ordinary CEC at this same owning cut, excluding spent
+    /// notes and accounting for every retained ordinary input reservation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub liquid_cec: Option<StakingLiquidCec>,
     /// Unconfirmed owner operations, including any already included on chain.
     pub pending_operations: u64,
     /// Included outputs without confirmed owner adoption are outside this inventory.
     pub included_unconfirmed: u64,
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    #[serde(skip)]
+    pub(crate) position_scope: Option<crate::native_staking::StakingPositionScope>,
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+#[derive(Serialize)]
+pub struct StakingLiquidCec {
+    pub held_atoms: Amount,
+    pub reserved_atoms: Amount,
+    pub available_atoms: Amount,
 }
 
 #[cfg(feature = "pndr-local-network-candidate")]
@@ -140,6 +155,21 @@ pub struct StakingPosition {
     pub locked: bool,
     pub protocol_reserved: bool,
     pub withdrawal: StakingWithdrawal,
+    /// A current claim transition. Fee funding, amount, admission and owner
+    /// authorization are checked afresh when preparing the exact Review.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<StakingPositionAction>,
+    #[serde(skip)]
+    pub(crate) claim: Id,
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StakingPositionAction {
+    RequestExit,
+    RealizeEntry,
+    RealizeExit,
 }
 
 #[cfg(feature = "pndr-local-network-candidate")]

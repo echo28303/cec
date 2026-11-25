@@ -2168,10 +2168,21 @@ Unstake all shows every eligible claim in the selected account, including
 multiple claims at one pool, plus the current exclusions and total. After
 scope consent, collect exact native approval for each original as it comes up.
 Show fresh value and funding in each child review. Keep the native group ID
-and each prepared original ID when the reply may be lost. Resume the
-protected wallet under the same context and look up those originals. An
-Unknown child stops the guide and leaves the independently confirmed children
-visible. There is no financial Cancel control after approval.
+and each prepared original ID when the reply may be lost. After a cold reopen,
+`publish_stake_roster` discovers the selected owner's retained groups and
+originals without a caller-supplied ID. Read the roster at the signed cut after
+explicit Sync if the private scan is behind. A resource-bound refusal supplies
+no evidence of absence. Show retained transport, signed inclusion and owner
+confirmation independently. An Unknown child stops the guide and leaves the
+independently confirmed children visible. There is no financial Cancel control
+after approval.
+
+Advanced staking inventory can supply one opaque `position_selection` for a
+checked eligible claim. Keep it in the native workspace and pass it to the
+typed `preview_position_exit` or `preview_position_realization` method. A new
+cut, account, network, trust generation or workspace requires a fresh selection.
+The optional ordinary CEC totals describe verified local unspent notes at the
+same cut. Show their reservations separately from restricted staking claims.
 
 Present confirmed Request, effective exit, realization, maturity, settlement
 and spendable payout only with their respective evidence. Disable actions in

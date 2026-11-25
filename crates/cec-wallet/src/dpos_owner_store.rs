@@ -80,6 +80,13 @@ pub(crate) struct OwnerStakeGroupChild {
     pub(crate) units: u128,
 }
 
+pub(crate) struct OwnerStakeGroupRead {
+    pub(crate) manifest: Zeroizing<Vec<u8>>,
+    pub(crate) children: Vec<OwnerStakeGroupChild>,
+    pub(crate) fee: u64,
+    pub(crate) admission: crate::WalletAdmissionPolicy,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StakeGroupRecord {
@@ -1581,10 +1588,51 @@ impl WalletStore {
         }
         Ok(record)
     }
-    pub(crate) fn read_staking_group(&mut self, group: Id) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    pub(crate) fn read_staking_group(&mut self, group: Id) -> Result<Option<OwnerStakeGroupRead>> {
         self.staking_group_record(group)?
-            .map(|record| record.checked_manifest(group))
+            .map(|record| {
+                Ok(OwnerStakeGroupRead {
+                    manifest: record.checked_manifest(group)?,
+                    children: record.children,
+                    fee: record.fee,
+                    admission: record.admission,
+                })
+            })
             .transpose()
+    }
+
+    /// Enumerate only the existing typed staking-group records. The caller
+    /// must subsequently join each manifest to the selected account and links.
+    pub(crate) fn staking_group_ids(&mut self, limit: usize) -> Result<Vec<Id>> {
+        self.ensure_committed()?;
+        let mut ids = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = self.engine.prefix(
+                STAKE_GROUP,
+                cursor.as_ref(),
+                MAX_PLANS,
+                indexed_store::MAX_PAGE_BYTES,
+            )?;
+            if page.rows.is_empty() && page.next.is_some() {
+                return Err(WalletError::History);
+            }
+            for (key, _) in page.rows {
+                if ids.len() >= limit {
+                    return Err(WalletError::Limit);
+                }
+                let id = key
+                    .strip_prefix(STAKE_GROUP)
+                    .ok_or(WalletError::Artifact)?
+                    .try_into()
+                    .map_err(|_| WalletError::Artifact)?;
+                ids.push(id);
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                return Ok(ids);
+            }
+        }
     }
     pub(crate) fn read_staking_group_child(
         &mut self,

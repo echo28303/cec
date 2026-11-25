@@ -4,7 +4,7 @@ use super::*;
 use crate::dpos_owner::lifetime_value;
 use crate::restricted_holdings::{
     EconomicValue, Quanta, StakingClaimQuantity, StakingClaimSource, StakingEntryStatus,
-    StakingInventory, StakingPosition, StakingWithdrawal,
+    StakingInventory, StakingPosition, StakingPositionAction, StakingWithdrawal,
 };
 use cec_ledger::{
     NetworkDescriptor,
@@ -1230,7 +1230,7 @@ fn opening_summary(
     Ok((row, current_assets, current))
 }
 
-fn staking_position_id(secret: cec_nam::note::FieldBytes, commitment: Id) -> Result<Id> {
+pub(crate) fn staking_position_id(secret: cec_nam::note::FieldBytes, commitment: Id) -> Result<Id> {
     let mut id = [0; 32];
     hkdf::Hkdf::<Sha256>::new(
         Some(b"CEC/W23/private-staking-position/v1"),
@@ -1247,10 +1247,11 @@ fn staking_position(
     statement: &Statement,
     source: (Id, (u64, u32), usize),
     assets: Units,
-    locked: bool,
+    lock: (Id, bool),
     signed_seconds: Option<u128>,
 ) -> Result<StakingPosition> {
     let (transaction, (height, transaction_index), output_index) = source;
+    let (nullifier, locked) = lock;
     let (commitment, metadata) = statement
         .outputs
         .get(output_index)
@@ -1311,8 +1312,33 @@ fn staking_position(
     } else {
         StakingWithdrawal::RestrictedClass
     };
+    let action = if locked || metadata.role != Role::Delegation {
+        None
+    } else {
+        match class {
+            Class::Active
+                if state
+                    .requested_metadata(metadata, metadata.units, nullifier)
+                    .is_ok() =>
+            {
+                Some(StakingPositionAction::RequestExit)
+            }
+            Class::PendingEntry
+                if state
+                    .realized_entry_metadata(metadata)
+                    .is_ok_and(|outputs| !outputs.is_empty()) =>
+            {
+                Some(StakingPositionAction::RealizeEntry)
+            }
+            Class::Reserved if state.realized_metadata(metadata).is_ok() => {
+                Some(StakingPositionAction::RealizeExit)
+            }
+            _ => None,
+        }
+    };
     Ok(StakingPosition {
         id,
+        claim: commitment.bytes(),
         pool: metadata.pool,
         class,
         role: metadata.role,
@@ -1332,6 +1358,7 @@ fn staking_position(
         locked,
         protocol_reserved: class.is_reserved(),
         withdrawal,
+        action,
     })
 }
 
@@ -2130,7 +2157,7 @@ fn audit_commission_inventory_inner(
                         s,
                         (c.id, at, output),
                         assets.ok_or(WalletError::History)?,
-                        store.dpos_claim_locked(&nf)?,
+                        (nf, store.dpos_claim_locked(&nf)?),
                         signed_seconds,
                     )?)?;
                 } else {

@@ -13,7 +13,10 @@ use crate::{
     native_staking_public::{StakingPublicCut, StakingPublicCutDisplay},
 };
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 #[derive(Serialize)]
 pub struct UnstakeAllReview {
@@ -110,7 +113,11 @@ pub struct UnstakeGroupStatus {
     pub group: String,
     pub complete: bool,
     pub partial: bool,
+    pub can_prepare_next: bool,
     pub positions: Vec<UnstakeGroupChildStatus>,
+    pub exclusions: Vec<UnstakeExclusion>,
+    pub reviewed_estimated_total_quanta: String,
+    pub reviewed_total_fee_atoms: String,
 }
 
 #[derive(Serialize)]
@@ -361,17 +368,43 @@ impl LocalStakingWallet<'_> {
     }
 
     fn unstake_group(&mut self, scope: &Scope, group: Id) -> Result<Group> {
-        let bytes = self
+        let record = self
             .wallet
             .read_staking_group(group)?
             .ok_or(WalletError::RecoveryGuarded)?;
-        let saved: Group = serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
+        let saved: Group =
+            serde_json::from_slice(&record.manifest).map_err(|_| WalletError::Artifact)?;
         if saved.id != group
             || saved.account != scope.account
             || saved.wallet != scope.wallet
             || saved.context != context(scope)
+            || saved.fee != record.fee
+            || saved.admission != record.admission
+            || saved.children.len() != record.children.len()
+            || saved
+                .children
+                .iter()
+                .zip(&record.children)
+                .any(|(child, stored)| {
+                    (child.claim, child.pool, child.units)
+                        != (stored.claim, stored.pool, stored.units)
+                })
+            || saved
+                .children
+                .windows(2)
+                .any(|pair| (pair[0].pool, pair[0].claim) >= (pair[1].pool, pair[1].claim))
         {
             return Err(WalletError::RecoveryGuarded);
+        }
+        let mut positions = BTreeSet::new();
+        if saved
+            .children
+            .iter()
+            .map(|child| child.position)
+            .chain(saved.exclusions.iter().map(|item| item.position))
+            .any(|position| !positions.insert(position))
+        {
+            return Err(WalletError::History);
         }
         Ok(saved)
     }
@@ -427,24 +460,49 @@ impl LocalStakingWallet<'_> {
         publish: impl FnOnce(&DisplayValue<UnstakeGroupStatus>) -> T,
     ) -> Result<T> {
         let scope = self.action_scope(network, account)?;
-        let saved = self.unstake_group(&scope, group)?;
+        let status = self.unstake_group_status(&scope, group, deadline, None)?;
+        scope.check(self, network, account)?;
+        network.publish_activity(&scope.token, |hide| {
+            publish(&DisplayValue::project(status, hide))
+        })
+    }
+
+    pub(super) fn unstake_group_status(
+        &mut self,
+        scope: &Scope,
+        group: Id,
+        deadline: Instant,
+        originals: Option<&BTreeMap<Id, StakeOriginalPhase>>,
+    ) -> Result<UnstakeGroupStatus> {
+        let saved = self.unstake_group(scope, group)?;
         let mut positions = Vec::with_capacity(saved.children.len());
+        let mut found_unapproved = false;
         for (index, child) in saved.children.iter().enumerate() {
             unexpired(deadline)?;
             let original = self
                 .wallet
                 .read_staking_group_child(OwnerStakeAssociation { group, index })?;
-            let state = match original {
-                None => UnstakeChildState::Unapproved,
-                Some(id) => match self.stake_original_status(id, deadline) {
-                    Ok(status) if status.phase == StakeOriginalPhase::Confirmed => {
-                        UnstakeChildState::Confirmed
+            let state = if let Some(id) = original {
+                if found_unapproved {
+                    return Err(WalletError::History);
+                }
+                let phase = match originals {
+                    Some(phases) => Some(*phases.get(&id).ok_or(WalletError::History)?),
+                    None => self
+                        .stake_original_status(id, deadline)
+                        .ok()
+                        .map(|status| status.phase),
+                };
+                match phase {
+                    Some(StakeOriginalPhase::Confirmed) => UnstakeChildState::Confirmed,
+                    Some(StakeOriginalPhase::SubmissionUnknown) | None => {
+                        UnstakeChildState::Unknown
                     }
-                    Ok(status) if status.phase != StakeOriginalPhase::SubmissionUnknown => {
-                        UnstakeChildState::InProgress
-                    }
-                    _ => UnstakeChildState::Unknown,
-                },
+                    _ => UnstakeChildState::InProgress,
+                }
+            } else {
+                found_unapproved = true;
+                UnstakeChildState::Unapproved
             };
             positions.push(UnstakeGroupChildStatus {
                 position: hex::encode(child.position),
@@ -457,15 +515,33 @@ impl LocalStakingWallet<'_> {
             .iter()
             .filter(|child| child.state == UnstakeChildState::Confirmed)
             .count();
-        let status = UnstakeGroupStatus {
+        Ok(UnstakeGroupStatus {
             group: hex::encode(group),
             complete: confirmed == positions.len(),
             partial: confirmed > 0 && confirmed < positions.len(),
+            can_prepare_next: found_unapproved
+                && positions.iter().all(|child| {
+                    matches!(
+                        child.state,
+                        UnstakeChildState::Confirmed | UnstakeChildState::Unapproved
+                    )
+                }),
             positions,
-        };
-        scope.check(self, network, account)?;
-        network.publish_activity(&scope.token, |hide| {
-            publish(&DisplayValue::project(status, hide))
+            exclusions: saved
+                .exclusions
+                .iter()
+                .map(|excluded| UnstakeExclusion {
+                    position: hex::encode(excluded.position),
+                    pool: hex::encode(excluded.pool),
+                    reason: excluded.reason,
+                })
+                .collect(),
+            reviewed_estimated_total_quanta: total(
+                saved.children.iter().map(|c| c.estimated_quanta),
+            )?
+            .to_string(),
+            reviewed_total_fee_atoms: total(saved.children.iter().map(|_| u128::from(saved.fee)))?
+                .to_string(),
         })
     }
 }
