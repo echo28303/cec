@@ -704,19 +704,26 @@ impl CopyStore {
         {
             return Err(WalletError::PersistenceUncertain);
         }
-        // A retained opening is historical evidence, not permission to select
-        // a currently missing or changed file as the latest verified copy.
-        // Recheck the authenticated ciphertext identity without reopening its
-        // package, acquiring a factor or replacing the original timestamp.
+        // A retained save or opening must still identify exact bytes until
+        // its observation is selected. Recheck ciphertext without reopening
+        // the package, acquiring a factor or replacing the original timestamp.
         let before_select = || {
             for copy in &candidate.copies {
-                if let Some(fact) = &copy.last_success
-                    && fact.operation == operation
+                let identity = if copy.revision == operation
+                    && matches!(copy.latest, CopyObservation::Saved { .. })
                 {
+                    copy.ciphertext
+                } else {
+                    copy.last_success
+                        .as_ref()
+                        .filter(|fact| fact.operation == operation)
+                        .map(|fact| (fact.digest, fact.len))
+                };
+                if let Some((digest, len)) = identity {
                     let raw =
                         files::read(&copy.path, crate::wallet_recovery_package::MAX_CIPHERTEXT)?;
                     let actual: Id = Sha256::digest(&raw).into();
-                    if raw.len() as u64 != fact.len || actual != fact.digest {
+                    if raw.len() as u64 != len || actual != digest {
                         return Err(refused());
                     }
                 }
