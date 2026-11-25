@@ -350,8 +350,9 @@ mod tests {
     #[test]
     fn protected_progress_never_offers_another_proof_or_submit_after_its_barrier() {
         let admission = WalletAdmissionPolicy::ThroughHeight(30);
-        let progress =
-            |value, height, included| original_progress(value, admission, height, included);
+        let progress = |value: &serde_json::Value, height, included| {
+            original_progress(value, admission, height, included)
+        };
         assert_eq!(
             progress(&json!({}), Some(20), false),
             (StakeOriginalPhase::Reserved, None, vec![StakeStage::Prove])
