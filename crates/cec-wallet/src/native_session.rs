@@ -4,7 +4,8 @@ pub use crate::interactive_authority::{ActionPreview, Session, WireAuthorization
 #[path = "native_swap_custody.rs"]
 pub(crate) mod swap_custody;
 pub use swap_custody::{
-    NativeSwapQuoteContext, SwapQuoteFindReview, SwapQuoteReadError, SwapQuoteReview,
+    NativeSwapQuoteContext, SwapQuoteFindReview, SwapQuoteFindScope, SwapQuoteReadError,
+    SwapQuoteReview,
 };
 pub use swap_custody::{
     ExternalAccountIdentity, ExternalAddress, ExternalChain, ExternalSwapAccounts,
@@ -22,7 +23,7 @@ mod swap_actions;
 pub use swap_actions::{
     ApprovedNativeSwap, NativeBitcoinSwapAction, NativeBitcoinSwapReview, NativeSwapActionError,
     NativeSwapActionPreview, NativeSwapActionReview, NativeSwapActions, NativeSwapReceipt,
-    NativeSwapRuntime, NativeSwapTermsReview,
+    NativeSwapRoster, NativeSwapRuntime, NativeSwapTermsReview,
 };
 #[cfg(feature = "pndr-local-network-candidate")]
 #[path = "native_staking_actions.rs"]

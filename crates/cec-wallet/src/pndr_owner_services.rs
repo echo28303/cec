@@ -3560,6 +3560,13 @@ impl PndrOwnerServices {
     /// The permit pins prospective owner keys and roles; these signed original
     /// enrollments supply the actual namespace/grant and context bindings.
     fn check_selected_original_services(&self) -> Result<bool> {
+        self.selected_original_service_authority()
+            .map(|(selected, _)| selected)
+    }
+
+    fn selected_original_service_authority(
+        &self,
+    ) -> Result<(bool, Option<cec_core::pndr_s28_grant::AuthoritySummary>)> {
         let descriptor = self.genesis.ledger().descriptor();
         let value: serde_json::Value =
             serde_json::from_slice(descriptor.bytes()).map_err(|_| WalletError::Network)?;
@@ -3601,7 +3608,7 @@ impl PndrOwnerServices {
             && !recovery
             && value["schema_version"] != "cec-network-dpos-s05-p6-local-v1"
         {
-            return Ok(false);
+            return Ok((false, None));
         }
         if !cfg!(feature = "pndr-local-network-candidate")
             || !descriptor.network_admission_allowed()
@@ -3787,7 +3794,7 @@ impl PndrOwnerServices {
             // The separate restored capacity check authenticates imported kit,
             // original grants and actual FENCE/current writer. No old owner path
             // is reopened, and this service selection grants no financial proof.
-            return self.current_local_capacity();
+            return self.current_local_capacity().map(|selected| (selected, None));
         }
         if p9 || p10 || p11 {
             let receive =
@@ -3945,7 +3952,34 @@ impl PndrOwnerServices {
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        Ok(true)
+        Ok((true, Some(authority)))
+    }
+
+    /// The ordinary desktop's startup clock bounds opening only. The exact
+    /// selected original provider grants bound subsequent protected work.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn gui_swap_service_deadline(&self) -> Result<Instant> {
+        if self.protected.is_none()
+            || !self.genesis.ledger().descriptor().swaps_s09_local()
+            || self.config.owner_root
+                != Path::new(cec_core::pndr_swaps_s09_binding::GUI_S09_ROOT).join("w/q/account")
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let (_, authority) = self.selected_original_service_authority()?;
+        let authority = authority.ok_or(WalletError::RecoveryGuarded)?;
+        let now = Instant::now();
+        let wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| WalletError::RecoveryGuarded)?
+            .as_secs();
+        gui_swap_service_deadline_at(
+            authority,
+            self.config.required_until,
+            self.trusted_now()?,
+            wall,
+            now,
+        )
     }
     /// Require the additional audit. Ordinary archives execute the enrolled
     /// primary; only checked operational reader adoption can change execution
@@ -9801,6 +9835,53 @@ fn checked_s28_admission_time(origin: u64, requested: u64, reported: u64, observ
             .checked_add(S28Local::FUNDED_SECONDS)
             .and_then(|n| n.checked_sub(S28Local::MONETARY_ADMISSION_MARGIN))
             .is_some_and(|cutoff| observed < cutoff)
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn gui_swap_service_deadline_at(
+    authority: cec_core::pndr_s28_grant::AuthoritySummary,
+    required_until: u64,
+    service_now: u64,
+    wall_now: u64,
+    now: Instant,
+) -> Result<Instant> {
+    if service_now < authority.origin || wall_now < authority.origin {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let seconds = required_until
+        .min(authority.max_funded_until)
+        .checked_sub(wall_now.max(service_now))
+        // Both authenticated clock samples use whole seconds. Round the
+        // remaining bound down to a complete second.
+        .and_then(|left| left.checked_sub(1))
+        .filter(|left| *left > 0)
+        .ok_or(WalletError::RecoveryGuarded)?;
+    now.checked_add(Duration::from_secs(seconds))
+        .ok_or(WalletError::Limit)
+}
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[test]
+fn gui_swap_service_deadline_uses_signed_funding_and_both_clocks() {
+    use cec_core::pndr_s28_grant::AuthoritySummary;
+
+    let start = Instant::now();
+    let signed = AuthoritySummary {
+        origin: 1000,
+        max_funded_until: 4000,
+        prepaid: [1, 1],
+    };
+    assert_eq!(
+        gui_swap_service_deadline_at(signed, 5000, 1100, 1200, start).unwrap(),
+        start + Duration::from_secs(2799)
+    );
+    assert_eq!(
+        gui_swap_service_deadline_at(signed, 2100, 1250, 1200, start).unwrap(),
+        start + Duration::from_secs(849)
+    );
+    assert!(gui_swap_service_deadline_at(signed, 2100, 1300, 2100, start).is_err());
+    assert!(gui_swap_service_deadline_at(signed, 5000, 4000, 3000, start).is_err());
+    assert!(gui_swap_service_deadline_at(signed, 5000, 1300, 900, start).is_err());
 }
 
 fn check_discovery_deadline(deadline: Option<Instant>) -> Result<()> {

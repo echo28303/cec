@@ -14,7 +14,8 @@ mod backup;
 #[path = "native_swap_quote_route.rs"]
 mod quote_route;
 pub use quote_route::{
-    NativeSwapQuoteContext, SwapQuoteFindReview, SwapQuoteReadError, SwapQuoteReview,
+    NativeSwapQuoteContext, SwapQuoteFindReview, SwapQuoteFindScope, SwapQuoteReadError,
+    SwapQuoteReview,
 };
 pub use backup::{
     ExternalSwapBackup, ExternalSwapBackupPreview, ExternalSwapBackupReceipt, ExternalSwapCoverage,
@@ -152,10 +153,10 @@ impl SelectedBitcoinRuntime {
         owner_directory: &Path,
     ) -> Result<()> {
         use cec_core::pndr_swaps_s09_binding as binding;
-        let root = Path::new(binding::W21_S09_ROOT);
+        let root = Path::new(binding::native_wallet_owner_root(owner_directory)
+            .ok_or(WalletError::Network)?);
         require(
             descriptor.swaps_s09_local()
-                && owner_directory.starts_with(root)
                 && self.policy_pin.path.as_os_str()
                     == root.join("w21-s09-bitcoin-policy.json").as_os_str()
                 && self.selected.policy.datadir.as_os_str() == root.join("core/data").as_os_str()
@@ -180,6 +181,22 @@ impl SelectedBitcoinRuntime {
 
     pub(crate) fn policy(&self) -> &cec_swap_btc::nam::SelectedLocalPolicy {
         &self.selected.policy
+    }
+
+    pub(crate) fn roster_scope(
+        &self,
+    ) -> Result<(cec_swap_core::nam_terms::Role, cec_swap_core::nam_terms::External)> {
+        use cec_swap_core::nam_terms::External;
+        let ExternalChain::BitcoinRegtest { genesis } = &self.account.chain else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        Ok((
+            self.role,
+            External::Bitcoin {
+                genesis: *genesis,
+                script_template: self.selected.policy.script_template().map_err(refused)?,
+            },
+        ))
     }
 
     pub(crate) fn funding_candidate(&self) -> (cec_swap_btc::bitcoin::OutPoint, u64) {

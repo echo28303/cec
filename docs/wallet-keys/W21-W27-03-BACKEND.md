@@ -745,6 +745,8 @@ This lookup does not use a PublicHistory or PNDR route.
 
 `prepare_find` renders the exact source and disclosure and returns an opaque
 one-use review. Call `approve_find` only after a deliberate user approval.
+Desktop callers use `approve_find_scoped` to order both network admissions
+and final publication against retirement of the approving workspace.
 The client first sends a fresh challenge and authenticates the live source on
 the same socket before releasing selectors. The selector contains the public
 route and asset identities, contributor direction, exact pay atoms and the
@@ -786,6 +788,9 @@ another device requires additional authority and history.
 2. Verify a complete and current fixed quote. The native owner must also hold
    the completed private offer and its whole-fill association. Show
    `preview_terms` and approve the exact handle to retain the bilateral Terms.
+   A host that keeps previews between event turns can use
+   `preview_terms_owned` and `preview_fund_owned` with the opaque quote and
+   quote-context handles. The owner rechecks their native scope and freshness.
    Then use `preview_fund` with that approval and the signed recipient and fee.
    This rechecks the CEC note selection and actual selected Bitcoin funding and
    fee inputs. It shows the deadline and the duties assumed by funding.
@@ -810,34 +815,55 @@ Use `timeline` for ongoing reads while the wallet is open, connected and
 permitted. The typed CEC cut, signed successor, protection and separately
 checked output eligibility are distinct from the Bitcoin tip, MTP,
 confirmation and miner fees. A retained public preimage is data that stays
-known after reorganization. Current settlement still requires canonical
-confirmation. The timeline retains unknown and partial coverage, including
-when Core is unavailable. Historical protection describes the confirmed
+known after reorganization. The Bitcoin `claim` projection reports the
+same retained transaction only when its current canonical block and depth,
+exact payout and actual fee are verified. The timeline retains unknown and
+partial coverage, including when Core is unavailable. Historical protection describes the confirmed
 publication obligation of that transaction. The recipient's current
 spendability is checked separately.
 
-The CEC cut may be cached. When preparing a new action requires fresher CEC
-history, request the normal protected owner's Sync and wait for authenticated
-history and the private scan to cover the required cut. Refresh the action
-preview after synchronization completes.
+The CEC cut may be cached. When a new action requires fresher CEC history,
+explicitly call `sync` and observe `sync_status` until authenticated history
+and the private scan cover the required cut. Refresh the action review once
+the required cut is available.
 
-Remember the original ID before delivery. If the reply is missing, make
-`query_original` the first action after reopening on the same protected
-account and selection. The resident matches the immutable request hash to
-its original workflow and returns the signed evidence it has. A missing or
-unknown result keeps the original guarded. Use `preview_reconcile` only for
-the exact retained original. The owning adapter preserves the existing
-proof, inputs, fees, deadlines and dispatch history. For a selected local
+The selected ordinary desktop bounds opening with its startup timeout.
+Its separate resident observation and local release cutoff comes from the
+authenticated original provider grants and the selected service duration.
+Discovery and history turns stay inside that cutoff. Bitcoin Sign and
+Submit report the candidate transaction, and the authenticated timeline
+reports the retained Bitcoin attempt ID and candidate together.
+
+For the installed isolated GUI selection,
+`start_native_bitcoin_swaps_with_gui_ready` can provide the exact protected
+external-contributor owner with validator readiness at release. The
+callback runs after the wallet's first guard and before loopback connect.
+The owner rechecks authorization at the actual write. Approval, original
+bytes, write guards and parent deadlines stay with the native owner.
+
+On cold open, `roster` discovers authenticated offers, trades and retained
+native originals from the selected owner and its protected client journal.
+An original carries the request hash and recorded transport state. A roster
+cursor indicates another page. `timeline` supplies retained Bitcoin attempt
+handles for the discovered trade. If a reply was missing, query that original
+with `query_original` before preparing another financial action. The resident
+matches the immutable request hash to its workflow and returns the signed
+evidence it has. Keep a missing or unknown original guarded. Use
+`preview_reconcile` for its exact continuation. The owning adapter preserves
+the proof, inputs, fees, deadlines and dispatch history. For a selected local
 Claim with an already protected candidate, the owner checks current signed
 history and the original consumption lock. An authenticated submission
-acknowledgment supplies observation. A pending exact candidate can enter
-the owner's fresh protection and release checks with the retained bytes.
+acknowledgment supplies observation. An eligible retained candidate can enter
+the owner's protection and release checks with the same bytes.
 Bitcoin attempt queries,
 status reconciliation and observation that retains a public preimage require
 an explicit owning action through `preview_external_observation`.
 
-Lock, account and network changes and CURRENT revoke access. Minimized
-windows may still read if the wallet stays open and permitted. Show known
+Lock, account and network changes and CURRENT revoke access. The host can
+retire the specific swap lane with `stop_native_bitcoin_swaps` before a
+presentation-scope change. It retires outstanding swap consent, joins the
+owner and keeps the protected wallet session open for a deliberate restart.
+Minimized windows may still read if the wallet stays open and permitted. Show known
 funded duties and deadlines before deliberate close. Deadline clocks keep
 running while the wallet is offline, and timely cooperation is required.
 Public routes, automatic resolution and background monitoring are unavailable.

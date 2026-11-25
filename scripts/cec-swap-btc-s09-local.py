@@ -13,6 +13,8 @@ import stat
 C = Path(__file__).resolve().parents[1]
 ROOT = C/'.local/CEC-SWAPS/S09-P2/r1'
 W21_S09_ROOT = Path('/media/echo/WD4TB1/privacy_coin/cec/.local/w21-swap/s09-v1')
+GUI_S09_ROOT = Path('/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s09/r1')
+NATIVE_CUSTODY_ROOTS = (W21_S09_ROOT, GUI_S09_ROOT)
 W21_CORE_TOOLS = Path('/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S07/tools/bitcoin-28.1/bin')
 PORT = 19487
 WALLET = 's09-p2-fixture'
@@ -31,12 +33,12 @@ sats, sha, read = _fixture.sats, _fixture.sha, _fixture.read
 
 class LocalCore(_fixture.LocalCore):
     def allowed_root(self, root):
-        return root == W21_S09_ROOT or super().allowed_root(root)
+        return root in NATIVE_CUSTODY_ROOTS or super().allowed_root(root)
 
     def __init__(self, root=ROOT):
         super().__init__(root)
-        if root == W21_S09_ROOT:
-            self.wallet = 'w21-s09-fixture'
+        if root in NATIVE_CUSTODY_ROOTS:
+            self.wallet = 'gui-s09-fixture' if root == GUI_S09_ROOT else 'w21-s09-fixture'
             self.cli, self.daemon = W21_CORE_TOOLS/'bitcoin-cli', W21_CORE_TOOLS/'bitcoind'
         self.validated_setup = None
         if os.path.lexists(self.root/'runtime.json'):
@@ -76,7 +78,7 @@ class LocalCore(_fixture.LocalCore):
         # identity vaults exist, but financial wallet initialization must follow.
         if not self.prepared_runtime():
             return False
-        if self.root == W21_S09_ROOT:
+        if self.root in NATIVE_CUSTODY_ROOTS:
             # The actor keys now come from authenticated enrollment before
             # preparing the exact coins. No trade or provider may have started.
             return (read(self.root/'create-result.json') ==
@@ -92,7 +94,7 @@ class LocalCore(_fixture.LocalCore):
         return not results.is_symlink() and (not results.exists() or (results.is_dir() and not any(results.iterdir())))
 
     def selected_actor_keys(self):
-        if self.root != W21_S09_ROOT:
+        if self.root not in NATIVE_CUSTODY_ROOTS:
             return super().selected_actor_keys()
         path = self.root/'s09-external-accounts.json'
         info = path.lstat()

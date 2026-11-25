@@ -38,6 +38,20 @@ pub enum SwapQuoteReadError {
 
 type Result<T> = std::result::Result<T, SwapQuoteReadError>;
 
+/// A trusted host can order quote-network admission and publication against
+/// retirement of the workspace that explicitly approved the lookup.
+pub trait SwapQuoteFindScope {
+    fn admit<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T>;
+}
+
+struct NativeQuoteFind;
+
+impl SwapQuoteFindScope for NativeQuoteFind {
+    fn admit<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        run()
+    }
+}
+
 /// Native session scope for one selected protected wallet/account and network
 /// revision. It holds the protected account's read projection and local source.
 pub struct NativeSwapQuoteContext {
@@ -196,6 +210,18 @@ impl NativeSwapQuoteContext {
             return Err(SwapQuoteReadError::InvalidReview);
         }
         Ok(())
+    }
+
+    /// Publish the selected public custody identities through the same
+    /// native presentation scope as the quote. Private keys stay in custody.
+    pub fn publish_accounts<T>(
+        &self,
+        wallet: &NativeWallet,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+        publish: impl FnOnce(&ExternalSwapAccounts) -> T,
+    ) -> Result<T> {
+        self.with_current(wallet, network, account, || Ok(publish(&self.accounts)))
     }
 
     /// The trusted local host may use the selected S07 key to independently
@@ -360,6 +386,19 @@ impl NativeSwapQuoteContext {
         account: &AccountRoute,
         review: SwapQuoteFindReview,
     ) -> Result<Option<SwapQuoteReview>> {
+        self.approve_find_scoped(wallet, network, account, review, &NativeQuoteFind)
+    }
+
+    /// Admit each bounded stage under the host scope before acquiring native
+    /// locks. Neither guard is kept while waiting for proof or the reply.
+    pub fn approve_find_scoped(
+        &self,
+        wallet: &NativeWallet,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+        review: SwapQuoteFindReview,
+        scope: &impl SwapQuoteFindScope,
+    ) -> Result<Option<SwapQuoteReview>> {
         let SwapQuoteFindReview {
             stamp,
             disclosure,
@@ -370,20 +409,24 @@ impl NativeSwapQuoteContext {
             .source
             .as_ref()
             .ok_or(SwapQuoteReadError::SourceUnavailable)?;
-        let challenge = self.with_current(wallet, network, account, || {
-            if source.binding() != disclosure.enrollment {
-                return Err(SwapQuoteReadError::InvalidReview);
-            }
-            policy.check_scope(selector, &self.native, &self.accounts)?;
-            policy.check_find_time(self.review_time(&stamp)?)?;
-            Ok(source.begin(selector)?)
+        let challenge = scope.admit(|| {
+            self.with_current(wallet, network, account, || {
+                if source.binding() != disclosure.enrollment {
+                    return Err(SwapQuoteReadError::InvalidReview);
+                }
+                policy.check_scope(selector, &self.native, &self.accounts)?;
+                policy.check_find_time(self.review_time(&stamp)?)?;
+                Ok(source.begin(selector)?)
+            })
         })?;
         // The preface only sends a challenge. Wait for the pinned peer's
         // proof without blocking Lock or changes to CURRENT or selection.
         let authenticated = challenge.authenticate()?;
-        let pending = self.with_current(wallet, network, account, || {
-            policy.check_find_time(self.review_time(&stamp)?)?;
-            Ok(authenticated.send()?)
+        let pending = scope.admit(|| {
+            self.with_current(wallet, network, account, || {
+                policy.check_find_time(self.review_time(&stamp)?)?;
+                Ok(authenticated.send()?)
+            })
         })?;
         // Release the lifecycle guards before waiting for the signed reply.
         let response = pending.read()?;
@@ -396,19 +439,20 @@ impl NativeSwapQuoteContext {
                 Ok::<_, SwapQuoteError>(quote)
             })
             .transpose()?;
-        self.with_current(wallet, network, account, || {
-            source.check_current()?;
-            policy.check_find_time(self.review_time(&stamp)?)?;
-            if let Some(quote) = &quote {
-                self.check_quote(&stamp, &quote.display)?;
-            }
-            Ok(())
-        })?;
-        Ok(quote.map(|quote| SwapQuoteReview {
-            stamp,
-            quote,
-            discovered: true,
-        }))
+        scope.admit(|| {
+            self.with_current(wallet, network, account, || {
+                source.check_current()?;
+                policy.check_find_time(self.review_time(&stamp)?)?;
+                if let Some(quote) = &quote {
+                    self.check_quote(&stamp, &quote.display)?;
+                }
+                Ok(quote.map(|quote| SwapQuoteReview {
+                    stamp,
+                    quote,
+                    discovered: true,
+                }))
+            })
+        })
     }
 
     /// Release current visible quote DATA to the trusted host's renderer.

@@ -124,6 +124,43 @@ impl SelectedLocalPolicy {
             .filter(|v| *v > 0)
             .ok_or(cec_swap_core::Error::Fee)
     }
+
+    /// Display-only facts from the same candidate builder used by the owner.
+    /// The caller authenticates the selected outpoints. Live admission still
+    /// independently checks their availability on Core.
+    pub fn preview_funding(
+        &self,
+        principal_sats: u64,
+        fee_ceiling: u128,
+        inputs: &[FundingCoin],
+        change_script: &ScriptBuf,
+        fee_sats: u64,
+    ) -> EngineResult<FundingCandidateReview> {
+        for coin in inputs {
+            if coin.output().map_err(error)?.script_pubkey != *change_script {
+                return Err(cec_swap_core::Error::Fee);
+            }
+        }
+        let (candidate, input_sats) = LocalNamAdapter::build_funding_candidate(
+            self,
+            principal_sats,
+            fee_ceiling,
+            inputs,
+            change_script,
+            fee_sats,
+        )?;
+        Ok(FundingCandidateReview {
+            candidate: candidate.compute_txid().to_byte_array(),
+            input_sats,
+            input_outpoints: candidate
+                .input
+                .iter()
+                .map(|input| input.previous_output)
+                .collect(),
+            change: candidate.output.get(1).cloned(),
+        })
+    }
+
     pub fn check(&self, t: &terms::Terms) -> EngineResult<()> {
         t.validate()?;
         self.escrow.validate().map_err(error)?;
@@ -244,6 +281,17 @@ pub struct RetainedAttemptStatus {
     pub observed_in_mempool: bool,
     pub historical_confirmation: Option<CanonicalCharge>,
     pub current_confirmation: Option<CanonicalCharge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_review: Option<FundingCandidateReview>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FundingCandidateReview {
+    pub candidate: Digest32,
+    pub input_sats: u64,
+    pub input_outpoints: Vec<OutPoint>,
+    pub change: Option<TxOut>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -257,6 +305,10 @@ pub struct BitcoinStatus {
     pub retained_public_claim_transaction: Option<Digest32>,
     pub historical_funding: Option<HistoricalFunding>,
     pub funding: Option<CanonicalCharge>,
+    /// The exact retained public Claim at the current authenticated tip.
+    /// Retained preimage knowledge alone supplies no current confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<CanonicalCharge>,
     pub tip: Option<BitcoinStatusTip>,
 }
 
@@ -1458,13 +1510,32 @@ impl LocalNamAdapter {
         change_script: &ScriptBuf,
         fee_sats: u64,
     ) -> EngineResult<Transaction> {
+        let principal =
+            u64::try_from(terms.external_atoms).map_err(|_| cec_swap_core::Error::Fee)?;
+        let (candidate, _) = Self::build_funding_candidate(
+            selected,
+            principal,
+            terms.fees.external_funding.ceiling,
+            inputs,
+            change_script,
+            fee_sats,
+        )?;
+        Ok(candidate)
+    }
+
+    fn build_funding_candidate(
+        selected: &SelectedLocalPolicy,
+        principal: u64,
+        fee_ceiling: u128,
+        inputs: &[FundingCoin],
+        change_script: &ScriptBuf,
+        fee_sats: u64,
+    ) -> EngineResult<(Transaction, u64)> {
         if inputs.is_empty()
             || inputs.len() > 16
             || *change_script != selected.refund_script()?
             || fee_sats == 0
-            || fee_sats
-                > u64::try_from(terms.fees.external_funding.ceiling)
-                    .map_err(|_| cec_swap_core::Error::Fee)?
+            || fee_sats > u64::try_from(fee_ceiling).map_err(|_| cec_swap_core::Error::Fee)?
         {
             return Err(cec_swap_core::Error::Fee);
         }
@@ -1479,8 +1550,6 @@ impl LocalNamAdapter {
                 .filter(|v| *v <= MAX_MONEY)
                 .ok_or(cec_swap_core::Error::Fee)?;
         }
-        let principal =
-            u64::try_from(terms.external_atoms).map_err(|_| cec_swap_core::Error::Fee)?;
         let change = total
             .checked_sub(principal)
             .and_then(|v| v.checked_sub(fee_sats))
@@ -1506,7 +1575,7 @@ impl LocalNamAdapter {
                 script_pubkey: change_script.clone(),
             });
         }
-        Ok(Transaction {
+        let candidate = Transaction {
             version: transaction::Version::TWO,
             lock_time: absolute::LockTime::ZERO,
             input: inputs
@@ -1519,7 +1588,8 @@ impl LocalNamAdapter {
                 })
                 .collect(),
             output,
-        })
+        };
+        Ok((candidate, total))
     }
 
     fn build(&self, action: &ExternalAction) -> EngineResult<(Transaction, Option<SpendIntent>)> {
@@ -2051,11 +2121,34 @@ impl LocalNamAdapter {
             if let Some(signed) = &attempt.signed {
                 self.validate_signed(attempt, signed)?;
             }
+            let candidate = attempt.unsigned.compute_txid().to_byte_array();
+            let funding_review = if let ExternalAction::Fund {
+                inputs,
+                change_script,
+                fee_sats,
+            } = &attempt.action
+            {
+                let principal = u64::try_from(self.terms.external_atoms)
+                    .map_err(|_| cec_swap_core::Error::Fee)?;
+                let review = self.recovery.selected.preview_funding(
+                    principal,
+                    self.terms.fees.external_funding.ceiling,
+                    inputs,
+                    change_script,
+                    *fee_sats,
+                )?;
+                if review.candidate != candidate {
+                    return Err(state());
+                }
+                Some(review)
+            } else {
+                None
+            };
             attempts.push(RetainedAttemptStatus {
                 attempt: attempt.id,
                 action: attempt.action.class(),
                 fee_sats: attempt.action.fee(),
-                candidate: attempt.unsigned.compute_txid().to_byte_array(),
+                candidate,
                 transaction: attempt
                     .signed
                     .as_ref()
@@ -2064,6 +2157,7 @@ impl LocalNamAdapter {
                 observed_in_mempool: false,
                 historical_confirmation: attempt.canonical.clone(),
                 current_confirmation: None,
+                funding_review,
             });
         }
         let mut status =
@@ -2088,9 +2182,11 @@ impl LocalNamAdapter {
                     }
                 }),
                 funding: None,
+                claim: None,
                 tip: None,
             };
-        if sample_chain && let Ok((tip, confirmations, funding)) = self.read_chain_status(originals)
+        if sample_chain
+            && let Ok((tip, confirmations, funding, claim)) = self.read_chain_status(originals)
         {
             for (attempt, (confirmation, mempool)) in status.attempts.iter_mut().zip(confirmations)
             {
@@ -2098,6 +2194,7 @@ impl LocalNamAdapter {
                 attempt.observed_in_mempool = mempool;
             }
             status.funding = funding;
+            status.claim = claim;
             status.tip = Some(tip);
         }
         self.journal.check_current()?;
@@ -2140,6 +2237,7 @@ impl LocalNamAdapter {
     ) -> EngineResult<(
         BitcoinStatusTip,
         Vec<(Option<CanonicalCharge>, bool)>,
+        Option<CanonicalCharge>,
         Option<CanonicalCharge>,
     )> {
         let (tip, mtp, observed_at, block_time) = self.checked_tip_with_time()?;
@@ -2187,6 +2285,22 @@ impl LocalNamAdapter {
             },
             None => None,
         };
+        let claim = funding
+            .as_ref()
+            .and(self.recovery.observed_secret.as_ref())
+            .and_then(|observed| {
+                let raw = &observed.transaction;
+                // A verified local attempt already authenticates the same
+                // finalized transaction, including its fee.
+                let own = attempts.iter().zip(&confirmations).find(|(attempt, _)| {
+                    attempt.action.class() == FeeClass::Claim
+                        && attempt.signed.as_ref() == Some(raw)
+                });
+                match own {
+                    Some((_, (confirmation, _))) => confirmation.clone(),
+                    None => self.read_observed_claim_at(raw, &tip).ok().flatten(),
+                }
+            });
         self.same_tip(&tip)?;
         let cut = BitcoinStatusTip {
             tip,
@@ -2196,7 +2310,26 @@ impl LocalNamAdapter {
             required_confirmations: self.recovery.selected.confirmations,
             refund_time_reached: refund_eligible(self.recovery.selected.escrow.expiry, mtp),
         };
-        Ok((cut, confirmations, funding))
+        Ok((cut, confirmations, funding, claim))
+    }
+
+    fn read_observed_claim_at(
+        &self,
+        raw: &Transaction,
+        tip: &Cursor,
+    ) -> EngineResult<Option<CanonicalCharge>> {
+        let Some(block) = self.canonical_transaction(raw, tip)? else {
+            return Ok(None);
+        };
+        let intent = self.checked_spend(raw, FeeClass::Claim)?;
+        self.check_spend_parents(&intent, tip)?;
+        Ok(Some(CanonicalCharge {
+            transaction: raw.compute_txid().to_byte_array(),
+            wtxid: raw.compute_wtxid().to_byte_array(),
+            block,
+            paid: intent.fee_sats,
+            principal_vout: 0,
+        }))
     }
 
     fn verify_funding_bytes(&self, raw: &Transaction, tip: &Cursor) -> EngineResult<u64> {
@@ -2477,6 +2610,24 @@ impl LocalNamAdapter {
         i.validate_finalized(raw).map_err(error)?;
         Ok(i)
     }
+
+    fn check_spend_parents(&self, intent: &SpendIntent, tip: &Cursor) -> EngineResult<()> {
+        // Authenticate both parents independently. A spent coin requires
+        // canonical chain evidence, while a current UTXO is unnecessary.
+        self.check_coin(
+            &intent.principal,
+            &self.recovery.selected.escrow.script_pubkey().map_err(error)?,
+            tip,
+            false,
+        )?;
+        self.check_coin(
+            &intent.fee_coin,
+            &intent.actor_script().map_err(error)?,
+            tip,
+            false,
+        )
+    }
+
     pub fn verify_delivery(
         &mut self,
         transaction: Digest32,
@@ -2490,24 +2641,7 @@ impl LocalNamAdapter {
             (self.verify_funding_bytes(&raw, &tip)?, None)
         } else {
             let intent = self.checked_spend(&raw, class)?;
-            // Authenticate both parents independently; spent coins are checked chain-only.
-            self.check_coin(
-                &intent.principal,
-                &self
-                    .recovery
-                    .selected
-                    .escrow
-                    .script_pubkey()
-                    .map_err(error)?,
-                &tip,
-                false,
-            )?;
-            self.check_coin(
-                &intent.fee_coin,
-                &intent.actor_script().map_err(error)?,
-                &tip,
-                false,
-            )?;
+            self.check_spend_parents(&intent, &tip)?;
             if intent.path == Path::Refund {
                 let previous =
                     self.call("getblockheader", &[block.hash.to_string(), "true".into()])?;
@@ -3110,6 +3244,58 @@ mod tests {
         };
         (selected, t)
     }
+
+    #[test]
+    fn funding_preview_matches_exact_candidate_outputs() {
+        let (policy, terms) = selected_terms();
+        let principal = u64::try_from(terms.external_atoms).unwrap();
+        let ceiling = terms.fees.external_funding.ceiling;
+        let refund = policy.refund_script().unwrap();
+        let fee = 1_000;
+        let coin = |value, script_pubkey| FundingCoin {
+            parent: Transaction {
+                version: transaction::Version::TWO,
+                lock_time: absolute::LockTime::ZERO,
+                input: Vec::new(),
+                output: vec![TxOut {
+                    value: Amount::from_sat(value),
+                    script_pubkey,
+                }],
+            },
+            vout: 0,
+        };
+        let funded = [coin(principal + fee + 5_000, refund.clone())];
+        let expected =
+            LocalNamAdapter::funding_transaction(&policy, &terms, &funded, &refund, fee).unwrap();
+        let review = policy
+            .preview_funding(principal, ceiling, &funded, &refund, fee)
+            .unwrap();
+        assert_eq!(review.candidate, expected.compute_txid().to_byte_array());
+        assert_eq!(review.input_sats, principal + fee + 5_000);
+        assert_eq!(review.input_outpoints, [funded[0].outpoint()]);
+        let change = review.change.unwrap();
+        assert_eq!(change.value.to_sat(), 5_000);
+        assert_eq!(change.script_pubkey, refund);
+
+        let exact = [coin(principal + fee, refund.clone())];
+        let review = policy
+            .preview_funding(principal, ceiling, &exact, &refund, fee)
+            .unwrap();
+        assert!(review.change.is_none());
+        let wrong = policy.claim_script().unwrap();
+        assert!(
+            policy
+                .preview_funding(principal, ceiling, &funded, &wrong, fee)
+                .is_err()
+        );
+        let wrong_coin = [coin(principal + fee + 5_000, wrong)];
+        assert!(
+            policy
+                .preview_funding(principal, ceiling, &wrong_coin, &refund, fee)
+                .is_err()
+        );
+    }
+
     #[test]
     fn full_width_nonzero_nam_bridge_approval_and_high_bit_substitution_refusal() {
         let (selected, t) = selected_terms();

@@ -176,8 +176,9 @@ impl State {
         #[cfg(feature = "pndr-send-candidate")]
         {
             self.protection_selection = None;
-            if let NativeSwapMode::Managed { lease } = &mut self.native_swap {
+            if let NativeSwapMode::Managed { lease, retirement } = &mut self.native_swap {
                 *lease = None;
+                *retirement = None;
             }
         }
     }
@@ -201,14 +202,24 @@ impl NativeSwapSelectionLease {
 }
 
 #[cfg(feature = "pndr-send-candidate")]
-type NativeSwapLeaseCheck = Arc<dyn Fn() -> crate::Result<NativeSwapSelectionLease> + Send + Sync>;
+pub(crate) type NativeSwapLeaseCheck =
+    Arc<dyn Fn() -> crate::Result<NativeSwapSelectionLease> + Send + Sync>;
+
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) struct RetiredNativeSwap {
+    session: Session,
+    stamp: Arc<()>,
+}
 
 #[cfg(feature = "pndr-send-candidate")]
 enum NativeSwapMode {
     Legacy,
     // Withdrawing a session or custody configuration retires the lease and
     // grants. The same authority instance must never fall back to legacy.
-    Managed { lease: Option<NativeSwapLeaseCheck> },
+    Managed {
+        lease: Option<NativeSwapLeaseCheck>,
+        retirement: Option<Arc<()>>,
+    },
 }
 
 #[cfg(feature = "pndr-send-candidate")]
@@ -219,7 +230,9 @@ impl NativeSwapMode {
 
     fn lease(&self) -> Result<NativeSwapSelectionLease> {
         match self {
-            Self::Managed { lease: Some(check) } => check().map_err(|_| AuthorityError::Refused),
+            Self::Managed {
+                lease: Some(check), ..
+            } => check().map_err(|_| AuthorityError::Refused),
             _ => Err(AuthorityError::Refused),
         }
     }
@@ -717,7 +730,76 @@ impl InteractiveAuthority {
         }
         let _selection = lease().map_err(|_| AuthorityError::Refused)?;
         state.pending.retain(|_, pending| !pending.native_swap);
-        state.native_swap = NativeSwapMode::Managed { lease: Some(lease) };
+        state.native_swap = NativeSwapMode::Managed {
+            lease: Some(lease),
+            retirement: None,
+        };
+        Ok(())
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn check_native_swap_selection(
+        &self,
+        session: &Session,
+        selected: &NativeSwapLeaseCheck,
+    ) -> Result<()> {
+        let state = self.checked_state()?;
+        if !self.session_valid(&state, session)
+            || !matches!(&state.native_swap, NativeSwapMode::Managed { lease: Some(lease), .. }
+                if Arc::ptr_eq(lease, selected))
+        {
+            return Err(AuthorityError::Refused);
+        }
+        Ok(())
+    }
+
+    /// Remove only the exact runtime's pending consent and lease. The
+    /// stricter swap grammar remains selected for the unlocked session.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn retire_native_swap_selection(
+        &self,
+        session: &Session,
+        selected: &NativeSwapLeaseCheck,
+    ) -> Result<RetiredNativeSwap> {
+        let mut state = self.checked_state()?;
+        if !self.session_valid(&state, session)
+            || !matches!(&state.native_swap, NativeSwapMode::Managed { lease: Some(lease), .. }
+                if Arc::ptr_eq(lease, selected))
+        {
+            return Err(AuthorityError::Refused);
+        }
+        state.pending.retain(|_, pending| !pending.native_swap);
+        let stamp = Arc::new(());
+        state.native_swap = NativeSwapMode::Managed {
+            lease: None,
+            retirement: Some(stamp.clone()),
+        };
+        Ok(RetiredNativeSwap {
+            session: session.clone(),
+            stamp,
+        })
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn admit_retired_native_swap_shutdown(&self, retired: RetiredNativeSwap) -> Result<()> {
+        let mut state = self.checked_state()?;
+        if !self.session_valid(&state, &retired.session) {
+            return Err(AuthorityError::Refused);
+        }
+        let NativeSwapMode::Managed {
+            lease: None,
+            retirement,
+        } = &mut state.native_swap
+        else {
+            return Err(AuthorityError::Refused);
+        };
+        if !retirement
+            .as_ref()
+            .is_some_and(|stamp| Arc::ptr_eq(stamp, &retired.stamp))
+        {
+            return Err(AuthorityError::Refused);
+        }
+        *retirement = None;
         Ok(())
     }
 
@@ -1396,6 +1478,7 @@ impl InteractiveAuthority {
             if matches!(
                 operation,
                 crate::swap_owner::Command::Timeline { .. }
+                    | crate::swap_owner::Command::Roster
                     | crate::swap_owner::Command::NativeOriginal { .. }
                     | crate::swap_owner::Command::ReviewNativeAction { .. }
             ) {
@@ -1722,6 +1805,7 @@ pub(crate) fn native_swap_class(operation: &crate::swap_owner::Command) -> Actio
     match operation {
         C::Status { .. }
         | C::Timeline { .. }
+        | C::Roster
         | C::NativeOriginal { .. }
         | C::ReviewNativeAction { .. } => Read,
         C::Offer { operation } => {
@@ -1911,8 +1995,12 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
         T::Swap { operation } => {
             use crate::swap_owner::{Command as C, ExternalCommand as E};
             match operation {
-                C::Status { .. } | C::MonitorStatus { .. }
-                | C::Timeline { .. } | C::NativeOriginal { .. } | C::ReviewNativeAction { .. } => Read,
+                C::Status { .. }
+                | C::MonitorStatus { .. }
+                | C::Timeline { .. }
+                | C::Roster
+                | C::NativeOriginal { .. }
+                | C::ReviewNativeAction { .. } => Read,
                 C::Offer { operation } => if operation.read_only() { Read } else { Ordinary },
                 C::Approve { .. }
                 | C::Fund { .. }
@@ -2310,12 +2398,14 @@ mod tests {
         let timeline = wrap(C::Timeline {
             trade_id_hex: trade.clone(),
         });
+        let roster = wrap(C::Roster);
         let external_status = wrap(C::External {
             trade_id_hex: trade.clone(),
             operation: E::Status,
         });
         let read = gate.session_wire(&session).unwrap();
         assert!(gate.admit_runtime(Some(&read), &timeline).is_err());
+        assert!(gate.admit_runtime(Some(&read), &roster).is_err());
         assert!(gate.admit_runtime(Some(&read), &external_status).is_ok());
 
         let current = Arc::new(AtomicBool::new(true));
@@ -2334,6 +2424,7 @@ mod tests {
         assert!(gate.check_runtime_grant(&legacy, &continuation).is_err());
         assert!(gate.preview_runtime(&session, &continuation).is_err());
         assert!(gate.admit_runtime(Some(&read), &timeline).is_ok());
+        assert!(gate.admit_runtime(Some(&read), &roster).is_ok());
         assert!(gate.check_runtime_grant(&read, &external_status).is_err());
         assert!(gate.admit_runtime(Some(&read), &external_status).is_err());
         let preview = gate
@@ -2382,8 +2473,9 @@ mod tests {
         assert!(gate.check_runtime_grant(&grant, &refund).is_err());
         assert!(gate.admit_runtime(Some(&grant), &refund).is_err());
         assert!(gate.admit_runtime(Some(&read), &timeline).is_err());
+        assert!(gate.admit_runtime(Some(&read), &roster).is_err());
         current.store(true, Ordering::Release);
-        gate.bind_native_swap_selection(&session, check).unwrap();
+        gate.bind_native_swap_selection(&session, check.clone()).unwrap();
         assert!(gate.admit_runtime(Some(&grant), &refund).is_err());
 
         let preview = gate
@@ -2409,6 +2501,23 @@ mod tests {
             None
         );
         assert!(gate.admit_runtime(Some(&grant), &continuation).is_err());
+
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            let preview = gate
+                .preview_native_swap(&session, &continuation, deadline, None)
+                .unwrap();
+            let pending = gate.approve_ordinary(&session, &preview).unwrap();
+            gate.retire_native_swap_selection(&session, &check).unwrap();
+            assert!(gate.check_session(&session).is_ok());
+            assert!(gate.admit_runtime(Some(&read), &roster).is_err());
+            let first = check.clone();
+            let replacement: NativeSwapLeaseCheck = Arc::new(move || first());
+            gate.bind_native_swap_selection(&session, replacement.clone()).unwrap();
+            assert!(gate.retire_native_swap_selection(&session, &check).is_err());
+            assert!(gate.check_native_swap_selection(&session, &replacement).is_ok());
+            assert!(gate.admit_runtime(Some(&pending), &continuation).is_err());
+        }
 
         gate.revoke();
         let session = gate

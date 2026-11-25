@@ -97,6 +97,7 @@ pub enum Command {
     Timeline {
         trade_id_hex: String,
     },
+    Roster,
     NativeOriginal {
         command_id: String,
         request_sha256_hex: String,
@@ -211,6 +212,7 @@ impl Command {
             | Self::MonitorStatus { trade_id_hex }
             | Self::Timeline { trade_id_hex } => hex_id(trade_id_hex, 64),
             Self::Status { trade_id_hex } => trade_id_hex.as_ref().is_none_or(|s| hex_id(s, 64)),
+            Self::Roster => true,
             Self::NativeOriginal {
                 command_id,
                 request_sha256_hex,
@@ -392,7 +394,8 @@ impl SwapApproval {
 pub(crate) fn native_context(view: &VerifiedIncremental) -> Result<NativeContext> {
     native_context_for_descriptor(view.network_descriptor())
 }
-pub(crate) fn native_context_for_descriptor(
+/// Derive the complete swap context from the independently authenticated native descriptor.
+pub fn native_context_for_descriptor(
     descriptor: &cec_ledger::descriptor::NetworkDescriptor,
 ) -> Result<NativeContext> {
     let nam = descriptor.nam_context();

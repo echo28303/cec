@@ -183,8 +183,10 @@ def publish_selection(path):
     for name in sources:
         need((C/name).is_file() and not (C/name).is_symlink() and (C/name).resolve() == C/name,
              'S09_EXACT_EXECUTING_SOURCE')
-    scope = ('CEC W21–W27.03 S09 protected wallet swap actions and original recovery'
-             if ROOT == base.W21_S09_ROOT else 'CEC-SWAPS S09-P2 one protected offer/bootstrap/settlement')
+    scope = {
+        base.GUI_S09_ROOT: 'CEC Wallet GUI S09 one protected desktop BTC swap and cold original',
+        base.W21_S09_ROOT: 'CEC W21–W27.03 S09 protected wallet swap actions and original recovery',
+    }.get(ROOT, 'CEC-SWAPS S09-P2 one protected offer/bootstrap/settlement')
     provenance = dict(scope=scope,
         source_head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=C,text=True).strip(),
         tracked_diff_sha256=hashlib.sha256(subprocess.check_output(['git','diff','--binary','HEAD'],cwd=C)).hexdigest(),
@@ -195,6 +197,20 @@ def publish_selection(path):
     worker_id = store.publish_build({n:paths[n] for n in WORKERS},provenance)
     _,runtime = base.validated_build_selection(store,runtime_id)
     _,workers = base.validated_build_selection(store,worker_id)
+    if ROOT == base.GUI_S09_ROOT:
+        compiler = metadata.get('compiler_roles', {})
+        immutable = metadata.get('reviewed_immutable_roles', {})
+        expected = set(paths) - {'driver', 'artifact_helper'}
+        need(metadata.get('schema') == 'cec-wallet-gui-s09-cargo-selection-v1'
+             and ((set(compiler) | set(immutable)) - {'quote_fixture'}) == expected
+             and not (set(compiler) & set(immutable)) and 'quote_fixture' in compiler,
+             'GUI_S09_COMPLETE_EXECUTABLE_RECEIPTS')
+        bindings = {**runtime['roles'], **workers['roles']}
+        for name in expected:
+            row = (compiler if name in compiler else immutable)[name]
+            need(bindings[name]['sha256'] == row['sha256_hex']
+                 and (name in immutable or str(paths[name]) == row['path']),
+                 'GUI_S09_ACTUAL_EXECUTABLE_CHANGED_AFTER_BUILD')
     roles = {n:dict(path=str(store.object(v['sha256'])),sha256_hex=v['sha256']) for n,v in workers['roles'].items()}
     roles['helper'] = dict(path=str(store.object(runtime['roles']['helper']['sha256'])),sha256_hex=runtime['roles']['helper']['sha256'])
     return store,runtime_id,worker_id,runtime,workers,roles
@@ -1378,7 +1394,7 @@ class Journey(native.Journey):
             checked_directories=['wallet', 'swap-external', 'client']))
 
     def swap(self,n,label,operation,financial=False,secret=False,lose_reply=False):
-        wallet_route = ROOT == base.W21_S09_ROOT
+        wallet_route = ROOT in (base.W21_S09_ROOT, base.GUI_S09_ROOT)
         need(not lose_reply or wallet_route and operation['op'] == 'protective_claim',
              'S09_SELECTED_CLAIM_REPLY_LOSS')
         approval = dict(approve=True) if wallet_route else {}
@@ -2194,7 +2210,7 @@ class Journey(native.Journey):
         save(ROOT/'negotiation.json', receipt)
 
     def external(self,label,n,trade,operation,secret=False):
-        if ROOT == base.W21_S09_ROOT and operation['operation'] in ('prepare_bitcoin', 'sign_bitcoin', 'submit'):
+        if ROOT in (base.W21_S09_ROOT, base.GUI_S09_ROOT) and operation['operation'] in ('prepare_bitcoin', 'sign_bitcoin', 'submit'):
             # The owner refreshes its authenticated view for native-bound
             # external work. Publish a current signed successor for that read.
             self.refresh_terminal_history()

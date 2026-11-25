@@ -1002,7 +1002,9 @@ fn initial_s09_handshake_blocks(
             .parent()
             .and_then(Path::parent)
             .ok_or(ReplayError::Evidence)?;
-        if root.as_os_str() == Path::new(cec_core::pndr_swaps_s09_binding::W21_S09_ROOT).as_os_str()
+        if [cec_core::pndr_swaps_s09_binding::W21_S09_ROOT,
+            cec_core::pndr_swaps_s09_binding::GUI_S09_ROOT]
+            .iter().any(|selected| root.as_os_str() == Path::new(selected).as_os_str())
             && engine_genesis.as_os_str() == root.join("native/engine-genesis.json").as_os_str()
         {
             // Only the stopped legacy attempt uses its retained handshake

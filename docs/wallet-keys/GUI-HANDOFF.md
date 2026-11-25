@@ -2235,7 +2235,8 @@ review.
 For the installed disposable source, render `prepare_find` disclosure before
 the user approves the exact lookup. Include the source signing identity and
 endpoint, fields, local connection metadata and fixture retention policy.
-Send the one-use handle to `approve_find` only on the deliberate action.
+Send the one-use handle to `approve_find_scoped` only on the deliberate
+action. Bind it to the workspace that displayed the disclosure.
 Render a current verified response through `publish_preview`. A signed
 absence or failed verification provides no quote.
 
@@ -2264,15 +2265,16 @@ particular principal is currently spendable. For a missing source or
 unchecked stage, display Unknown and keep the last authenticated original
 where it is still within the current view scope.
 
-For a fresh action review, use the protected owner's explicit Sync when the
-wallet's verified CEC history or private scan is behind. Read the updated
-timeline after the owner reaches the signed cut.
+For a fresh action review, call the protected owner's explicit `sync` when
+the verified CEC history or private scan is behind. Use `sync_status` and the
+updated timeline to establish the signed cut.
 
 Before Lock or close, surface known funded duties and signed deadlines.
 Clear private values and stop refresh when the wallet locks, closes or loses
-selection. On reopen query the remembered original ID before offering a
-new action. Explicit reconciliation acts on that original under the existing
-approval. Preserve Unknown until the owner has checked the actual outcome.
+selection. On reopen discover handles through `roster` and query its exact
+original before offering a new action. Explicit reconciliation acts on that
+original under the existing approval. Preserve Unknown until the owner has
+checked the actual outcome.
 [Native S09 caller contract](W21-W27-03-BACKEND.md#s09-native-swap-actions-and-originals).
 
 ## W21–W27.03 S10 local node controls

@@ -32,8 +32,8 @@ def identity(value):
     return value
 
 
-def verify_native(replay, initial_snapshots, final_snapshots, journey, selections):
-    """Join the actual four transactions, original notes, outputs and final cut.
+def verify_native(replay, initial_snapshots, final_snapshots, journey, selections, *, include_onward=True):
+    """Join the exact native effects, original notes, outputs and final cut.
 
     journey: checked_height, native_transactions [bootstrap, Fund, Claim, onward],
     original_payout (nullifier), native_escrow_commitment/consumption.
@@ -46,10 +46,11 @@ def verify_native(replay, initial_snapshots, final_snapshots, journey, selection
          and replay['signed_state_checkpoint']['signed_follow_on_height'] == cut + 1,
          'SIGNED_FINAL_CUT')
     expected = [identity(tx) for tx in journey['native_transactions']]
+    effect_count, input_count, output_count = (4, 6, 7) if include_onward else (3, 5, 6)
     records, applied = replay['monetary_records'], replay['applied_transactions']
-    need(len(expected) == len(set(expected)) == len(records) == len(applied) == 4
+    need(len(expected) == len(set(expected)) == len(records) == len(applied) == effect_count
          and {r['transaction'] for r in records} == {r['transaction'] for r in applied}
-         == set(expected) and replay['operation_count'] == 4, 'EXACT_FOUR_EFFECTS')
+         == set(expected) and replay['operation_count'] == effect_count, 'EXACT_EFFECTS')
     by_tx = {r['transaction']: r for r in records}
     ordered = [by_tx[tx] for tx in expected]
     need([(r['height'], r['index']) for r in ordered]
@@ -58,13 +59,13 @@ def verify_native(replay, initial_snapshots, final_snapshots, journey, selection
              for a in applied if a['transaction'] == r['transaction']) for r in records),
          'APPLIED_MONETARY_POSITIONS')
     need(all(amount(r['fee']) == 1 for r in records)
-         and amount(replay['staking']['funded_fee_atoms']) == 4
+         and amount(replay['staking']['funded_fee_atoms']) == effect_count
          and amount(replay['collected_fees_atomic']) == amount(replay['outstanding_fee_holdings_atomic']) == 0,
-         'FOUR_EXPLICIT_FEES')
+         'EXACT_EXPLICIT_FEES')
     nullifiers = [identity(n) for r in records for n in r['nullifiers']]
-    need(len(nullifiers) == len(set(nullifiers)) == 6
+    need(len(nullifiers) == len(set(nullifiers)) == input_count
          and set(replay['nullifiers_hex']) == set(nullifiers)
-         and amount(replay['spent_count']) == 6, 'EXACT_DISTINCT_CONSUMPTIONS')
+         and amount(replay['spent_count']) == input_count, 'EXACT_DISTINCT_CONSUMPTIONS')
     need(len(initial_snapshots) == len(final_snapshots) == 3, 'THREE_OWNER_SNAPSHOTS')
     for snapshots in (initial_snapshots, final_snapshots):
         need([s['owner'] for s in snapshots] == list(OWNER_HANDLES), 'OWNER_ORDER')
@@ -72,14 +73,15 @@ def verify_native(replay, initial_snapshots, final_snapshots, journey, selection
                   for s in snapshots}) == 1, 'SHARED_OWNER_CUT')
     need(all(s['height'] == cut and s['state_hash'] == replay['state_hash_hex']
              and s['tree_root'] == replay['root_hex'] and s['tree_size'] == replay['tree_size']
-             and s['payment_count'] == 4 and amount(s['fee_holding']) == 0
+             and s['payment_count'] == effect_count and amount(s['fee_holding']) == 0
              for s in final_snapshots), 'FINAL_REPLAY_OWNER_JOIN')
     need(all(s['payment_count'] == 0 for s in initial_snapshots)
          and initial_snapshots[1]['notes'] == [], 'BOB_ZERO_BEFORE_ANY_PAYMENT')
     initial_balances = [amount(s['balances'].get(CEC, 0)) for s in initial_snapshots]
     final_balances = [amount(s['balances'].get(CEC, 0)) for s in final_snapshots]
-    need(initial_balances == [1000, 0, 70] and final_balances == [1039, 1, 26]
-         and sum(initial_balances) == sum(final_balances) + 4 == 1070, 'SELECTED_STOCK')
+    expected_balances = [1039, 1, 26] if include_onward else [1000, 41, 26]
+    need(initial_balances == [1000, 0, 70] and final_balances == expected_balances
+         and sum(initial_balances) == sum(final_balances) + effect_count == 1070, 'SELECTED_STOCK')
     genesis = selections['genesis_inputs']
     need(genesis['bob_no_allocation_or_staking_right'] is True
          and genesis['bob'] == [] and amount(genesis['selected_initial_atoms']) == 1070
@@ -102,10 +104,10 @@ def verify_native(replay, initial_snapshots, final_snapshots, journey, selection
         need(sum(amount(n['amount']) for n in native_eligible) == amount(snapshot['balances'].get(CEC, 0))
              and all(n['spent'] is False and n['locked'] is False for n in native_eligible),
              'FINAL_BALANCE_FROM_ELIGIBLE_NOTES')
-    bootstrap, fund, claim, onward = ordered
-    need([len(r['outputs']) for r in ordered] == [2, 2, 2, 1], 'EXACT_OUTPUT_SHAPES')
+    bootstrap, fund, claim = ordered[:3]
+    need([len(r['outputs']) for r in ordered] == [2, 2, 2, 1][:effect_count], 'EXACT_OUTPUT_SHAPES')
     output_commitments = [identity(cm) for r in ordered for cm in r['outputs']]
-    need(len(output_commitments) == len(set(output_commitments)) == 7
+    need(len(output_commitments) == len(set(output_commitments)) == output_count
          and set(output_commitments) <= set(replay['commitments_hex']), 'OUTPUT_COMMITMENT_SET')
     escrow = identity(journey['native_escrow_commitment'])
     consumption = identity(journey['native_escrow_consumption'])
@@ -123,14 +125,18 @@ def verify_native(replay, initial_snapshots, final_snapshots, journey, selection
     received = output(bootstrap, 0, 'bob', 2, True)
     carol_change = output(bootstrap, 1, 'carol', 27, True)
     carol_final = output(fund, 1, 'carol', 26, False)
-    payout = output(claim, 0, 'bob', 40, True)
+    payout = output(claim, 0, 'bob', 40, include_onward)
     bob_final = output(claim, 1, 'bob', 1, False)
-    alice_received = output(onward, 0, 'alice', 39, False)
+    associations = dict(bootstrap_received=received, bootstrap_change=carol_change,
+                        carol_final=carol_final, payout=payout, bob_final=bob_final)
+    if include_onward:
+        onward = ordered[3]
+        need(onward['nullifiers'] == [payout['nullifier']], 'EXACT_ONWARD_INPUT')
+        associations['alice_received'] = output(onward, 0, 'alice', 39, False)
     carol_initial = {amount(n['amount']): n for n in genesis['carol']}
     need(bootstrap['nullifiers'] == [carol_initial[30]['nullifier']]
          and set(fund['nullifiers']) == {carol_initial[40]['nullifier'], carol_change['nullifier']}
          and set(claim['nullifiers']) == {consumption, received['nullifier']}
-         and onward['nullifiers'] == [payout['nullifier']]
          and payout['nullifier'] == journey['original_payout'], 'EXACT_ORIGINAL_INPUT_OUTPUT_CHAIN')
     boot = selections['bootstrap']
     need(boot['transaction'] == expected[0], 'BOOTSTRAP_SELECTION_TRANSACTION')
@@ -158,16 +164,16 @@ def verify_native(replay, initial_snapshots, final_snapshots, journey, selection
     need(amount(partition['issued']) == amount(genesis['genesis_issued'])
          and amount(partition['bonded']) == 4_000_000_000_000
          and amount(partition['locked']) == 45_000_000_000_000, 'UNCHANGED_GENESIS_PARTITIONS')
-    return dict(status='PASS', scope='four-effect native replay and authenticated owner joins',
+    return dict(status='PASS', scope='native signed replay and authenticated owner joins',
                 checked_height=cut, signed_successor=cut + 1, trade_id_hex=journey['trade_id_hex'],
                 native_backing=dict(native_funding_transaction_id_hex=expected[1],
                     native_escrow_commitment_hex=escrow, native_consumption_hex=consumption,
                     native_consumed_by_transaction_id_hex=expected[2]),
                 signed_checkpoint=replay['signed_state_checkpoint'],
-                monetary_records=records, applied_transactions=applied, explicit_cec_fees=4,
+                monetary_records=records, applied_transactions=applied, explicit_cec_fees=effect_count,
+                swap_cec_fees=2, bootstrap_cec_fees=1, onward_cec_fees=int(include_onward),
                 initial_balances=dict(zip(ACTORS, initial_balances)), final_balances=dict(zip(ACTORS, final_balances)),
-                output_associations=dict(bootstrap_received=received, bootstrap_change=carol_change,
-                    carol_final=carol_final, payout=payout, bob_final=bob_final, alice_received=alice_received),
+                output_associations=associations,
                 native_supply=replay['native_supply'], genesis_partition=partition,
                 issued_atomic=replay['issued_atomic'], funded_subsidy_atoms=replay['staking']['funded_subsidy_atoms'],
                 registry_digest_hex=replay['registry_digest_hex'],
@@ -243,12 +249,13 @@ def _raw_transaction(transaction):
     return witnesses
 
 
-def verify_bitcoin(core, setup, terminal_receipts, owner_observations, ceiling):
+def verify_bitcoin(core, setup, terminal_receipts, owner_observations, ceiling, *, desktop_funding=False):
     """Read-only original Fund/Claim accounting; Core lifetime belongs to caller.
 
     terminal_receipts are the existing [Fund(owner=1), Claim(owner=2)] combined
-    query/verified-delivery results. owner_observations maps bob/carol to their
-    current External Abort result, including the canonical accounting arrays.
+    query/verified-delivery results. The desktop case joins Bob's actual original
+    submit identity directly to independent canonical Core observations and uses
+    the distinct peer for the native backing. It never reopens a desktop actor.
     Core RPC monetary values must retain Decimal or decimal-string precision.
     """
     need(type(ceiling) is int and ceiling >= 1000 and setup['mocktime_used'] is False
@@ -295,20 +302,35 @@ def verify_bitcoin(core, setup, terminal_receipts, owner_observations, ceiling):
         txid = bytes.fromhex(internal)[::-1].hex()
         tx = transaction_at(txid)
         witnesses = _raw_transaction(tx)
-        charge, delivery = receipt['canonical_charge'], receipt['checked_delivery']
-        block = charge['block']
-        need(block == delivery['block'] and rpc('getblockhash', [str(block['height'])]) == tx['blockhash'] == block['hash']
-             and charge['transaction'] == delivery['transaction'] == list(bytes.fromhex(internal))
-             and charge['wtxid'] == delivery['wtxid'] and bytes(charge['wtxid'])[::-1].hex() == tx['hash']
-             and charge['paid'] == delivery['paid'] and charge['principal_vout'] == 0
-             and delivery['principal_sats'] == 1000000 and delivery['outpoint'] == txid + ':0'
-             and delivery['path'] == ('Claim' if receipt['action'] == 'Claim' else None), 'BTC_CANONICAL_RECEIPT_JOIN')
+        independent_fund = desktop_funding and receipt['action'] == 'Fund'
+        if independent_fund:
+            owner_charge = receipt['owner_confirmation']
+            block_height = amount(owner_charge['block_height'])
+            need(identity(receipt['attempt_id_hex']) == owner_charge['attempt_id_hex']
+                 and internal == owner_charge['transaction_id_hex']
+                 and identity(owner_charge['terms_digest_hex']) == bytes(
+                     owner_observations['carol']['abort_observation']['external']['terms']).hex()
+                 and amount(owner_charge['unresolved_reserved_sats']) == 0
+                 and rpc('getblockhash', [str(block_height)]) == tx['blockhash'] == owner_charge['block_hash'],
+                 'BTC_DESKTOP_EXACT_ORIGINAL_CANONICAL_OWNER_JOIN')
+            charge = delivery = None
+        else:
+            charge, delivery = receipt['canonical_charge'], receipt['checked_delivery']
+            block = charge['block']
+            need(block == delivery['block'] and rpc('getblockhash', [str(block['height'])]) == tx['blockhash'] == block['hash']
+                 and charge['transaction'] == delivery['transaction'] == list(bytes.fromhex(internal))
+                 and charge['wtxid'] == delivery['wtxid'] and bytes(charge['wtxid'])[::-1].hex() == tx['hash']
+                 and charge['paid'] == delivery['paid'] and charge['principal_vout'] == 0
+                 and delivery['principal_sats'] == 1000000 and delivery['outpoint'] == txid + ':0'
+                 and delivery['path'] == ('Claim' if receipt['action'] == 'Claim' else None), 'BTC_CANONICAL_RECEIPT_JOIN')
         inputs = [coin['txid'] + ':' + str(coin['vout']) for coin in tx['vin']]
         need(len(inputs) == len(set(inputs)) and len(witnesses) == len(inputs)
              and all(stack for stack in witnesses), 'BTC_REAL_DISTINCT_WITNESS_INPUTS')
         input_atoms = sum(sats(transaction_at(coin['txid'])['vout'][coin['vout']]['value']) for coin in tx['vin'])
         fee = input_atoms - sum(sats(v['value']) for v in tx['vout'])
-        need(fee == amount(charge['paid']) == setup['fee_satoshis'][receipt['action']] == 1000
+        recorded_fee = amount(owner_charge['paid_sats']) if independent_fund else amount(charge['paid'])
+        need(recorded_fee == fee
+             and fee == setup['fee_satoshis'][receipt['action']] == 1000
              and fee <= ceiling and fee >= tx['vsize'] * setup['policy']['minimum_sat_vbyte'], 'BTC_ACTUAL_VSIZE_FEES')
         need(len(tx['vout']) == 2 and sats(tx['vout'][0]['value']) == 1000000, 'BTC_FULL_PRINCIPAL')
         if receipt['action'] == 'Fund':
@@ -330,7 +352,9 @@ def verify_bitcoin(core, setup, terminal_receipts, owner_observations, ceiling):
             principal_vout=0, principal_satoshis=1000000, actual_fee_satoshis=fee,
             inputs=inputs, change_satoshis=sats(tx['vout'][1]['value']),
             blockhash=tx['blockhash'], confirmations=tx['confirmations'], vsize=tx['vsize'],
-            canonical_charge=charge, checked_delivery=delivery)
+            original_attempt_id=receipt['attempt_id_hex'], canonical_charge=charge, checked_delivery=delivery,
+            owner_confirmation=owner_charge if independent_fund else None,
+            proof_source='native receipt and independent canonical Bitcoin Core')
     reserve_point = originals['bob_refund_fee']
     remaining = [(bytes.fromhex(transactions['Claim']['transaction_id'])[::-1].hex(), 0, 1000000, 'carol'),
                  (bytes.fromhex(transactions['Claim']['transaction_id'])[::-1].hex(), 1, 99000, 'carol'),
@@ -350,10 +374,11 @@ def verify_bitcoin(core, setup, terminal_receipts, owner_observations, ceiling):
         need(paid > 0, 'BTC_SETUP_FEES_SEPARATE')
         setup_rows.append(dict(kind=fixture['kind'], transaction=fixture['transaction'], vout=fixture['vout'],
                                fixture_satoshis=fixture['satoshis'], actual_fee_satoshis=paid))
-    need(set(owner_observations) == {'bob', 'carol'}, 'BTC_BOTH_OWNER_OBSERVATIONS')
+    actors = ('carol',) if desktop_funding else ('bob', 'carol')
+    need(set(owner_observations) == set(actors), 'BTC_SELECTED_ACTOR_OBSERVATIONS')
     native_backing = None
     trade_id = None
-    for actor in ('bob', 'carol'):
+    for actor in actors:
         owner = owner_observations[actor]
         need(sum(amount(r['canonical_paid']) for r in owner['accounting']) == 1000
              and all(amount(r['unresolved_reserved']) == 0 for r in owner['accounting']), 'BTC_OWNER_CHARGED_ONCE')
@@ -367,8 +392,9 @@ def verify_bitcoin(core, setup, terminal_receipts, owner_observations, ceiling):
         current_trade = identity(owner['trade_id_hex'])
         need(trade_id is None or trade_id == current_trade, 'BTC_BOTH_OWNERS_TRADE')
         native_backing, trade_id = current, current_trade
-    need(owner_observations['bob']['abort_observation']['external']['terms']
-         == owner_observations['carol']['abort_observation']['external']['terms'], 'BTC_BOTH_OWNERS_PRIVATE_TERMS')
+    if not desktop_funding:
+        need(owner_observations['bob']['abort_observation']['external']['terms']
+             == owner_observations['carol']['abort_observation']['external']['terms'], 'BTC_BOTH_OWNERS_PRIVATE_TERMS')
     after_hash = rpc('getbestblockhash')
     after = rpc('getblockheader', [after_hash, 'true'])
     need(after['hash'] == after_hash and after['confirmations'] > 0
@@ -443,6 +469,28 @@ def _self_test():
         return replay, initial, final, journey, selections
 
     class AccountingTests(unittest.TestCase):
+        def test_desktop_three_effect_stock_retains_exact_eligible_payout(self):
+            replay, initial, final, journey, selections = native_fixture()
+            replay['monetary_records'].pop()
+            replay['applied_transactions'].pop()
+            replay['nullifiers_hex'].remove(h(7))
+            replay['commitments_hex'].remove(h(109))
+            replay['operation_count'] = replay['staking']['funded_fee_atoms'] = 3
+            replay['spent_count'] = 5
+            journey['native_transactions'].pop()
+            final[0]['notes'].pop()
+            final[0]['balances'][CEC] = '1000'
+            final[1]['balances'][CEC] = '41'
+            final[1]['notes'][1].update(spent=False, eligible=True)
+            for snapshot in final:
+                snapshot['payment_count'] = 3
+            report = verify_native(replay, initial, final, journey, selections, include_onward=False)
+            self.assertEqual(report['explicit_cec_fees'], 3)
+            self.assertTrue(report['output_associations']['payout']['eligible'])
+            final[1]['notes'][1]['locked'] = True
+            with self.assertRaises(RuntimeError):
+                verify_native(replay, initial, final, journey, selections, include_onward=False)
+
         def test_four_effect_stock_and_original_intake(self):
             result = verify_native(*native_fixture())
             self.assertEqual(result['final_balances'], dict(alice=1039, bob=1, carol=26))

@@ -1,6 +1,6 @@
 //! Exact fresh S09 offer/bootstrap owner selection. The buyer is independent of
 //! all four validator beneficiaries; this binding never supplies effect authority.
-pub use crate::pndr_s28_grant::{SWAPS_S09_ROOTS as ROOTS, W21_S09_ROOT};
+pub use crate::pndr_s28_grant::{GUI_S09_ROOT, SWAPS_S09_ROOTS as ROOTS, W21_S09_ROOT};
 use crate::{Error, Result, pndr_p6_binding};
 pub use pndr_p6_binding::{Binding, Owner, Worker};
 use serde_json::Value;
@@ -15,6 +15,20 @@ pub fn is_fixture_root(root: &Path) -> bool {
     ROOTS
         .iter()
         .any(|selected| root.as_os_str() == Path::new(selected).as_os_str())
+}
+/// The two selected protected-native wallet fixtures. Each native admission
+/// still authenticates the signed owner binding and the exact selected account.
+pub fn native_wallet_owner_root(directory: &Path) -> Option<&'static str> {
+    [W21_S09_ROOT, GUI_S09_ROOT].into_iter().find(|root| {
+        ["p", "q", "r"].into_iter().any(|role| {
+            directory.as_os_str()
+                == Path::new(root)
+                    .join("w")
+                    .join(role)
+                    .join("account")
+                    .as_os_str()
+        })
+    })
 }
 pub fn validator_keys(value: &Value) -> Result<[[u8; 32]; 4]> {
     let values = value["validator_keys_hex"]
@@ -97,6 +111,19 @@ mod tests {
         assert_eq!(verify(&value).unwrap().workers.len(), 8);
         let wallet_route = selected(W21_S09_ROOT);
         assert_eq!(verify(&wallet_route).unwrap().workers.len(), 8);
+        let desktop = selected(GUI_S09_ROOT);
+        assert_eq!(
+            verify(&desktop).unwrap().owners[1].owner_root,
+            Path::new(GUI_S09_ROOT).join("w/q/account")
+        );
+        assert_eq!(
+            native_wallet_owner_root(&Path::new(GUI_S09_ROOT).join("w/q/account")),
+            Some(GUI_S09_ROOT)
+        );
+        assert_eq!(
+            native_wallet_owner_root(&Path::new(GUI_S09_ROOT).join("w/q/./account")),
+            None
+        );
         let mut crossed = wallet_route;
         crossed["owners"][1]["endpoint_root"] = json!(format!("{RUN_ROOT}/q"));
         assert!(verify(&crossed).is_err());
@@ -108,6 +135,7 @@ mod tests {
             RUN_ROOT.replace("/r1", "/r2"),
             W21_S09_ROOT.replace("/s09-v1", "/s09-v2"),
             format!("{W21_S09_ROOT}/."),
+            GUI_S09_ROOT.replace("/r1", "/r2"),
             crate::pndr_swaps_s07_binding::RUN_ROOT.into(),
             crate::pndr_swaps_s08_binding::RUN_ROOT.into(),
         ] {

@@ -224,6 +224,76 @@ impl WalletStore {
         }
         Ok(json!({"offers":result}))
     }
+
+    /// Return stable handles from the audited protected offer store.
+    pub(crate) fn swap_offer_roster(
+        &mut self,
+        native: &NativeContext,
+        role: Role,
+        external: &cec_swap_core::nam_terms::External,
+    ) -> Result<Vec<crate::native_swap_timeline::SwapOfferHandle>> {
+        self.check_offer_context(native)?;
+        self.audit_swap_offers()?;
+        let rows = self.offer_rows(AD)?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let identity = self.offer_key(native)?.identity;
+        let mut result = Vec::new();
+        for (k, raw) in rows {
+            let ad: SignedAdvertisement = decode(&raw)?;
+            let offer = ad.advertisement.offer_id;
+            if k != key(AD, &offer) {
+                return Err(WalletError::History);
+            }
+            let own_role = if ad.advertisement.issuer == identity {
+                ad.advertisement.issuer_role
+            } else {
+                match ad.advertisement.issuer_role {
+                    Role::NativeContributor => Role::ExternalContributor,
+                    Role::ExternalContributor => Role::NativeContributor,
+                }
+            };
+            let market = matches!(
+                (&ad.advertisement.external, external),
+                (PublicExternal::Bitcoin { genesis, .. },
+                 cec_swap_core::nam_terms::External::Bitcoin { genesis: selected, .. })
+                    if genesis == selected
+            );
+            if &ad.advertisement.context != native || !market || own_role != role {
+                continue;
+            }
+            let selected = self.optional::<Selection>(&key(SELECTED, &offer))?;
+            let terms = selected.as_ref().map(|row| row.origin.terms);
+            let (agreement_complete, approval) = if selected.is_some() {
+                // The existing offer projection independently authenticates
+                // the completed association before saying it was approved.
+                let status = self.offer_status_one(offer, true)?;
+                let review: crate::swap_presentation::Review =
+                    serde_json::from_value(status["review"].clone())
+                        .map_err(|_| WalletError::Artifact)?;
+                let private = review.private.as_ref().ok_or(WalletError::History)?;
+                if Some(private.terms) != terms || private.role != role {
+                    return Err(WalletError::History);
+                }
+                if &private.external != external {
+                    continue;
+                }
+                (review.state == "AGREED", review.approval)
+            } else {
+                (false, None)
+            };
+            result.push(crate::native_swap_timeline::SwapOfferHandle {
+                offer,
+                advertisement: bad(ad.digest())?,
+                terms,
+                agreement_complete,
+                approval,
+            });
+        }
+        Ok(result)
+    }
+
     fn offer_status_one(&mut self, id: Id, include_review: bool) -> Result<Value> {
         let ad: SignedAdvertisement = self.required(&key(AD, &id))?;
         bad(ad.verify())?;

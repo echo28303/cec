@@ -5,6 +5,87 @@ use cec_swap_btc::nam::BitcoinStatus;
 use cec_swap_core::nam_terms::{Fees, NativeContext, Role};
 use serde::{Deserialize, Serialize};
 
+/// Private, selected owner handles for reconnect. The journal stays native.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwapOfferHandle {
+    pub offer: Id,
+    pub advertisement: Id,
+    pub terms: Option<Id>,
+    pub agreement_complete: bool,
+    pub approval: Option<Id>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwapTradeHandle {
+    pub trade: Id,
+    pub approval: Id,
+    pub offer: Option<Id>,
+    pub terms: Id,
+}
+
+/// Transport history for a retained native request, independent of owner or
+/// chain effects. An observed reply can itself be a refusal.
+#[derive(Clone, Copy, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SwapOriginalTransport {
+    Undispatched,
+    DispatchUncertain,
+    AttemptedUnknown,
+    ReplyObserved {
+        status: crate::runtime_ipc::ResponseStatus,
+    },
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SwapOriginalScope {
+    Approval { approval: Id },
+    Trade { trade: Id },
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct SwapOriginalHandle {
+    pub command: [u8; 16],
+    pub request_sha256: Id,
+    pub action: CecSwapAction,
+    pub scope: SwapOriginalScope,
+    pub transport: SwapOriginalTransport,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnerSwapRoster {
+    pub native: NativeContext,
+    pub role: Role,
+    pub offers: Vec<SwapOfferHandle>,
+    pub offers_complete: bool,
+    pub trades: Vec<SwapTradeHandle>,
+}
+
+impl OwnerSwapRoster {
+    pub(crate) fn valid(&self) -> bool {
+        self.offers.len() <= 64
+            && self.trades.len() <= 64
+            && self.offers.windows(2).all(|rows| rows[0].offer < rows[1].offer)
+            && self.trades.windows(2).all(|rows| rows[0].trade < rows[1].trade)
+            && self.offers.iter().all(|row| {
+                row.offer != [0; 32]
+                    && row.advertisement != [0; 32]
+                    && row.terms.is_none_or(|terms| terms != [0; 32])
+                    && (!row.agreement_complete || row.terms.is_some())
+                    && row.approval.is_none_or(|approval| {
+                        row.agreement_complete && approval != [0; 32]
+                    })
+            })
+            && self.trades.iter().all(|row| {
+                ![row.trade, row.approval, row.terms].contains(&[0; 32])
+                    && row.offer.is_none_or(|offer| offer != [0; 32])
+            })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SwapTimeline {
@@ -236,6 +317,20 @@ impl SwapTimeline {
                     status.terms == self.terms
                         && status.genesis == self.bitcoin_genesis
                         && status.attempts.len() <= 32
+                        && status.claim.as_ref().is_none_or(|claim| {
+                            status.retained_public_claim_transaction == Some(claim.transaction)
+                                && claim.paid > 0
+                                && u128::from(claim.paid) <= self.fees.external_claim.ceiling
+                                && claim.principal_vout == 0
+                                && status.funding.as_ref().is_some_and(|funding| {
+                                    funding.block.height <= claim.block.height
+                                })
+                                && status.tip.as_ref().is_some_and(|tip| {
+                                    tip.tip.height.checked_sub(claim.block.height).is_some_and(|age| {
+                                        age.saturating_add(1) >= tip.required_confirmations
+                                    })
+                                })
+                        })
                         && status.attempts.iter().all(|attempt| {
                             (!attempt.dispatch_attempted || attempt.transaction.is_some())
                                 && (!attempt.observed_in_mempool

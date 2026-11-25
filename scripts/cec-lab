@@ -4027,6 +4027,7 @@ def swaps_s09_run_path(path):
     return str(path) in (
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S09-P2/r1/native",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/w21-swap/s09-v1/native",
+        "/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s09/r1/native",
     )
 
 def swaps_s07_run_path(path):

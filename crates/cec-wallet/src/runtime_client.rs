@@ -3054,6 +3054,7 @@ impl RuntimeClient {
                     | crate::pndr_api::Command::PassiveActivity { .. },
             } | TypedRuntimeCommand::OrdinaryBalances
                 | TypedRuntimeCommand::Swap { operation: crate::swap_owner::Command::Timeline { .. }
+                    | crate::swap_owner::Command::Roster
                     | crate::swap_owner::Command::NativeOriginal { .. }
                     | crate::swap_owner::Command::ReviewNativeAction { .. } }
                 | TypedRuntimeCommand::Assets { .. }
@@ -3185,6 +3186,7 @@ impl RuntimeClient {
                     | crate::pndr_api::Command::PassiveActivity { .. },
             } | TypedRuntimeCommand::OrdinaryBalances
                 | TypedRuntimeCommand::Swap { operation: crate::swap_owner::Command::Timeline { .. }
+                    | crate::swap_owner::Command::Roster
                     | crate::swap_owner::Command::NativeOriginal { .. }
                     | crate::swap_owner::Command::ReviewNativeAction { .. } }
                 | TypedRuntimeCommand::Assets { .. }
@@ -4913,6 +4915,108 @@ impl RuntimeClient {
         Ok(response)
     }
 
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn swap_roster(&self) -> Result<crate::native_swap_timeline::OwnerSwapRoster> {
+        self.managed_identity()?;
+        let response = self.call_runtime(TypedRuntimeCommand::Swap {
+            operation: crate::swap_owner::Command::Roster,
+        })?;
+        direct_disclosure_status(&response)?;
+        let roster: crate::native_swap_timeline::OwnerSwapRoster =
+            serde_json::from_value(response.swap.ok_or(ClientError::Context)?)
+                .map_err(|_| ClientError::Context)?;
+        if response.command_id.is_some() || !roster.valid() {
+            return Err(ClientError::Context);
+        }
+        Ok(roster)
+    }
+
+    /// One page of authenticated client originals, including originals that
+    /// were durably retained before their first possible owner dispatch.
+    #[cfg(all(
+        target_os = "linux",
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-send-candidate"
+    ))]
+    pub(crate) fn swap_original_roster(
+        &self,
+        after: Option<&str>,
+    ) -> Result<(Vec<crate::native_swap_timeline::SwapOriginalHandle>, Option<String>)> {
+        use crate::native_swap_timeline::{
+            CecSwapAction, SwapOriginalHandle, SwapOriginalScope, SwapOriginalTransport,
+        };
+        use crate::swap_owner::Command as Swap;
+
+        let (ids, next) = self.retained_request_page(after, 128)?;
+        let mut originals = Vec::new();
+        let decode_id = |hex: &str| cec_api::id(hex).map_err(|_| ClientError::Context);
+        for id in ids {
+            let retained = self.load(&id)?;
+            let TypedRuntimeCommand::Swap { operation } = retained.command() else {
+                continue;
+            };
+            let (command, action, scope) = match operation {
+                Swap::Fund {
+                    command_id,
+                    approval_id_hex,
+                    ..
+                } => (
+                    command_id,
+                    CecSwapAction::Fund,
+                    SwapOriginalScope::Approval {
+                        approval: decode_id(approval_id_hex)?,
+                    },
+                ),
+                Swap::ProtectiveClaim {
+                    command_id,
+                    trade_id_hex,
+                    ..
+                }
+                | Swap::Refund {
+                    command_id,
+                    trade_id_hex,
+                    ..
+                } => (
+                    command_id,
+                    if matches!(operation, Swap::ProtectiveClaim { .. }) {
+                        CecSwapAction::Claim
+                    } else {
+                        CecSwapAction::Refund
+                    },
+                    SwapOriginalScope::Trade {
+                        trade: decode_id(trade_id_hex)?,
+                    },
+                ),
+                _ => continue,
+            };
+            if command != &id {
+                return Err(ClientError::Context);
+            }
+            let command = hex::decode(command)
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or(ClientError::Context)?;
+            let transport = match self.read_recorded_response(&retained) {
+                Ok(None) => SwapOriginalTransport::Undispatched,
+                Ok(Some(reply)) if reply.status == ResponseStatus::Unknown => {
+                    SwapOriginalTransport::AttemptedUnknown
+                }
+                Ok(Some(reply)) => SwapOriginalTransport::ReplyObserved { status: reply.status },
+                Err(ClientError::UnknownQueryOriginal) => SwapOriginalTransport::DispatchUncertain,
+                Err(error) => return Err(error),
+            };
+            originals.push(SwapOriginalHandle {
+                command,
+                request_sha256: decode_id(retained.request_sha256_hex())?,
+                action,
+                scope,
+                transport,
+            });
+        }
+        self.check_live()?;
+        Ok((originals, next))
+    }
+
     /// Read exact retained swap facts through the selected protected host.
     #[cfg(feature = "pndr-send-candidate")]
     pub fn swap_timeline(
@@ -5321,15 +5425,37 @@ impl RuntimeClient {
         after: Option<&str>,
         limit: u16,
     ) -> Result<(Vec<RetainedCommand>, Option<String>)> {
-        use crate::pndr_api::{Command, FIXED_REQUEST_PAGE_LIMIT, hex_id};
-        self.managed_identity()?;
-        private_directory(&self.state)?;
-        if !after.is_none_or(|after| hex_id(after, 32))
-            || !(1..=FIXED_REQUEST_PAGE_LIMIT).contains(&limit)
-        {
+        use crate::pndr_api::{Command, FIXED_REQUEST_PAGE_LIMIT};
+        if !(1..=FIXED_REQUEST_PAGE_LIMIT).contains(&limit) {
             return Err(ClientError::Invalid);
         }
-        let limit = usize::from(limit);
+        let (ids, next) = self.retained_request_page(after, usize::from(limit))?;
+        let mut originals = Vec::new();
+        for id in ids {
+            let retained = self.load(&id)?;
+            if matches!(retained.command(), TypedRuntimeCommand::ContactPayment {
+                operation: Command::CreateFixedRequest { command_id, .. },
+            } if command_id == &id)
+            {
+                originals.push(retained);
+            }
+        }
+        self.check_live()?;
+        Ok((originals, next))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    fn retained_request_page(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<(std::collections::BTreeSet<String>, Option<String>)> {
+        use crate::pndr_api::hex_id;
+        self.managed_identity()?;
+        private_directory(&self.state)?;
+        if !after.is_none_or(|after| hex_id(after, 32)) {
+            return Err(ClientError::Invalid);
+        }
         let mut ids = std::collections::BTreeSet::new();
         let mut more = false;
         for entry in fs::read_dir(&self.state).map_err(|_| ClientError::Io)? {
@@ -5346,18 +5472,7 @@ impl RuntimeClient {
             }
         }
         let next = ids.last().filter(|_| more).cloned();
-        let mut originals = Vec::new();
-        for id in ids {
-            let retained = self.load(&id)?;
-            if matches!(retained.command(), TypedRuntimeCommand::ContactPayment {
-                operation: Command::CreateFixedRequest { command_id, .. },
-            } if command_id == &id)
-            {
-                originals.push(retained);
-            }
-        }
-        self.check_live()?;
-        Ok((originals, next))
+        Ok((ids, next))
     }
 
     #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]

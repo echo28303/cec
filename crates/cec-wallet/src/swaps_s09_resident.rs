@@ -181,7 +181,7 @@ impl W21ResidentSwap {
             role,
             pay_atoms,
         };
-        if role == Role::NativeContributor {
+        if signed.advertisement.issuer != own {
             ck(
                 self.quote.preview_direct(
                     wallet,
@@ -214,7 +214,12 @@ impl W21ResidentSwap {
 
 impl Run {
     pub(super) fn is_w21_swap_fixture(&self) -> bool {
-        self.root == Path::new(cec_core::pndr_swaps_s09_binding::W21_S09_ROOT)
+        [
+            cec_core::pndr_swaps_s09_binding::W21_S09_ROOT,
+            cec_core::pndr_swaps_s09_binding::GUI_S09_ROOT,
+        ]
+        .iter()
+        .any(|root| self.root.as_os_str() == Path::new(root).as_os_str())
             && self.swaps_s09_journey()
     }
 
@@ -332,6 +337,12 @@ impl Run {
         })
     }
 
+    fn is_gui_swap_fixture(&self) -> bool {
+        self.root.as_os_str()
+            == Path::new(cec_core::pndr_swaps_s09_binding::GUI_S09_ROOT).as_os_str()
+            && self.swaps_s09_journey()
+    }
+
     fn w21_enroll_external_accounts(&self) -> Check {
         need(
             self.is_w21_swap_fixture(),
@@ -344,12 +355,25 @@ impl Run {
         let bitcoin = ExternalChain::bitcoin_regtest();
         // S07 enrolls an independent key pair. This inert local identity only
         // fills the EVM custody slot and does not select a network service.
+        let (genesis, escrow_code_hash) = if self.is_gui_swap_fixture() {
+            // The independently replayed S07 diagnostic-10 setup-only identity
+            // selected by S08's local ETH fixed quote. This selects no RPC.
+            (
+                hash("c1767e17811d88d7b2e9174dd188d46f9e0e67c390ec5c9fe38a05e65c805391")?,
+                hash("f8031e007df6580a0bae2a04626349f52d41a1b2ded95b428cb4b6bfae1cd07d")?,
+            )
+        } else {
+            (
+                Sha256::digest(b"CEC-W21-S09-inactive-EVM-fixture").into(),
+                cec_swap_base::code_hash(&[0x60, 0, 0x60, 0, 0xfd]),
+            )
+        };
         let evm = ExternalChain::EvmLocal {
             identity: cec_swap_base::native_eth::Identity {
                 chain: cec_swap_base::native_eth::LOCAL_CHAIN,
-                genesis: Sha256::digest(b"CEC-W21-S09-inactive-EVM-fixture").into(),
+                genesis,
                 escrow: [0x82; 20],
-                escrow_code_hash: cec_swap_base::code_hash(&[0x60, 0, 0x60, 0, 0xfd]),
+                escrow_code_hash,
                 local_fixture: true,
             },
         };
@@ -415,7 +439,21 @@ impl Run {
                 quote_context.selected_bitcoin_public_key(&wallet, &network, &account),
                 "W21_S09_SELECTED_BITCOIN_PUBLIC_KEY",
             )?;
-            actors.insert(name.into(), json!({"pubkey":public_key.to_string()}));
+            let mut actor = json!({"pubkey":public_key.to_string()});
+            if self.is_gui_swap_fixture() {
+                let account = ck(
+                    wallet.external_swap_accounts(&session, &network, &account, credential(&pass)),
+                    "GUI_S09_PUBLIC_EXTERNAL_ACCOUNTS",
+                )?
+                .ok_or("GUI_S09_EXTERNAL_ACCOUNT_MISSING")?;
+                let crate::native_session::ExternalAddress::Evm { address } = account.evm.address
+                else {
+                    return Err("GUI_S09_EVM_ADDRESS".into());
+                };
+                actor["owner"] = json!(account.owner);
+                actor["evm_address"] = json!(address);
+            }
+            actors.insert(name.into(), actor);
             ck(wallet.close(), "W21_S09_STOPPED_READBACK_CLOSE")?;
         }
         need(
@@ -426,6 +464,91 @@ impl Run {
             &self.root.join("s09-external-accounts.json"),
             &json!({
                 "schema":"cec-wallet-w21-s09-selected-bitcoin-accounts-v1", "actors":actors,
+            }),
+        )
+    }
+
+    /// Publish immutable, owner-only launch inputs. No factor, signing material,
+    /// user approval, managed writer, or quote result crosses this boundary.
+    fn gui_s09_desktop_inputs(&self, target: u64) -> Check {
+        need(self.is_gui_swap_fixture(), "GUI_S09_EXACT_INPUTS_SCOPE")?;
+        let directory = self.root.join("desktop");
+        let public = read(
+            &self.root.join("public-offers/market-ad.json"),
+            cec_swap_core::nam_offer::MAX_PUBLIC_ENVELOPE,
+        )?;
+        let advertisement = ck(SignedAdvertisement::from_json(&public), "GUI_S09_SIGNED_AD")?;
+        let acceptance = self.root.join("w21-s09-accepted-quote.json");
+        let value: Value = ck(
+            serde_json::from_slice(&read(&acceptance, 131072)?),
+            "GUI_S09_ACCEPTANCE_RECORD",
+        )?;
+        need(
+            value["schema"] == "cec-wallet-w21-s09-accepted-quote-v1",
+            "GUI_S09_ACCEPTANCE_SCHEMA",
+        )?;
+        let bytes = ck(
+            cec_api::decode(
+                value["acceptance_b64"]
+                    .as_str()
+                    .ok_or("GUI_S09_ACCEPTANCE")?,
+                cec_swap_core::nam_offer::MAX_PRIVATE_ENVELOPE,
+            ),
+            "GUI_S09_ACCEPTANCE_BYTES",
+        )?;
+        let acceptance = ck(Acceptance::from_json(&bytes), "GUI_S09_ACCEPTANCE")?;
+        let selected = self
+            .w21_swap_selection(1)?
+            .ok_or("GUI_S09_TRADE_SELECTION")?;
+        let terms = &selected.terms;
+        need(
+            acceptance.proposal.ad == advertisement
+                && acceptance.agreement.offer.terms == *terms
+                && terms.native_identity == advertisement.advertisement.issuer,
+            "GUI_S09_EXPECTED_TERMS_AND_PEER",
+        )?;
+        let ad = directory.join("btc-external-advertisement.json");
+        let acceptance = directory.join("btc-external-acceptance.json");
+        let terms_path = directory.join("btc-external-terms.json");
+        ck(setup::write_new(&ad, &public), "GUI_S09_AD_PIN")?;
+        ck(
+            setup::write_new(&acceptance, &bytes),
+            "GUI_S09_ACCEPTANCE_PIN",
+        )?;
+        save(&terms_path, terms)?;
+
+        let mut runtime = self.config(1, target, false)?;
+        runtime["history_target"] = Value::Null;
+        let runtime_path = directory.join("runtime.json");
+        save(&runtime_path, &runtime)?;
+        let m = meta(&self.root, 1)?;
+        let id: Id = ck(serde_json::from_value(m["id"].clone()), "GUI_S09_VAULT_ID")?;
+        let backend: Id = ck(
+            serde_json::from_value(m["backend_id"].clone()),
+            "GUI_S09_BACKEND_ID",
+        )?;
+        let opening = directory.join("opening.json");
+        save(
+            &opening,
+            &json!({
+                "vault_id_hex": hex::encode(id), "backend_id_hex": hex::encode(backend),
+                "setup_command_id_hex": hex::encode(self.request(1).command_id),
+                "password_slot_hex": hex::encode(SLOT),
+            }),
+        )?;
+        save(
+            &directory.join("native-selection.json"),
+            &json!({
+                "authorization": pin(&self.native.join("pndr-local-authorization.json"))?,
+                "runtime": pin(&runtime_path)?, "opening": pin(&opening)?,
+                "bitcoin_policy": selected.pin,
+                "btc_route": {
+                    "id":"btc_external", "terms":pin(&terms_path)?, "advertisement":pin(&ad)?,
+                    "acceptance":pin(&acceptance)?, "cancellation":Value::Null,
+                    "own_identity_hex":hex::encode(terms.external_identity),
+                    "advertisement_digest_hex":hex::encode(ck(advertisement.digest(), "GUI_S09_AD_DIGEST")?),
+                    "eth_policy":Value::Null,
+                },
             }),
         )
     }
@@ -1032,6 +1155,12 @@ impl Run {
             "S09_RESIDENT_EXACT_SCOPE",
         )?;
         need(
+            !(self.is_gui_swap_fixture()
+                && n == 1
+                && self.root.join("desktop/selection.json").exists()),
+            "GUI_S09_DESKTOP_IS_SOLE_BOB_CONSUMER",
+        )?;
+        need(
             !(self.swaps_s18_journey()
                 && n == 1
                 && self.root.join("original-owner-offline.json").exists()),
@@ -1596,6 +1725,60 @@ impl Run {
             } => actions.preview_claim(hash(&trade_id_hex)?, fee),
             Swap::Refund {
                 trade_id_hex, fee, ..
+            } if self.is_gui_swap_fixture()
+                && n == 2
+                && label == "gui-peer-premature-native-refund" =>
+            {
+                need(
+                    request.approve == Some(false) && fee == 1,
+                    "GUI_S09_PREVIEW_ONLY_REFUND",
+                );
+                let trade = hash(&trade_id_hex)?;
+                let before = ck(actions.timeline(trade), "GUI_S09_FUNDED_REFUND_TIMELINE")?;
+                let refund_time = before.deadlines.cec_refund_at;
+                let now = before
+                    .cec
+                    .cut
+                    .consensus_seconds
+                    .ok_or("GUI_S09_REFUND_SIGNED_CLOCK")?;
+                need(
+                    before.role == Role::NativeContributor
+                        && before.cec.originals.iter().any(|row| {
+                            row.action == crate::native_swap_timeline::CecSwapAction::Fund
+                                && row.inclusion.as_ref().is_some_and(|cut| cut.successor.is_some())
+                        })
+                        && before.cec.resolution_transaction.is_none()
+                        && !before.cec.action_guarded
+                        && before.cec.refund_time_reached == Some(false)
+                        && now < refund_time,
+                    "GUI_S09_FUNDED_SAME_ROLE_REFUND_BEFORE_SIGNED_MATURITY",
+                )?;
+                need(
+                    matches!(
+                        actions.preview_refund(trade, fee),
+                        Err(crate::native_session::NativeSwapActionError::Client(
+                            crate::runtime_client::ClientError::RuntimeRefused
+                        ))
+                    ),
+                    "GUI_S09_PREMATURE_REFUND_NEEDS_ACTUAL_OWNER_REFUSAL",
+                )?;
+                let after = ck(actions.timeline(trade), "GUI_S09_REFUND_UNCHANGED_TIMELINE")?;
+                need(
+                    ck(
+                        serde_json::to_vec(&before.cec.originals),
+                        "GUI_S09_REFUND_ORIGINALS",
+                    )? == ck(
+                        serde_json::to_vec(&after.cec.originals),
+                        "GUI_S09_REFUND_ORIGINALS",
+                    )? && after.cec.resolution_transaction.is_none(),
+                    "GUI_S09_REFUND_PREVIEW_HAS_NO_NEW_ORIGINAL_OR_EFFECT",
+                )?;
+                return Ok(json!({"status":"PASS", "trade_id_hex":trade_id_hex,
+                    "verified_height":before.cec.cut.height, "consensus_seconds":now,
+                    "refund_at":refund_time, "fee":fee, "retained":false, "dispatched":false}));
+            }
+            Swap::Refund {
+                trade_id_hex, fee, ..
             } => actions.preview_refund(hash(&trade_id_hex)?, fee),
             other => actions.preview_fixture_owner_command(other),
         }
@@ -2070,6 +2253,7 @@ impl Run {
 
 pub(super) fn dispatch(run: &Run, phase: &str, target: u64) -> Check {
     match phase {
+        "gui-desktop-inputs" => run.gui_s09_desktop_inputs(target),
         "external-enrollment" if run.is_w21_swap_fixture() => run.w21_enroll_external_accounts(),
         "service-bootstrap" => run.s09_service_bootstrap(),
         "retain-services" => run.s09_retain_services(),

@@ -106,6 +106,48 @@ fn history_observation_deadline(parent: Option<Instant>, now: Instant) -> Result
     Ok(deadline)
 }
 
+fn owner_history_deadline_at(
+    parent: Option<Instant>,
+    managed_gui_swap: bool,
+    now: Instant,
+) -> Result<Instant> {
+    if !managed_gui_swap {
+        return history_observation_deadline(parent, now);
+    }
+    let service_end = parent.ok_or(WalletError::RecoveryGuarded)?;
+    let turn_end = history_observation_deadline(None, now)?;
+    history_observation_deadline(Some(service_end.min(turn_end)), now)
+}
+
+#[cfg(test)]
+#[test]
+fn gui_swap_history_turn_respects_separate_resident_expiry() {
+    let start = Instant::now();
+    let startup_end = start + Duration::from_secs(600);
+    let resident_end = start + Duration::from_secs(3600);
+    let after_startup = startup_end + Duration::from_secs(30);
+    assert_eq!(
+        owner_history_deadline_at(Some(resident_end), true, after_startup).unwrap(),
+        after_startup + Duration::from_secs(120)
+    );
+    assert_eq!(
+        owner_history_deadline_at(
+            Some(resident_end),
+            true,
+            resident_end - Duration::from_secs(10),
+        )
+        .unwrap(),
+        resident_end
+    );
+    assert!(owner_history_deadline_at(Some(resident_end), true, resident_end).is_err());
+    assert!(owner_history_deadline_at(None, true, after_startup).is_err());
+    assert!(owner_history_deadline_at(Some(startup_end), false, after_startup).is_err());
+    assert_eq!(
+        owner_history_deadline_at(Some(resident_end), false, after_startup).unwrap(),
+        resident_end
+    );
+}
+
 fn checked_proof_deadline(
     deadline: Instant,
     parent: Option<Instant>,
@@ -330,6 +372,7 @@ pub(crate) struct PndrOwnerBackendConfig {
     pub(crate) history_target: Option<u64>,
     /// Original caller allowance; history turns must not reset it to 120s.
     pub(crate) observation_deadline: Option<Instant>,
+    pub(crate) managed_gui_swap: bool,
     pub(crate) requests: Option<RequestRuntime>,
 }
 #[derive(Serialize, Deserialize)]
@@ -3388,6 +3431,14 @@ impl PndrOwnerBackend {
             .as_ref()
             .is_none_or(|pending| pending.phase == Phase::Deferred)
     }
+
+    pub(super) fn owner_history_deadline(&self) -> Result<Instant> {
+        owner_history_deadline_at(
+            self.config.observation_deadline,
+            self.config.managed_gui_swap,
+            Instant::now(),
+        )
+    }
     fn queue_discovery(&mut self) {
         if self.discovery_counts.is_none() {
             self.discovery_counts = Some((0, 0));
@@ -4328,7 +4379,7 @@ impl PndrOwnerBackend {
                     return Ok(RuntimeResponse::refused(ResponseCode::TransportBusy));
                 }
                 let deadline =
-                    history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+                    self.owner_history_deadline()?;
                 self.services.advance_w16_w20_s05_history(
                     &mut self.wallet,
                     &mut self.view,
@@ -4352,7 +4403,7 @@ impl PndrOwnerBackend {
                     return Ok(RuntimeResponse::refused(ResponseCode::TransportBusy));
                 }
                 let deadline =
-                    history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+                    self.owner_history_deadline()?;
                 self.services.advance_gui_receive_history(
                     &mut self.wallet,
                     &mut self.view,
@@ -4371,7 +4422,7 @@ impl PndrOwnerBackend {
                     return Ok(RuntimeResponse::refused(ResponseCode::TransportBusy));
                 }
                 let deadline =
-                    history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+                    self.owner_history_deadline()?;
                 self.services.advance_w16_w20_local_history(
                     &mut self.wallet,
                     &mut self.view,
@@ -4380,6 +4431,9 @@ impl PndrOwnerBackend {
                 Ok(RuntimeResponse::new(ResponseStatus::Accepted))
             }
             TypedRuntimeCommand::Sync => {
+                if self.config.managed_gui_swap {
+                    self.owner_history_deadline()?;
+                }
                 self.queue_discovery();
                 if self.recovered_observation {
                     self.request_discover_requested = false;
@@ -5175,7 +5229,7 @@ impl PndrOwnerBackend {
                             let ReleaseTarget::Local { selection, timeout, .. } = &self.config.release else {
                                 return Err(WalletError::Network);
                             };
-                            let deadline = history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+                            let deadline = self.owner_history_deadline()?;
                             self.services.recover_w16_w20_s06_reserve(
                                 &mut self.wallet, &mut self.view, &operation, selection, *timeout, deadline,
                             )?;
@@ -5996,7 +6050,7 @@ impl PndrOwnerBackend {
             // and earlier operations may have consumed the signed clock lag.
             // This reuses the original parent and never renews signed terms.
             let deadline =
-                history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+                self.owner_history_deadline()?;
             self.services
                 .refresh_swaps_history(&mut self.wallet, &mut self.view, deadline)?;
         }
@@ -6750,7 +6804,7 @@ impl PndrOwnerBackend {
             return Err(WalletError::RecoveryGuarded);
         }
         let deadline =
-            history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+            self.owner_history_deadline()?;
         self.services
             .refresh_swaps_history(&mut self.wallet, &mut self.view, deadline)?;
         if !self.reconcile_monitor_original(&row)? {
@@ -6817,7 +6871,7 @@ impl PndrOwnerBackend {
             return Err(WalletError::RecoveryGuarded);
         }
         let deadline =
-            history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+            self.owner_history_deadline()?;
         proof_stage("RECOVERY_CHECK_HISTORY", || {
             self.services
                 .refresh_swaps_history(&mut self.wallet, &mut self.view, deadline)
@@ -6982,7 +7036,7 @@ impl PndrOwnerBackend {
             return Err(WalletError::RecoveryGuarded);
         }
         let deadline =
-            history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+            self.owner_history_deadline()?;
         self.services
             .refresh_swaps_history(&mut self.wallet, &mut self.view, deadline)?;
         let existing = self.reconcile_monitor_original(&row)?;
@@ -7377,7 +7431,7 @@ impl PndrOwnerBackend {
     ) -> Result<()> {
         use crate::swap_monitor::Observation;
         let deadline =
-            history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+            self.owner_history_deadline()?;
         self.services
             .refresh_swaps_history(&mut self.wallet, &mut self.view, deadline)?;
         row.last_verified_height = Some(self.view.height());
@@ -7409,7 +7463,7 @@ impl PndrOwnerBackend {
         // External discovery can take time. Reconcile current native winners
         // and the original command again immediately before durable issuance.
         let deadline =
-            history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+            self.owner_history_deadline()?;
         self.services
             .refresh_swaps_history(&mut self.wallet, &mut self.view, deadline)?;
         row.last_verified_height = Some(self.view.height());
@@ -7702,6 +7756,27 @@ impl PndrOwnerBackend {
         let trade = self.wallet.store.swap_trade(&swap.trade)?;
         let context = crate::swap_owner::native_context(&self.view)?;
         trade.restore(&context, self.wallet.nam_owner()?.bytes())?;
+        #[cfg(all(
+            feature = "wallet-accounts-candidate",
+            feature = "pndr-local-network-candidate",
+            target_os = "linux"
+        ))]
+        {
+            use cec_swap_core::nam_terms::SignedTerms;
+
+            let selected = self
+                .selected_bitcoin
+                .as_ref()
+                .ok_or(WalletError::RecoveryGuarded)?;
+            let (role, external) = selected.roster_scope()?;
+            let terms = SignedTerms::from_canonical(
+                &cec_api::decode(&trade.agreement, 32768).map_err(|_| WalletError::History)?,
+            )
+            .map_err(|_| WalletError::History)?;
+            if trade.role != role || terms.offer.terms.external != external {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
         let trade_id_hex = hex::encode(trade.id);
         let exact = match swap.branch {
             1 => Swap::Fund {
@@ -7757,6 +7832,89 @@ impl PndrOwnerBackend {
         response.command_id = Some(command_id);
         response.swap = Some(serde_json::to_value(observation).map_err(|_| WalletError::Artifact)?);
         Ok(response)
+    }
+
+    fn read_native_swap_roster(&mut self) -> Result<RuntimeResponse> {
+        #[cfg(all(
+            feature = "wallet-accounts-candidate",
+            feature = "pndr-local-network-candidate",
+            target_os = "linux"
+        ))]
+        {
+            use crate::native_swap_timeline::{OwnerSwapRoster, SwapTradeHandle};
+            use cec_swap_core::nam_terms::SignedTerms;
+
+            if !self.has_native_swap_selection() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let selection = self.view.selection_hash();
+            self.wallet.store.check_joint_selection(selection)?;
+            let selected = self
+                .selected_bitcoin
+                .as_ref()
+                .ok_or(WalletError::RecoveryGuarded)?;
+            let (role, external) = selected.roster_scope()?;
+            let native = crate::swap_owner::native_context(&self.view)?;
+            let owner = self.wallet.nam_owner()?.bytes();
+            let mut trades = Vec::new();
+            for id in self.wallet.store.swap_trade_ids()? {
+                let trade = self.wallet.store.swap_trade(&id)?;
+                if trade.role != role {
+                    continue;
+                }
+                let agreement = SignedTerms::from_canonical(
+                    &cec_api::decode(&trade.agreement, 32768).map_err(|_| WalletError::History)?,
+                )
+                .map_err(|_| WalletError::History)?;
+                let terms = &agreement.offer.terms;
+                if terms.external != external {
+                    continue;
+                }
+                let (approved, _) = trade.restore(&native, owner)?;
+                trades.push(SwapTradeHandle {
+                    trade: id,
+                    approval: trade.approval,
+                    offer: trade.s09_origin.as_ref().map(|origin| origin.offer),
+                    terms: approved.intent().terms,
+                });
+            }
+            // Incomplete ancillary negotiation data may disable new exposure.
+            // Authenticated monetary trade handles still carry the obligation.
+            let (offers, offers_complete) = match self
+                .wallet
+                .store
+                .swap_offer_roster(&native, role, &external)
+            {
+                Ok(offers) => (offers, true),
+                Err(
+                    WalletError::History
+                    | WalletError::Limit
+                    | WalletError::Artifact
+                    | WalletError::Request,
+                ) => (Vec::new(), false),
+                Err(error) => return Err(error),
+            };
+            let roster = OwnerSwapRoster {
+                native,
+                role,
+                offers,
+                offers_complete,
+                trades,
+            };
+            self.wallet.store.check_joint_selection(selection)?;
+            if !roster.valid() {
+                return Err(WalletError::History);
+            }
+            let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+            response.swap = Some(serde_json::to_value(roster).map_err(|_| WalletError::Artifact)?);
+            Ok(response)
+        }
+        #[cfg(not(all(
+            feature = "wallet-accounts-candidate",
+            feature = "pndr-local-network-candidate",
+            target_os = "linux"
+        )))]
+        Err(WalletError::RecoveryGuarded)
     }
 
     fn read_swap_timeline(&mut self, id: Id) -> Result<RuntimeResponse> {
@@ -8179,10 +8337,9 @@ impl PndrOwnerBackend {
             self.has_native_swap_selection()
                 && !self.recovered_observation
                 && self.view.network_descriptor().swaps_s09_local()
-                && self
-                    .config
-                    .owner_directory
-                    .starts_with(cec_core::pndr_swaps_s09_binding::W21_S09_ROOT)
+                && cec_core::pndr_swaps_s09_binding::native_wallet_owner_root(
+                    &self.config.owner_directory,
+                ).is_some()
                 && selection.matches_genesis(self.services.genesis())
                 && operation
                     .swap()
@@ -8252,7 +8409,9 @@ impl PndrOwnerBackend {
             return Err(WalletError::Network);
         }
         let selected = self.has_native_swap_selection();
-        if self.config.owner_directory.starts_with(cec_core::pndr_swaps_s09_binding::W21_S09_ROOT)
+        if cec_core::pndr_swaps_s09_binding::native_wallet_owner_root(
+            &self.config.owner_directory,
+        ).is_some()
             && !selected
             && !matches!(&operation, Swap::Offer { .. } | Swap::Status { .. })
         {
@@ -8315,6 +8474,7 @@ impl PndrOwnerBackend {
                     | Swap::ImportEscrow { .. }
                     | Swap::Status { .. }
                     | Swap::Timeline { .. }
+                    | Swap::Roster
                     | Swap::NativeOriginal { .. }
                     | Swap::Continue { .. }
             )
@@ -8411,6 +8571,7 @@ impl PndrOwnerBackend {
                 operation,
             } => self.external_swap_command(full_id(&trade_id_hex)?, operation),
             Swap::Timeline { trade_id_hex } => self.read_swap_timeline(full_id(&trade_id_hex)?),
+            Swap::Roster => self.read_native_swap_roster(),
             Swap::NativeOriginal { command_id, request_sha256_hex } => {
                 self.read_native_swap_original(command_id, request_sha256_hex)
             }
@@ -8712,10 +8873,7 @@ impl PndrOwnerBackend {
                     return Err(WalletError::RecoveryGuarded);
                 }
                 if has_outbox {
-                    let deadline = history_observation_deadline(
-                        self.config.observation_deadline,
-                        Instant::now(),
-                    )?;
+                    let deadline = self.owner_history_deadline()?;
                     self.services.refresh_swaps_history(
                         &mut self.wallet,
                         &mut self.view,
@@ -11101,12 +11259,19 @@ impl Backend for PndrOwnerBackend {
             let ticket = self
                 .ticket(self.policy_id, pool)
                 .map_err(|_| ActorError::Backend)?;
+            let deadline = if self.config.managed_gui_swap {
+                Some(self.owner_history_deadline().map_err(|error| {
+                    terminal_backend_error("gui_swap_discovery_deadline", &error)
+                })?)
+            } else {
+                self.config.observation_deadline
+            };
             self.guard_selected_work(
                 WorkJob::Network {
                     ticket,
                     job: OwnerNetworkJob::Discover {
                         services: self.services.clone(),
-                        deadline: self.config.observation_deadline,
+                        deadline,
                     },
                 },
                 chain,
@@ -11687,10 +11852,7 @@ impl Backend for PndrOwnerBackend {
                                 | cec_core::pndr_wallet_w06_s06_r2_binding::R4_FINAL_AUTHORIZATION_SCHEMA))
                         });
                     if shared_history {
-                        let deadline = history_observation_deadline(
-                            self.config.observation_deadline,
-                            Instant::now(),
-                        )?;
+                        let deadline = self.owner_history_deadline()?;
                         if self.recovered_observation {
                             let command = self
                                 .recovered_original
@@ -11725,20 +11887,14 @@ impl Backend for PndrOwnerBackend {
                         if self.recovered_observation {
                             return Err(WalletError::RecoveryGuarded);
                         }
-                        let deadline = history_observation_deadline(
-                            self.config.observation_deadline,
-                            Instant::now(),
-                        )?;
+                        let deadline = self.owner_history_deadline()?;
                         self.services.refresh_swaps_history(
                             &mut self.wallet,
                             &mut self.view,
                             deadline,
                         )?;
                     } else if let Some(height) = self.config.history_target {
-                        let deadline = history_observation_deadline(
-                            self.config.observation_deadline,
-                            Instant::now(),
-                        )?;
+                        let deadline = self.owner_history_deadline()?;
                         if self.recovered_observation {
                             let command = self
                                 .recovered_original

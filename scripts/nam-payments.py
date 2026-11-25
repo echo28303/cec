@@ -45,7 +45,8 @@ SWAPS_S06_ROOTS = (C/'.local/CEC-SWAPS/S06/r3',)
 SWAPS_S07_ROOTS = (C/'.local/CEC-SWAPS/S07/r1',)
 SWAPS_S08_ROOTS = (C/'.local/CEC-SWAPS/S08/r2',)
 W21_S09_ROOT = Path('/media/echo/WD4TB1/privacy_coin/cec/.local/w21-swap/s09-v1')
-SWAPS_S09_ROOTS = (C/'.local/CEC-SWAPS/S09-P2/r1', W21_S09_ROOT)
+GUI_S09_ROOT = Path('/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s09/r1')
+SWAPS_S09_ROOTS = (C/'.local/CEC-SWAPS/S09-P2/r1', W21_S09_ROOT, GUI_S09_ROOT)
 SWAPS_S18_ROOTS = (C/'.local/CEC-SWAPS/S18-P2/r2', C/'.local/CEC-SWAPS/S18-P2/r3')
 FEE_ROOTS = (FEE_ROOT, FEE_PREFLIGHT_ROOT, *S12_ROOTS)
 ROOT = MIXED_ROOT
@@ -330,7 +331,8 @@ class Capture:
         need(len(deadlines) <= 1, 'RETAINED_NATIVE_READY_PARENT_CHANGED')
         return next(iter(deadlines)) if deadlines else None
 
-    def spawn(self, label, argv, env=None, pass_fds=(), native_ready_deadline_ns=None):
+    def spawn(self, label, argv, env=None, pass_fds=(), native_ready_deadline_ns=None,
+              stdin=subprocess.DEVNULL):
         folder = self.parent / label
         ordinal = 1
         while folder.exists():
@@ -351,7 +353,7 @@ class Capture:
         err = (folder / 'stderr').open('xb')
         try:
             process = subprocess.Popen(list(map(str, argv)), cwd=C, env=env,
-                                       stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                       stdin=stdin, stdout=out, stderr=err,
                                        start_new_session=True, pass_fds=pass_fds)
         finally:
             out.close()

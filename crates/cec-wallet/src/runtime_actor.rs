@@ -607,6 +607,8 @@ pub(crate) struct RuntimeActor {
     authority: Option<Arc<crate::interactive_authority::InteractiveAuthority>>,
     channels: RuntimeChannels,
     stopping: Arc<AtomicBool>,
+    #[cfg(feature = "pndr-local-network-candidate")]
+    retiring_native_swap: Arc<AtomicBool>,
     #[cfg(all(
         feature = "wallet-accounts-candidate",
         feature = "pndr-local-network-candidate",
@@ -665,6 +667,10 @@ impl RuntimeActor {
         prepare(backend.0.as_mut().expect("OWNED_BACKEND"))?;
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let retiring_native_swap = Arc::new(AtomicBool::new(false));
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let actor_retiring_native_swap = retiring_native_swap.clone();
         #[cfg(all(
             feature = "wallet-accounts-candidate",
             feature = "pndr-local-network-candidate",
@@ -687,6 +693,8 @@ impl RuntimeActor {
                     crx,
                     erx,
                     stop,
+                    #[cfg(feature = "pndr-local-network-candidate")]
+                    actor_retiring_native_swap,
                     #[cfg(all(
                         feature = "wallet-accounts-candidate",
                         feature = "pndr-local-network-candidate",
@@ -702,6 +710,8 @@ impl RuntimeActor {
             authority,
             channels,
             stopping,
+            #[cfg(feature = "pndr-local-network-candidate")]
+            retiring_native_swap,
             #[cfg(all(
                 feature = "wallet-accounts-candidate",
                 feature = "pndr-local-network-candidate",
@@ -782,6 +792,32 @@ impl RuntimeActor {
             .ok_or(ActorError::Thread)?
             .join()
             .map_err(|_| ActorError::Panic)
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn shutdown_for_retired_native_swap(
+        mut self,
+        retirement: crate::interactive_authority::RetiredNativeSwap,
+    ) -> std::result::Result<ActorReport, ActorError> {
+        self.authority
+            .as_ref()
+            .ok_or(ActorError::Backend)?
+            .admit_retired_native_swap_shutdown(retirement)
+            .map_err(|_| ActorError::Backend)?;
+        self.retiring_native_swap.store(true, Ordering::Release);
+        self.stopping.store(true, Ordering::Release);
+        let report = self
+            .thread
+            .take()
+            .ok_or(ActorError::Thread)?
+            .join()
+            .map_err(|_| ActorError::Panic)?;
+        if report.result.is_ok() && report.stats.unfinished_workers == 0 {
+            // The stopped actor no longer owns its parent's authority. Drop
+            // still revokes it on every incomplete or panicked join.
+            self.authority = None;
+        }
+        Ok(report)
     }
 }
 impl Drop for RuntimeActor {
@@ -1069,6 +1105,7 @@ fn run<B: Backend>(
     control: Receiver<ActorMessage>,
     emergency: Receiver<ActorMessage>,
     stopping: Arc<AtomicBool>,
+    #[cfg(feature = "pndr-local-network-candidate")] retiring_native_swap: Arc<AtomicBool>,
     #[cfg(all(
         feature = "wallet-accounts-candidate",
         feature = "pndr-local-network-candidate",
@@ -1581,7 +1618,11 @@ fn run<B: Backend>(
             false
         }
     };
-    if !orderly_handoff {
+    #[cfg(feature = "pndr-local-network-candidate")]
+    let preserving_native_parent = retiring_native_swap.load(Ordering::Acquire);
+    #[cfg(not(feature = "pndr-local-network-candidate"))]
+    let preserving_native_parent = false;
+    if !orderly_handoff && !preserving_native_parent {
         if let Some(gate) = &authority {
             gate.revoke();
         }
@@ -1680,8 +1721,11 @@ fn run<B: Backend>(
     };
     // Queues/server are closed before the callback. Only joined workers
     // permit source handoff; unfinished workers produce a guarded refusal.
-    // Whether it succeeded, refused, or panicked, no source grant survives it.
-    if orderly_handoff {
+    // No source grant survives a writer handoff. An incomplete retired
+    // native swap stop likewise revokes its parent session.
+    if orderly_handoff
+        || (preserving_native_parent && (result.is_err() || stats.unfinished_workers != 0))
+    {
         if let Some(gate) = &authority {
             gate.revoke();
         }
@@ -2074,6 +2118,59 @@ mod shutdown_race_tests {
             handoff: None,
         }
     }
+
+    #[cfg(all(
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate",
+        target_os = "linux"
+    ))]
+    #[test]
+    fn retired_native_swap_stop_preserves_session_only_after_healthy_join() {
+        use crate::interactive_authority::{
+            InteractiveAuthority, NativeSwapLeaseCheck, NativeSwapSelectionLease,
+        };
+
+        for (cancel_failure, ordinary_stop) in [(0, false), (1, false), (2, false), (0, true)] {
+            let directory = Directory::fresh();
+            let authority = InteractiveAuthority::new([43; 32], true, [44; 32]).unwrap();
+            let session = authority
+                .open_session_if(&authority.authentication_stamp().unwrap())
+                .unwrap();
+            let lease: NativeSwapLeaseCheck = Arc::new(|| {
+                let open = || fs::File::open("/dev/null").map_err(|_| crate::WalletError::Io);
+                Ok(NativeSwapSelectionLease::new(open()?, open()?))
+            });
+            authority
+                .bind_native_swap_selection(&session, lease.clone())
+                .unwrap();
+            let mut model = unprepared_model(&directory);
+            model.cancel_failure = cancel_failure;
+            model.handoff = Some(Arc::new(HandoffState {
+                pending: AtomicBool::new(false),
+                source_calls: AtomicUsize::new(0),
+                authority: authority.clone(),
+            }));
+            let actor = RuntimeActor::start(&directory.socket(), model).unwrap();
+            let retirement = authority
+                .retire_native_swap_selection(&session, &lease)
+                .unwrap();
+            let report = if ordinary_stop {
+                actor.shutdown()
+            } else {
+                actor.shutdown_for_retired_native_swap(retirement)
+            }
+            .unwrap();
+            assert_eq!(report.result.is_ok(), cancel_failure == 0);
+            assert_eq!(
+                authority.check_session(&session).is_ok(),
+                cancel_failure == 0 && !ordinary_stop
+            );
+            assert!(authority.lease_selected_native_swap().is_err());
+            assert_eq!(fs::read(directory.record()).unwrap(), vec![0, 1]);
+            directory.check_closed();
+        }
+    }
+
     #[cfg(all(
         feature = "wallet-accounts-candidate",
         feature = "pndr-local-network-candidate",

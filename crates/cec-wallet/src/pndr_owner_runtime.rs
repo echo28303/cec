@@ -973,6 +973,17 @@ pub struct OwnerRuntimeConfig {
     pub history_target: Option<u64>,
 }
 
+#[cfg(feature = "pndr-local-network-candidate")]
+impl OwnerRuntimeConfig {
+    pub(crate) fn is_gui_s09_swap_owner(&self) -> bool {
+        self.owner_root.as_os_str()
+            == Path::new(cec_core::pndr_swaps_s09_binding::GUI_S09_ROOT)
+                .join("w/q/account")
+                .as_os_str()
+            && matches!(&self.release, ReleaseSettings::Local { .. })
+    }
+}
+
 /// P6, P7 and P9 select the distinct ND1 grammars and contact role from their exact
 /// checked native permit. An I5 archive-codec label alone grants no authority.
 #[cfg(feature = "pndr-local-network-candidate")]
@@ -3384,13 +3395,17 @@ impl OwnerRuntimeHandle {
                 .check_runtime(genesis.ledger().descriptor(), &config.owner_root)
                 .map_err(|_| Error::Configuration)?;
         }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let managed_gui_swap = bitcoin.is_some()
+            && genesis.ledger().descriptor().swaps_s09_local()
+            && config.is_gui_s09_swap_owner();
         let ComposedConfiguration {
             receive_only_external_abort_trade,
             contact,
             escrow_worker,
             staking_config,
             services,
-            release,
+            mut release,
             seal_pin,
         } = compose_after_genesis(
             &config,
@@ -3409,6 +3424,24 @@ impl OwnerRuntimeHandle {
                 startup_configuration_diagnostic("S02_COMPOSE", error);
             }
         })?;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let observation_deadline = if managed_gui_swap {
+            let deadline = services
+                .gui_swap_service_deadline()
+                .map_err(|error| {
+                    startup_configuration_diagnostic("GUI_SWAP_SERVICE_DEADLINE", error);
+                    Error::Configuration
+                })?;
+            let ReleaseTarget::Local { selection, .. } = &mut release else {
+                return Err(Error::Configuration);
+            };
+            Arc::get_mut(selection).ok_or(Error::Configuration)?.deadline = Some(deadline);
+            Some(deadline)
+        } else {
+            parent
+        };
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        let observation_deadline = parent;
         let backend_owner_directory = swap_backend_owner_directory(
             &config.owner_root,
             &config.wallet_directory,
@@ -3592,7 +3625,8 @@ impl OwnerRuntimeHandle {
                 proof_timeout: Duration::from_secs(config.proof_timeout_seconds),
                 release,
                 history_target: config.history_target,
-                observation_deadline: parent,
+                observation_deadline,
+                managed_gui_swap,
                 requests,
                 escrow_worker,
                 swap_external: config.swap_external.clone(),
@@ -3774,6 +3808,20 @@ impl OwnerRuntimeHandle {
             .take()
             .ok_or(Error::Actor)?
             .shutdown()
+            .map_err(|_| Error::Actor)?;
+        Ok(finish(report))
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn stop_retired_native_swap(
+        mut self,
+        retirement: crate::interactive_authority::RetiredNativeSwap,
+    ) -> Result<OwnerRuntimeReport> {
+        let report = self
+            .actor
+            .take()
+            .ok_or(Error::Actor)?
+            .shutdown_for_retired_native_swap(retirement)
             .map_err(|_| Error::Actor)?;
         Ok(finish(report))
     }

@@ -717,6 +717,7 @@ pub(crate) fn requires_current(command: &crate::runtime_ipc::TypedRuntimeCommand
         T::Swap {
             operation:
                 crate::swap_owner::Command::Timeline { .. }
+                | crate::swap_owner::Command::Roster
                 | crate::swap_owner::Command::NativeOriginal { .. },
         } => false,
         #[cfg(feature = "pndr-send-candidate")]

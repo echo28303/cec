@@ -110,6 +110,10 @@ name = "native_swap_quote_handoff"
 required-features = ["wallet-accounts-candidate", "pndr-local-network-candidate"]
 
 [[example]]
+name = "native_gui_s09_quote_fixture"
+required-features = ["wallet-accounts-candidate", "pndr-local-network-candidate"]
+
+[[example]]
 name = "local_node_lifecycle"
 required-features = ["s10-local-node-test"]
 

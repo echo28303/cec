@@ -881,7 +881,7 @@ impl PndrOwnerBackend {
         }
         let abort = if matches!(&operation, External::Abort) {
             let deadline =
-                history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+                self.owner_history_deadline()?;
             let funding = self.original_swap_funding(trade)?;
             let services = &self.services;
             Some(observe_bitcoin_abort(
@@ -911,7 +911,7 @@ impl PndrOwnerBackend {
         };
         if needs_native {
             let deadline =
-                history_observation_deadline(self.config.observation_deadline, Instant::now())?;
+                self.owner_history_deadline()?;
             self.services
                 .refresh_swaps_history(&mut self.wallet, &mut self.view, deadline)?;
         }
@@ -982,12 +982,14 @@ impl PndrOwnerBackend {
                 response["transaction_id_hex"] = hex::encode(transaction).into();
             }
             External::Query { attempt_id_hex } => {
+                let attempt = full_id(&attempt_id_hex)?;
                 response["canonical_charge"] = serde_json::to_value(
                     adapter
-                        .query_original(full_id(&attempt_id_hex)?)
+                        .query_original(attempt)
                         .map_err(external_boundary_error)?,
                 )
                 .map_err(|_| WalletError::Artifact)?;
+                response["attempt_id_hex"] = hex::encode(attempt).into();
             }
             External::ContinueOriginal { attempt_id_hex } => {
                 let transaction = adapter
