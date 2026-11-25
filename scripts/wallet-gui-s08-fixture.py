@@ -139,7 +139,8 @@ def seal(args):
         "guard_candidate_sha256": sha(candidate), "guard_commands_sha256": sha(candidate.parent / "commands.json"),
         "rust": receipt, "rust_receipt_sha256": sha(receipt_path),
     })
-    write_json(out / "selected.json", {"build_id": selected})
+    need(NAME.fullmatch(args.selection_name) and args.selection_name.endswith(".json"), "S08_BUILD_SELECTION_RECORD")
+    write_json(out / args.selection_name, {"build_id": selected})
     print(selected, flush=True)
 
 
@@ -231,6 +232,16 @@ def open_live(root, stage, managed):
         def build_loader(self, selected):
             return build_loader(s01, managed, selected)
 
+        def maintain(self):
+            try:
+                status = self.financial_status(0)
+            except ConnectionRefusedError:
+                # Consensus can sign its first successor before the node
+                # finishes starting its separate financial HTTP endpoint.
+                return
+            if status and status["consensus_ready"] and not status["financial_ready"]:
+                self.handovers(s01.ORIGINALS)
+
         def owner_phase(self, phase, cut):
             result = s01.a7.owner_phase(self.owned, root, {**self.replay_input(cut), "phase": PHASE + phase},
                                        self.maintain, executable=self.owner)
@@ -252,6 +263,11 @@ def open_live(root, stage, managed):
 
 def progressive(live):
     for finalized in (1, 5, 10):
+        if finalized == 10:
+            # Service the native authority's current eligible handover while
+            # H10 is committed, before an H11 successor advances the duty.
+            live.observe_height(finalized, (0, 1))
+            live.maintain()
         successor = finalized + 1
         live.observe_height(successor, (0, 1))
         cut = live.cut_at_successor(successor)
@@ -262,6 +278,7 @@ def progressive(live):
                                  live.root / "history"], 45)
         live.mark("progressive_signed", state_height=finalized, successor_height=successor,
                   successor=cut["successor"]["sha256_hex"], observer_sha256=sha(live.output / (label + ".stdout")))
+        live.maintain()
     return cut
 
 
@@ -448,6 +465,7 @@ def main():
             command.add_argument("--target", type=Path, required=True)
         elif phase == "seal":
             command.add_argument("--guard-candidate", type=Path, required=True)
+            command.add_argument("--selection-name", default="selected.json")
         elif phase == "prepare":
             command.add_argument("name")
             command.add_argument("--build", required=True)
