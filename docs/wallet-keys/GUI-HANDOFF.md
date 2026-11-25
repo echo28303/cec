@@ -2398,6 +2398,18 @@ If the reply is lost, reopen and look up
 the same original. A historical Stop receipt does not authorize Resume or
 protocol exit. [Native S12 contract](W21-W27-03-BACKEND.md#s12-local-operator)
 
+The S12 Linux desktop uses the guarded variants of signer setup and
+lifecycle apply, Metadata apply, and operator Stop. The supplied workspace
+current check fences admission and result publication in addition to the
+wallet session and account checks. New critical Stop reviews bind the owned
+writer's committed height, state, durable sequence, incarnation and
+lifecycle epoch to the current guard cut. Stop verifies those facts again
+at admission and before drain. Once begun, the native owner completes its
+ordered shutdown and retains the durable result even when the desktop
+workspace retires. The original read route supports both the new and
+historical review records from a fresh protected observation session.
+The ordinary native callers retain the existing entry points.
+
 ## W21–W27.03 S13 Repeat payment
 
 Offer **Repeat payment** on an Activity detail when the native

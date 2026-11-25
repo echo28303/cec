@@ -465,6 +465,29 @@ impl NativeWallet {
         review: MetadataReview,
         grant: &WireAuthorization,
     ) -> Result<MetadataOriginal> {
+        self.apply_local_operator_metadata_guarded(
+            session,
+            network,
+            account,
+            administrator,
+            review,
+            grant,
+            || true,
+        )
+    }
+
+    /// A current desktop opening is required again before reserving, signing
+    /// and sending the same original.
+    pub fn apply_local_operator_metadata_guarded(
+        &self,
+        session: &Session,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+        administrator: &Administrator,
+        review: MetadataReview,
+        grant: &WireAuthorization,
+        current: impl Fn() -> bool + Sync,
+    ) -> Result<MetadataOriginal> {
         self.check_account_capability_scope()?;
         administrator.check_separate(&self.directory)?;
         let (selection, account_id, context) =
@@ -518,6 +541,7 @@ impl NativeWallet {
                         != review.route
                         || self.local_node_cancelled()
                         || Instant::now() >= approval_end
+                        || !current()
                     {
                         return Err(WalletError::RecoveryGuarded);
                     }
@@ -539,6 +563,7 @@ impl NativeWallet {
                         != review.route
                         || Instant::now() >= approval_end
                         || self.local_node_cancelled()
+                        || !current()
                     {
                         return Err(WalletError::RecoveryGuarded);
                     }
@@ -558,7 +583,7 @@ impl NativeWallet {
                         node_cut(cut),
                         review.route,
                         approval_end,
-                        || cancelled.load(Ordering::Acquire),
+                        || cancelled.load(Ordering::Acquire) || !current(),
                     ) {
                         Ok(true) if records.put("submitted", &transaction).is_ok() => {
                             MetadataStatus::Submitted
@@ -578,7 +603,7 @@ impl NativeWallet {
             .map_err(refused)?;
         self.authority
             .publish_session(session, || {
-                if self.local_node_cancelled() {
+                if self.local_node_cancelled() || !current() {
                     return Err(WalletError::RecoveryGuarded);
                 }
                 outcome

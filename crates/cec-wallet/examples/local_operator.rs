@@ -48,6 +48,10 @@ mod linux {
     };
     use zeroize::Zeroizing;
 
+    mod operator_audit {
+        include!("local_operator_audit/mod.rs");
+    }
+
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     const SLOT: [u8; 16] = [12; 16];
 
@@ -214,6 +218,28 @@ mod linux {
         recovery.sync_all()?;
         marker(output, "fixture-custody.json", binding)?;
         Ok(owner)
+    }
+
+    fn prepare_desktop_custody(root: &Path, output: &Path, selector: Id) -> Result<()> {
+        let selection = stage(
+            "read exact S12 desktop installation",
+            Selection::read_operator(root, selector),
+        )?;
+        let selected = selection.context();
+        let binding = CustodyBinding::new(AccountContext {
+            network: selected.network,
+            configuration: selected.configuration,
+            profile: selected.profile,
+            genesis: selected.genesis,
+        })?;
+        let random = Zeroizing::new(random_package_id()?);
+        let factor = Zeroizing::new(hex::encode(&random[..]));
+        let owner = create_custody(output, &binding, factor.as_bytes())?;
+        marker(
+            output,
+            "desktop-custody-ready.json",
+            &json!({"wallet_owner_hex": hex::encode(owner)}),
+        )
     }
 
     fn open(
@@ -948,6 +974,13 @@ mod linux {
             return match flag.to_str() {
                 Some("--cold") => cold(&output, selector),
                 Some("--cold-admin") => cold_admin(&root, &output, selector),
+                Some("--prepare-desktop-custody") => {
+                    prepare_desktop_custody(&root, &output, selector)
+                }
+                Some("--audit-public") => operator_audit::run(&root, &output, selector),
+                Some("--audit-stop-originals") => {
+                    operator_audit::read_originals(&root, &output, selector)
+                }
                 _ => Err(io::Error::other("unsupported fixture option").into()),
             };
         }

@@ -144,6 +144,21 @@ impl NativeWallet {
         review: SetupReview,
         grant: &WireAuthorization,
     ) -> Result<()> {
+        self.apply_local_test_signer_setup_guarded(session, network, account, review, grant, || {
+            true
+        })
+    }
+
+    /// The desktop opening must still be current when enrollment is published.
+    pub fn apply_local_test_signer_setup_guarded(
+        &self,
+        session: &Session,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+        review: SetupReview,
+        grant: &WireAuthorization,
+        current: impl Fn() -> bool,
+    ) -> Result<()> {
         self.check_account_capability_scope()?;
         let (pin, account, context) = network.local_node_selection(self, session, account)?;
         review.selected.check(true, pin, account, context)?;
@@ -160,7 +175,7 @@ impl NativeWallet {
                     .local_node
                     .try_lock()
                     .map_err(|_| AuthorityError::Unavailable)?;
-                if slot.is_some() {
+                if slot.is_some() || !current() {
                     return Err(AuthorityError::Refused);
                 }
                 *slot = Some(review.selected);
@@ -243,6 +258,19 @@ impl NativeWallet {
         review: Review,
         grant: &WireAuthorization,
     ) -> Result<()> {
-        self.apply_operator(session, network, account, review.node, grant, true)
+        self.apply_local_test_signer_guarded(session, network, account, review, grant, || true)
+    }
+
+    /// Check the desktop opening again at the native lifecycle boundaries.
+    pub fn apply_local_test_signer_guarded(
+        &self,
+        session: &Session,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+        review: Review,
+        grant: &WireAuthorization,
+        current: impl Fn() -> bool,
+    ) -> Result<()> {
+        self.apply_operator(session, network, account, review.node, grant, true, current)
     }
 }

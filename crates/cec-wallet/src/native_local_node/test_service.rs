@@ -217,7 +217,7 @@ impl NativeWallet {
         review: Review,
         grant: &WireAuthorization,
     ) -> Result<()> {
-        self.apply_operator(session, network, account, review, grant, false)
+        self.apply_operator(session, network, account, review, grant, false, || true)
     }
 
     pub(super) fn apply_operator(
@@ -228,6 +228,7 @@ impl NativeWallet {
         review: Review,
         grant: &WireAuthorization,
         signer: bool,
+        current: impl Fn() -> bool,
     ) -> Result<()> {
         self.check_account_capability_scope()?;
         let (selection, account_id, context) =
@@ -256,6 +257,9 @@ impl NativeWallet {
                     selected
                         .check(signer, selection, account_id, context)
                         .map_err(|_| AuthorityError::Refused)?;
+                    if !current() {
+                        return Err(AuthorityError::Refused);
+                    }
                     admitted = Some((network, slot));
                     Ok(())
                 },
@@ -265,7 +269,9 @@ impl NativeWallet {
         let selected = slot.as_mut().ok_or(WalletError::RecoveryGuarded)?;
         selected
             .owner
-            .apply_cancellable(review.action, review.owner, || self.local_node_cancelled())
+            .apply_cancellable(review.action, review.owner, || {
+                self.local_node_cancelled() || !current()
+            })
             .map_err(refused)
     }
 

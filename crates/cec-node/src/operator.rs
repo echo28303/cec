@@ -235,6 +235,18 @@ pub struct CriticalStopCut {
     pub private_step: u8,
     pub journal_sequence: u64,
     pub journal_tip: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer: Option<CriticalStopWriterCut>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CriticalStopWriterCut {
+    pub height: u64,
+    pub state: Id,
+    pub durable_sequence: u64,
+    pub incarnation: String,
+    pub lifecycle_epoch: u64,
 }
 
 /// The verified finalized writer cut and the independently signed successor
@@ -632,6 +644,18 @@ impl OperatorNode {
             return Err(Code::LocalAuthRequired);
         }
         let current = self.current_signer()?;
+        let health = self.read_health()?;
+        let app_hash = cec_api::id(&current.app_hash)?;
+        let writer_state = cec_api::id(&health.writer_state_hash_hex)?;
+        // GetHealth captures the writer head and durable sequence together.
+        // Stop joins that actual owned writer to the direct guard sample, even
+        // when the writer is not ready to admit new financial work.
+        if health.writer_height != current.committed_height
+            || writer_state != app_hash
+            || !self.actors_alive()
+        {
+            return Err(Code::RecoveryGuarded);
+        }
         Ok(CriticalStopCut {
             signer_public_key: cec_api::id(&current.public_key_hex)?,
             owner_generation: current.owner_generation,
@@ -639,12 +663,19 @@ impl OperatorNode {
             incarnation: current.incarnation,
             committed_height: current.committed_height,
             block_hash: cec_api::id(&current.block_id_hash)?,
-            app_hash: cec_api::id(&current.app_hash)?,
+            app_hash,
             private_height: current.height,
             private_round: current.round,
             private_step: current.step,
             journal_sequence: current.journal_sequence,
             journal_tip: cec_api::id(&current.journal_tip_sha256)?,
+            writer: Some(CriticalStopWriterCut {
+                height: health.writer_height,
+                state: writer_state,
+                durable_sequence: health.writer_durable_sequence,
+                incarnation: health.incarnation,
+                lifecycle_epoch: health.lifecycle_epoch,
+            }),
         })
     }
 
@@ -1034,6 +1065,7 @@ impl OperatorNode {
         let native_state = string_field(&native["state"])?;
         let sync_state = string_field(&service["sync"]["state"])?;
         let incarnation = string_field(&service["incarnation_id"])?;
+        let lifecycle_epoch = service["lifecycle_epoch"].as_u64().ok_or(Code::Malformed)?;
         let writer_height = data["height"].as_u64().ok_or(Code::Malformed)?;
         let writer_state_hash_hex = string_field(&data["state_hash_hex"])?;
         cec_api::id(&writer_state_hash_hex)?;
@@ -1048,6 +1080,15 @@ impl OperatorNode {
             || !incarnation.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return Err(Code::WrongNetwork);
+        }
+        // While the tracked actor is running, keep the identity authenticated
+        // at startup. The service's monitor generation may advance normally.
+        if self.phase == Phase::Running
+            && self.last_health.as_ref().is_none_or(|started| {
+                started.incarnation != incarnation || started.lifecycle_epoch != lifecycle_epoch
+            })
+        {
+            return Err(Code::RecoveryGuarded);
         }
         Ok(Health {
             sampled_unix_ms: unix_ms(),
@@ -1080,7 +1121,7 @@ impl OperatorNode {
             complete_native_epochs: native_height.map(|height| height / profile::EPOCH_BLOCKS),
             incarnation,
             generation: service["generation"].as_u64().ok_or(Code::Malformed)?,
-            lifecycle_epoch: service["lifecycle_epoch"].as_u64().ok_or(Code::Malformed)?,
+            lifecycle_epoch,
             service_lifecycle: lifecycle,
             observation_age_ms: age,
             fresh_for_ms: freshness,
