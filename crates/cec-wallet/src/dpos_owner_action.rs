@@ -39,6 +39,18 @@ impl OwnerStakeQuote {
         &self.plan.funding
     }
 
+    /// The plan statement was checked against the signed entry decision when
+    /// constructing this quote. The Review needs only its output metadata.
+    pub(crate) fn entry_outputs(&self) -> Result<Option<Vec<Metadata>>> {
+        if !matches!(self.command, Command::RealizeEntry { .. }) {
+            return Ok(None);
+        }
+        let outputs = self.plan.public()?.outputs;
+        Ok(Some(
+            outputs.into_iter().map(|(_, metadata)| metadata).collect(),
+        ))
+    }
+
     pub(crate) fn review(&self, association: Option<OwnerStakeAssociation>) -> Id {
         association.map_or(self.review, |association| {
             cec_nam::digest(

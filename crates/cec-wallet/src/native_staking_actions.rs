@@ -17,6 +17,7 @@ use crate::{
     wallet_store::{dpos_owner_store::PlanData, pndr_recovery::staking_position_id},
 };
 use cec_core::Id;
+use cec_nam::dpos::{Class, Metadata};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -80,6 +81,7 @@ pub struct StakeActionReview {
     pub claim: Option<String>,
     /// Keyed display identity of the precise consumed owning position.
     pub position: Option<String>,
+    pub entry_realization: Option<StakeEntryRealizationReview>,
     pub principal_atoms: Option<String>,
     pub protocol_units: String,
     pub remainder_units: String,
@@ -96,6 +98,79 @@ pub struct StakeActionReview {
     pub terms: &'static str,
     pub group: Option<String>,
     pub group_estimated_quanta: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct StakeEntryRealizationReview {
+    pub decision: StakeEntryDecision,
+    pub effective_height: String,
+    pub outputs: Vec<StakeEntryOutputReview>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StakeEntryDecision {
+    Accepted,
+    NoEntry,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "class", rename_all = "snake_case")]
+pub enum StakeEntryOutputReview {
+    Active { share_units: String },
+    EntryResidual { asset_quanta: String },
+}
+
+fn entry_realization_review(outputs: Vec<Metadata>) -> Result<StakeEntryRealizationReview> {
+    let (decision, effective_height) = match outputs.as_slice() {
+        [
+            Metadata {
+                class: Class::Active,
+                effective_height,
+                ..
+            },
+        ]
+        | [
+            Metadata {
+                class: Class::Active,
+                effective_height,
+                ..
+            },
+            Metadata {
+                class: Class::EntryResidual,
+                ..
+            },
+        ] => (StakeEntryDecision::Accepted, *effective_height),
+        [
+            Metadata {
+                class: Class::EntryResidual,
+                effective_height,
+                ..
+            },
+        ] => (StakeEntryDecision::NoEntry, *effective_height),
+        _ => return Err(WalletError::History),
+    };
+    let outputs = outputs
+        .into_iter()
+        .map(|row| {
+            if row.effective_height != effective_height || row.units.get() == 0 {
+                return Err(WalletError::History);
+            }
+            let units = row.units.get().to_string();
+            match row.class {
+                Class::Active => Ok(StakeEntryOutputReview::Active { share_units: units }),
+                Class::EntryResidual => Ok(StakeEntryOutputReview::EntryResidual {
+                    asset_quanta: units,
+                }),
+                _ => Err(WalletError::History),
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(StakeEntryRealizationReview {
+        decision,
+        effective_height: effective_height.to_string(),
+        outputs,
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -219,6 +294,46 @@ pub enum StakeSubmissionObservation {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn entry_review_preserves_signed_decision_and_output_dimensions() {
+        let output = |class, amount, effective_height| Metadata {
+            pool: [1; 32],
+            role: cec_nam::genesis_partition::Role::Delegation,
+            class,
+            units: cec_nam::dpos::Shares::new(amount),
+            effective_height,
+            maturity_seconds: 0,
+            reservation: [0; 32],
+            target_lineage: [0; 32],
+            move_lineage: [0; 32],
+            exposures: vec![],
+        };
+        let no_entry = entry_realization_review(vec![output(Class::EntryResidual, 19, 6)]).unwrap();
+        assert_eq!(
+            json!(no_entry),
+            json!({"decision": "no_entry", "effective_height": "6",
+            "outputs": [{"class": "entry_residual", "asset_quanta": "19"}]})
+        );
+        let accepted = entry_realization_review(vec![
+            output(Class::Active, 21, 6),
+            output(Class::EntryResidual, 4, 6),
+        ])
+        .unwrap();
+        assert_eq!(
+            json!(accepted),
+            json!({"decision": "accepted", "effective_height": "6",
+            "outputs": [{"class": "active", "share_units": "21"},
+                {"class": "entry_residual", "asset_quanta": "4"}]})
+        );
+        assert!(
+            entry_realization_review(vec![
+                output(Class::Active, 21, 6),
+                output(Class::EntryResidual, 4, 7),
+            ])
+            .is_err()
+        );
+    }
 
     #[test]
     fn protected_progress_never_offers_another_proof_or_submit_after_its_barrier() {
@@ -750,7 +865,7 @@ impl LocalStakingWallet<'_> {
                 StakeActionKind::RealizeEntry,
                 None,
                 *admission,
-                "Realization creates an Active delegation claim after authenticated entry settlement. The claim remains bonded and exposed to applicable slashing.",
+                "Realization records the signed entry decision and creates the listed restricted claims. Active shares remain bonded and exposed to applicable slashing. An entry residual remains restricted until a separate verified payout.",
             ),
             Command::Realize { admission, .. } => (
                 StakeActionKind::RealizeExit,
@@ -812,6 +927,10 @@ impl LocalStakingWallet<'_> {
             pool,
             claim: quote.claim.map(hex::encode),
             position,
+            entry_realization: quote
+                .entry_outputs()?
+                .map(entry_realization_review)
+                .transpose()?,
             principal_atoms: principal.map(|v| v.to_string()),
             protocol_units: quote.units.to_string(),
             remainder_units: quote.remainder_units.to_string(),

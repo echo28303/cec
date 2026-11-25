@@ -31,6 +31,7 @@ mod staking_actions;
 pub use staking_actions::{
     ApprovedStakeAction, DelegationRequest, ExitAmount, ExitRequest, StakeActionKind,
     StakeActionPreview, StakeActionReview, StakeContinuation, StakeContinuationReview,
+    StakeEntryDecision, StakeEntryOutputReview, StakeEntryRealizationReview,
     StakeOriginal, StakeOriginalPhase, StakeOriginalStatus, StakeRealization, StakeRealizationRequest,
     StakeRoster, StakeStage, StakeStageResult, StakeSubmissionObservation, UnstakeAllPreview,
     UnstakeAllReview, UnstakeGroupStatus,
