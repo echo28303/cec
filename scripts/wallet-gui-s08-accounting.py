@@ -18,6 +18,7 @@ ACTIVE = 3
 EXIT = 4
 RESERVED = 7
 PENDING_ENTRY = 12
+ENTRY_RESIDUAL = 13
 ACTIONS = {"delegate": 18, "realize_entry": 19, "exit": 8, "realize_exit": 9, "unstake_child": 8}
 SOURCE = Path(__file__).resolve().parents[1]
 SELECTOR = "protected_setup::dpos_b10_a7_native::live_owner_phase"
@@ -156,8 +157,14 @@ def checked_effect(observed, retained, quanta):
         need(not inputs and len(outputs) == 1 and outputs[0]["class"] == PENDING_ENTRY
              and int(outputs[0]["units"]) == retained["principal"] * quanta, "S08_SIGNED_DEPOSIT_AND_PENDING_ENTRY")
     elif operation == "realize_entry":
+        realization = review["entry_realization"]
+        dimensions = {"active": (ACTIVE, "share_units"), "entry_residual": (ENTRY_RESIDUAL, "asset_quanta")}
+        reviewed = [(dimensions[item["class"]][0], item[dimensions[item["class"]][1]],
+                     int(realization["effective_height"])) for item in realization["outputs"]]
+        signed = [(entry["class"], entry["units"], entry["effective_height"]) for entry in outputs]
         need([entry["class"] for entry in inputs] == [PENDING_ENTRY]
-             and [entry["class"] for entry in outputs] == [ACTIVE], "S08_SIGNED_ENTRY_ACTIVATION")
+             and realization["decision"] == "accepted" and any(entry["class"] == ACTIVE for entry in outputs)
+             and signed == reviewed, "S08_SIGNED_ENTRY_ACTIVATION")
     elif operation in {"exit", "unstake_child"}:
         expected_classes = [RESERVED] if operation == "unstake_child" else [ACTIVE, RESERVED]
         need([entry["class"] for entry in inputs] == [ACTIVE]
@@ -172,8 +179,7 @@ def checked_effect(observed, retained, quanta):
             need(remainder == 0, "S08_GROUP_CHILD_ALL_UNITS")
         else:
             value = int(review["estimated_quanta"])
-            need(remainder > 0 and value > 0 and value % quanta == 0
-                 and ("target_atoms" not in retained or value == int(retained["target_atoms"]) * quanta),
+            need(remainder > 0 and value > 0 and value == int(retained["target_atoms"]) * quanta,
                  "S08_REPRESENTABLE_PARTIAL_EXIT")
     else:
         need([entry["class"] for entry in inputs] == [RESERVED]
@@ -193,6 +199,8 @@ def checked_inventory(before, after, readiness, journey, debit):
     final = journey["final_inventory"]
     before_inventory = before["owner"]["inventory"]
     after_inventory = after["owner"]["inventory"]
+    final_positions = [{key: value for key, value in row.items() if key != "handle"}
+                       for row in final["positions"]]
     need(before["wallet"] == after["wallet"] and before["public"]["cut"] == opening["cut"]
          and before["public"]["pools"] == opening["pools"]
          and before["public"]["evidence_coverage"] == opening["evidence_coverage"]
@@ -200,7 +208,7 @@ def checked_inventory(before, after, readiness, journey, debit):
     need(before["owner"]["originals"] == {} and before["owner"]["groups"] == {}
          and before_inventory["positions"] == opening["private_positions"] == []
          and before_inventory["liquid_cec"] == opening["liquid"], "S08_EMPTY_OPENING_OWNER_AT_SIGNED_CUT")
-    need(after["public"]["cut"] == final["cut"] and after_inventory["positions"] == final["positions"]
+    need(after["public"]["cut"] == final["cut"] and after_inventory["positions"] == final_positions
          and after_inventory["liquid_cec"] == final["liquid"] and after_inventory["pending_operations"] == 0
          and after_inventory["included_unconfirmed"] == 0, "S08_VISIBLE_FINAL_EXACT_STOPPED_OWNER_CUT")
     before_liquid, after_liquid = before_inventory["liquid_cec"], after_inventory["liquid_cec"]
@@ -218,15 +226,19 @@ def checked_owner_original(retained, observed, owned):
          and owned["height"] == observed["height"] and owned["index"] == observed["index"]
          and owned["fee"] == observed["fee"] and owned["principal"] == observed["principal"],
          "S08_STOPPED_OWNER_EXACT_ORIGINAL")
-    need([item["nullifier"] for item in owned["funding"]] == observed["ordinary_inputs"]
+    # The frozen signed report's historical field name denotes the body
+    # nullifiers. That body contains both ordinary funding and claim inputs.
+    claim_inputs = [item["nullifier"] for item in observed["claim_inputs"]]
+    funding_inputs = [item["nullifier"] for item in owned["funding"]]
+    need(sorted(funding_inputs + claim_inputs) == observed["ordinary_inputs"]
+         and len(set(funding_inputs + claim_inputs)) == len(observed["ordinary_inputs"])
          and int(review["funding_atoms"]) == sum(int(item["atoms"]) for item in owned["funding"]),
          "S08_STOPPED_OWNER_EXACT_REVIEWED_FUNDING")
     change = owned["change"]
     need(observed["ordinary_outputs"] == ([change["commitment"]] if change else [])
          and int(review["funding_atoms"]) == observed["fee"] + observed["principal"]
          + (int(change["atoms"]) if change else 0), "S08_STOPPED_OWNER_EXACT_ADOPTED_CHANGE")
-    need([item["nullifier"] for item in owned["claim_inputs"]] ==
-         [item["nullifier"] for item in observed["claim_inputs"]]
+    need([item["nullifier"] for item in owned["claim_inputs"]] == claim_inputs
          and [item["commitment"] for item in owned["claim_outputs"]] ==
          [item["commitment"] for item in observed["claim_outputs"]], "S08_STOPPED_OWNER_EXACT_CLAIM_BACKLINKS")
 
