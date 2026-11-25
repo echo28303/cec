@@ -7,18 +7,23 @@ pub use crate::protected_master_recovery::progress::{
     RestoreRecoveryObservation, RestoreRecoveryStage,
 };
 use crate::protected_setup::{Credential, Protection};
-use crate::wallet_recovery_package::portable::{self, MethodMaterial, PortablePlan};
+use crate::wallet_recovery_package::portable::{
+    self, MethodDescriptor, MethodMaterial, PortablePlan,
+};
 use crate::wallet_recovery_package::{
     self as package, IntendedCapture, OfflineChecker, RecoveryPreview,
 };
 use crate::{Result, WalletError};
 use cec_core::Id;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+const MAX_EXPECTATIONS_BYTES: usize = 8 * 1024 * 1024;
 
 fn require(value: bool) -> Result<()> {
     if value {
@@ -81,6 +86,15 @@ impl RestoreExpectations {
     pub(crate) fn setup_intended(&self) -> &IntendedCapture {
         &self.intended
     }
+    /// Resolve the one supported password method from independently selected
+    /// expectations, without consulting the saved package's method metadata.
+    pub fn password_slot(&self) -> Result<[u8; 16]> {
+        let mut methods = self.plan.methods();
+        match (methods.next(), methods.next()) {
+            (Some(MethodDescriptor::Password { slot, .. }), None) => Ok(*slot),
+            _ => Err(WalletError::RecoveryGuarded),
+        }
+    }
     pub(crate) fn verify_saved(
         &self,
         path: &Path,
@@ -118,11 +132,11 @@ impl RestoreExpectations {
             ciphertext_len: self.ciphertext_len,
         })
         .map_err(guarded)?;
-        require(raw.len() <= 8 * 1024 * 1024)?;
+        require(raw.len() <= MAX_EXPECTATIONS_BYTES)?;
         Ok(raw)
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        require(raw.len() <= 8 * 1024 * 1024)?;
+        require(raw.len() <= MAX_EXPECTATIONS_BYTES)?;
         let value: ExpectationsRecord = serde_json::from_slice(raw).map_err(guarded)?;
         require(value.purpose == "cec-inactive-v3-restore-expectations" && value.version == 1)?;
         Self::new(
@@ -132,6 +146,25 @@ impl RestoreExpectations {
             value.ciphertext_digest,
             value.ciphertext_len,
         )
+    }
+    /// Read the exact private record identified by a digest the caller has
+    /// independently retained as trusted. Neither the record nor package
+    /// supplies this pin. A matching filename grants no trust.
+    pub fn read_selected(path: &Path, expected_digest: Id) -> Result<Self> {
+        require(expected_digest != [0; 32])?;
+        let raw = package::files::read(path, MAX_EXPECTATIONS_BYTES)?;
+        require(Id::from(Sha256::digest(&raw)) == expected_digest)?;
+        Self::decode(&raw)
+    }
+    pub(crate) fn retain_selected(&self, path: &Path) -> Result<Id> {
+        use package::files;
+        let raw = self.encode()?;
+        if files::exists(path)? {
+            files::resync(path, &raw)?;
+        } else {
+            files::publish_new(path, &raw)?;
+        }
+        Ok(Sha256::digest(&raw).into())
     }
 }
 struct Life {
@@ -184,12 +217,17 @@ impl RestoreLifecycle {
 }
 /// A fresh interaction created before acquisition or credential prompts.
 pub struct RestoreOpening {
-    directory: PathBuf,
+    destination: RestoreDestination,
+    context: Option<[Id; 4]>,
     id: Id,
     operation: Id,
     life: RestoreLifecycle,
     deadline: Instant,
     completed: bool,
+}
+enum RestoreDestination {
+    Direct(PathBuf),
+    Inspection(Option<(PathBuf, (u64, u64))>),
 }
 /// Exact native-only confirmation. It contains private scope and target data;
 /// it must never be serialized into routine frontend progress.
@@ -221,7 +259,7 @@ impl RestoreOpening {
         let source = StagedRestore::external_swap_source(preview);
         self.life.publish(|| {
             InactiveMasterRecovery::resume_external_swap(
-                &self.directory,
+                self.destination()?,
                 self.id,
                 self.operation,
                 current,
@@ -236,8 +274,6 @@ impl RestoreOpening {
     pub fn begin(directory: &Path, id: Id, operation: Id) -> Result<Self> {
         require(
             directory.is_absolute()
-                && id != [0; 32]
-                && operation != [0; 32]
                 && !directory.components().any(|c| {
                     matches!(
                         c,
@@ -245,8 +281,18 @@ impl RestoreOpening {
                     )
                 }),
         )?;
+        Self::new(RestoreDestination::Direct(directory.into()), id, operation)
+    }
+    /// Create a lifecycle before an Inspect input or credential is obtained,
+    /// with no destination selection or custody effect.
+    pub fn begin_inspection(id: Id, operation: Id) -> Result<Self> {
+        Self::new(RestoreDestination::Inspection(None), id, operation)
+    }
+    fn new(destination: RestoreDestination, id: Id, operation: Id) -> Result<Self> {
+        require(id != [0; 32] && operation != [0; 32])?;
         Ok(Self {
-            directory: directory.into(),
+            destination,
+            context: None,
             id,
             operation,
             life: RestoreLifecycle {
@@ -260,8 +306,39 @@ impl RestoreOpening {
             completed: false,
         })
     }
+    /// Select the original attempt in a privately chosen destination.
+    /// Marker and intent are lookup claims only: open or resume must still
+    /// authenticate the exact Vault candidate and its intent digest.
+    pub fn begin_existing(directory: &Path) -> Result<(Self, [u8; 16])> {
+        let (id, operation, slot) = InactiveMasterRecovery::select_original(directory)?;
+        Ok((Self::begin(directory, id, operation)?, slot))
+    }
+    /// Bind a retry to an operation retained by the native host before the
+    /// original staging call. Protected opening still authenticates the intent.
+    pub fn require_original_operation(&self, original: Id) -> Result<()> {
+        self.check()?;
+        require(
+            matches!(self.destination, RestoreDestination::Direct(_)) && self.operation == original,
+        )
+    }
     pub fn lifecycle_handle(&self) -> RestoreLifecycle {
         self.life.clone()
+    }
+    /// Bind a desktop launch's independently selected network, configuration,
+    /// profile and genesis. It must occur before any package or Vault opening.
+    pub fn with_context(mut self, context: [Id; 4]) -> Result<Self> {
+        self.check()?;
+        require(self.context.is_none() && context.iter().all(|id| *id != [0; 32]))?;
+        self.context = Some(context);
+        Ok(self)
+    }
+    fn destination(&self) -> Result<&Path> {
+        match &self.destination {
+            RestoreDestination::Direct(path) | RestoreDestination::Inspection(Some((path, _))) => {
+                Ok(path)
+            }
+            RestoreDestination::Inspection(None) => Err(WalletError::RecoveryGuarded),
+        }
     }
     fn check(&self) -> Result<()> {
         self.life.check()?;
@@ -294,6 +371,9 @@ impl RestoreOpening {
                 && saved.ciphertext_digest() == expectations.ciphertext_digest
                 && saved.ciphertext_len() == expectations.ciphertext_len
                 && inactive.summary() == &expectations.approval
+                && self
+                    .context
+                    .is_none_or(|context| expectations.intended.includes_context(context))
                 && inactive.matches_intended(&expectations.intended)?,
         )?;
         Ok(RestorePreview {
@@ -314,10 +394,40 @@ redacted!(
     StagedRestore
 );
 impl RestorePreview {
+    /// Native-only inspected scope. It grants no destination effect.
+    pub fn inspect_scope(&self) -> Result<&RecoveryPreview> {
+        self.opening.check()?;
+        self.opening.life.publish(|| self.inactive.summary())
+    }
+    pub fn captured_rows(&self) -> Result<Vec<RestoreRow>> {
+        self.opening.check()?;
+        let rows = captured_rows(
+            self.inactive.inventory_package().catalog(),
+            self.inactive.summary(),
+        );
+        self.opening.life.publish(|| rows)
+    }
+    /// Add a fresh destination to a destination-free inspection without
+    /// repeating package acquisition. Existing original attempts cannot move.
+    pub fn select_destination(&mut self, destination: &Path) -> Result<()> {
+        self.opening.check()?;
+        require(matches!(
+            self.opening.destination,
+            RestoreDestination::Inspection(_)
+        ))?;
+        let parent = InactiveMasterRecovery::check_new_destination(destination)?;
+        self.opening.check()?;
+        let life = self.opening.life.clone();
+        life.publish(|| {
+            self.opening.destination =
+                RestoreDestination::Inspection(Some((destination.into(), parent)));
+        })
+    }
     pub fn native_consent(&self, password_slot: [u8; 16]) -> Result<RestoreConsent<'_>> {
         self.opening.check()?;
+        let destination = self.opening.destination()?;
         self.opening.life.publish(|| RestoreConsent {
-            destination: &self.opening.directory,
+            destination,
             capture: self.inactive.summary(),
             password_slot,
         })
@@ -334,6 +444,7 @@ impl RestorePreview {
     }
     fn select(self, slot: [u8; 16], password: &[u8], resume: bool) -> Result<StagedRestore> {
         self.opening.check()?;
+        require(!resume || matches!(self.opening.destination, RestoreDestination::Direct(_)))?;
         let material = package::inactive_v3::InactiveV3Material::from_saved(
             &self.inactive,
             &self.source_path,
@@ -345,9 +456,14 @@ impl RestorePreview {
             ciphertext_len: self.expectations.ciphertext_len,
         };
         let mut opening = self.opening;
+        let directory = opening.destination()?;
+        let parent = match &opening.destination {
+            RestoreDestination::Inspection(Some((_, parent))) => Some(*parent),
+            _ => None,
+        };
         let custody = if resume {
             InactiveMasterRecovery::resume(
-                &opening.directory,
+                directory,
                 opening.id,
                 opening.operation,
                 &source,
@@ -358,7 +474,8 @@ impl RestorePreview {
             )?
         } else {
             InactiveMasterRecovery::stage(
-                &opening.directory,
+                directory,
+                parent,
                 opening.id,
                 opening.operation,
                 source,
@@ -387,8 +504,9 @@ impl RestoreOpening {
         setup: Id,
     ) -> Result<StagedRestore> {
         self.check()?;
+        require(self.context.is_none())?;
         InactiveMasterRecovery::resume_onboarding(
-            &self.directory,
+            self.destination()?,
             self.id,
             self.operation,
             Credential::Password { slot, password },
@@ -408,12 +526,13 @@ impl RestoreOpening {
     ) -> Result<StagedRestore> {
         self.check()?;
         let custody = InactiveMasterRecovery::open(
-            &self.directory,
+            self.destination()?,
             self.id,
             self.operation,
             Credential::Password { slot, password },
             checker,
             helpers,
+            self.context,
             &|| self.check(),
             &|work| {
                 self.life.publish(|| {
@@ -456,6 +575,64 @@ pub struct RestoreRow {
     pub financially_usable: bool,
     pub recovery: RestoreAccountRecovery,
 }
+impl RestoreRow {
+    fn captured(row: usize, origin: RestoreOrigin, included: bool) -> Self {
+        let row = row as u32;
+        let material = if included {
+            RestoreMaterial::Included
+        } else {
+            RestoreMaterial::Missing
+        };
+        let gap = match (origin, material) {
+            (RestoreOrigin::Derived, RestoreMaterial::Included) => None,
+            (RestoreOrigin::Derived, RestoreMaterial::Missing) => {
+                Some(RestoreAccountGap::MissingFactor)
+            }
+            (RestoreOrigin::ImportedSpending | RestoreOrigin::ImportedViewing, _) => {
+                Some(RestoreAccountGap::UnsupportedOrigin)
+            }
+        };
+        Self {
+            row,
+            origin,
+            material,
+            shared_current_dependencies_established: false,
+            financially_usable: false,
+            recovery: RestoreAccountRecovery {
+                row,
+                stage: RestoreRecoveryStage::NotPrepared,
+                gap,
+                last_verified_height: None,
+                retained_writer_generation: None,
+            },
+        }
+    }
+}
+fn captured_rows(
+    snapshot: &cec_wallet_catalog::ImportedSnapshot,
+    summary: &RecoveryPreview,
+) -> Vec<RestoreRow> {
+    let mut rows = Vec::new();
+    for account in snapshot.accounts() {
+        rows.push(RestoreRow::captured(
+            rows.len(),
+            RestoreOrigin::Derived,
+            summary.accounts.iter().any(|row| row.path == account.path),
+        ));
+    }
+    for imported in snapshot.imports() {
+        let origin = match imported.command.metadata.origin {
+            cec_wallet_catalog::ImportedOrigin::Spending => RestoreOrigin::ImportedSpending,
+            cec_wallet_catalog::ImportedOrigin::Viewing => RestoreOrigin::ImportedViewing,
+        };
+        let included = summary
+            .current
+            .as_ref()
+            .is_some_and(|current| current.imports.iter().any(|row| row.receipt == *imported));
+        rows.push(RestoreRow::captured(rows.len(), origin, included));
+    }
+    rows
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RestoreProgress {
     pub rows: Vec<RestoreRow>,
@@ -474,6 +651,16 @@ pub struct RestoreProgress {
     pub local_acquisition: LocalAcquisitionState,
     pub retry_eligible: bool,
     pub recovery: Option<RestoreRecoveryObservation>,
+}
+/// Authenticated identity of the original staged job and its captured bytes.
+/// It excludes the root, Catalog trust, private record data and native paths.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RestoredSourceIdentity {
+    pub operation: Id,
+    pub package_id: Id,
+    pub content_digest: Id,
+    pub ciphertext_digest: Id,
+    pub ciphertext_len: u64,
 }
 /// Exact native-only metadata enrollment. A positive answer applies only to
 /// this authenticated opening, not a backup-restored or unattended grant.
@@ -642,6 +829,19 @@ impl StagedRestore {
     pub(crate) fn publish_promotion<T>(&self, work: impl FnOnce() -> T) -> Result<T> {
         self.life.publish(work)
     }
+    /// Deliberate readback from the exact protected destination. The saved
+    /// package, original installation and package credential are unnecessary.
+    pub fn source_identity(&self) -> Result<RestoredSourceIdentity> {
+        self.life.check()?;
+        let (source, operation) = self.custody.captured_source()?;
+        self.life.publish(|| RestoredSourceIdentity {
+            operation,
+            package_id: source.package_id,
+            content_digest: self.custody.material().summary().content_digest,
+            ciphertext_digest: source.ciphertext_digest,
+            ciphertext_len: source.ciphertext_len,
+        })
+    }
 
     /// Pure projection of already authenticated local results: no acquisition,
     /// KDF, provider calls, writes or new trust is performed here.
@@ -649,69 +849,12 @@ impl StagedRestore {
         self.life.check()?;
         let material = self.custody.material();
         let summary = material.summary();
-        let snapshot = material.snapshot();
-        let mut rows = Vec::new();
-        for account in snapshot.accounts() {
-            rows.push(RestoreRow {
-                row: rows.len() as u32,
-                origin: RestoreOrigin::Derived,
-                material: if summary.accounts.iter().any(|a| a.path == account.path) {
-                    RestoreMaterial::Included
-                } else {
-                    RestoreMaterial::Missing
-                },
-                shared_current_dependencies_established: false,
-                financially_usable: false,
-                recovery: RestoreAccountRecovery {
-                    row: rows.len() as u32,
-                    stage: RestoreRecoveryStage::NotPrepared,
-                    gap: None,
-                    last_verified_height: None,
-                    retained_writer_generation: None,
-                },
-            });
-        }
-        for imported in snapshot.imports() {
-            rows.push(RestoreRow {
-                row: rows.len() as u32,
-                origin: match imported.command.metadata.origin {
-                    cec_wallet_catalog::ImportedOrigin::Spending => RestoreOrigin::ImportedSpending,
-                    cec_wallet_catalog::ImportedOrigin::Viewing => RestoreOrigin::ImportedViewing,
-                },
-                material: if summary
-                    .current
-                    .as_ref()
-                    .is_some_and(|c| c.imports.iter().any(|i| i.receipt == *imported))
-                {
-                    RestoreMaterial::Included
-                } else {
-                    RestoreMaterial::Missing
-                },
-                shared_current_dependencies_established: false,
-                financially_usable: false,
-                recovery: RestoreAccountRecovery {
-                    row: rows.len() as u32,
-                    stage: RestoreRecoveryStage::NotPrepared,
-                    gap: None,
-                    last_verified_height: None,
-                    retained_writer_generation: None,
-                },
-            });
-        }
+        let mut rows = captured_rows(material.snapshot(), summary);
         let current_catalog = self
             .recovery
             .as_ref()
             .is_some_and(|r| r.current_catalog_established);
         for row in &mut rows {
-            row.recovery.gap = match (row.origin, row.material) {
-                (RestoreOrigin::Derived, RestoreMaterial::Missing) => {
-                    Some(RestoreAccountGap::MissingFactor)
-                }
-                (RestoreOrigin::ImportedSpending | RestoreOrigin::ImportedViewing, _) => {
-                    Some(RestoreAccountGap::UnsupportedOrigin)
-                }
-                _ => None,
-            };
             if let Some(observed) = self
                 .recovery
                 .as_ref()
@@ -897,8 +1040,9 @@ impl RestoreOpening {
         helpers: &cec_disclosure::account_view::PinnedHelpers,
     ) -> Result<StagedRestore> {
         self.check()?;
+        require(self.context.is_none())?;
         InactiveMasterRecovery::resume_policy(
-            &self.directory,
+            self.destination()?,
             self.id,
             self.operation,
             mutation,
@@ -994,6 +1138,7 @@ pub(crate) fn exercise_durable_lock(
     };
     let result = InactiveMasterRecovery::stage(
         &target,
+        None,
         [91; 32],
         [92; 32],
         source,

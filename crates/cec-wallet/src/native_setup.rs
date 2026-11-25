@@ -1175,19 +1175,7 @@ impl NativeSetup {
         intended: &crate::wallet_recovery_package::IntendedCapture,
     ) -> Result<()> {
         let c = self.intent.context.as_ref().ok_or(WalletError::Network)?;
-        require(
-            intended.accounts.iter().any(|a| {
-                a.expected.network == c.network
-                    && a.expected.config == c.configuration
-                    && a.expected.profile == c.profile
-                    && a.expected.genesis == c.genesis
-            }) || intended.current.as_ref().is_some_and(|current| {
-                current
-                    .imports
-                    .iter()
-                    .any(|i| context_identity(&i.receipt.command.metadata.identity) == *c)
-            }),
-        )
+        require(intended.includes_context([c.network, c.configuration, c.profile, c.genesis]))
     }
     fn check_preview_context(
         &self,

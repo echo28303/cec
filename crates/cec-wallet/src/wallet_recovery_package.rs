@@ -83,6 +83,24 @@ pub struct IntendedCapture {
     /// Exact default-included personal snapshot; absent only for distinct historical purposes.
     pub personal: Option<PersonalCaptureSummary>,
 }
+impl IntendedCapture {
+    pub(crate) fn includes_context(&self, context: [[u8; 32]; 4]) -> bool {
+        self.accounts.iter().any(|row| {
+            let selected = &row.expected;
+            [selected.network, selected.config, selected.profile, selected.genesis] == context
+        }) || self.current.as_ref().is_some_and(|current| {
+            current.imports.iter().any(|row| {
+                let selected = &row.receipt.command.metadata.identity;
+                [
+                    selected.network,
+                    selected.configuration,
+                    selected.profile,
+                    selected.genesis,
+                ] == context
+            })
+        })
+    }
+}
 /// Nonsecret exact snapshot commitment. Inclusion is explicit even when the
 /// authenticated snapshot contains no records; absent is never treated as empty.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

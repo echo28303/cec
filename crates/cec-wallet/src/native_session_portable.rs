@@ -258,6 +258,22 @@ fn protected_read(
         .open(path, RecordPurpose::RecoveryArtifact, &encrypted, max)
         .map_err(|_| WalletError::RecoveryGuarded)
 }
+fn original_candidate(
+    records: &SelectedRecordKey,
+    path: &Path,
+    plan: &PortablePlan,
+    binding: Id,
+) -> Result<PortableCandidate> {
+    let raw = protected_read(records, path, CANDIDATE_MAX)?;
+    let mut r = Reader(&raw);
+    require(r.take(8)? == b"CECS05C1" && r.id()? == binding)?;
+    let candidate = PortableCandidate::from_retained(
+        plan,
+        r.bytes(crate::wallet_recovery_package::MAX_CIPHERTEXT)?,
+    )?;
+    require(r.0.is_empty())?;
+    Ok(candidate)
+}
 fn retain_exact(records: &SelectedRecordKey, path: &Path, raw: &[u8], max: usize) -> Result<()> {
     if files::exists(path)? {
         require(protected_read(records, path, max)?.as_slice() == raw)?;
@@ -399,6 +415,63 @@ impl RecoveryAdmission<'_> {
 }
 
 impl NativeWallet {
+    /// Read already published bytes against the retained frozen candidate.
+    /// This never recaptures the source, enrolls a factor, seals or publishes.
+    pub(super) fn readback_composed_saved(
+        &self,
+        session: &Session,
+        current: Credential<'_>,
+        own_original: Option<&setup::CreateWallet>,
+        path: &Path,
+        expected: &SavedCopyExpectation,
+    ) -> Result<(Id, u64)> {
+        self.authority.check_session(session).map_err(refused)?;
+        let destination = FrozenDestination::capture(path)?;
+        require(!destination.path.starts_with(&self.directory))?;
+        let parent = path.parent().ok_or(WalletError::Permissions)?;
+        let custody =
+            ProtectedSetup::open(&self.directory, self.vault_id, borrow_credential(&current))?;
+        require(custody.generation() == self.configuration_generation)?;
+        let records = custody
+            .composed_source_records(current, own_original)?
+            .portable_continuation(expected.plan.package_id(), parent)
+            .map_err(refused)?;
+        let retained_plan = parent.join(format!(
+            "portable-recovery-{}.plan",
+            hex::encode(expected.plan.package_id())
+        ));
+        let operation =
+            FrozenOperation::decode(&protected_read(&records, &retained_plan, PLAN_MAX)?)?;
+        require(
+            operation.generation == custody.generation()
+                && operation.destination.path.as_os_str() == path.as_os_str()
+                && operation.destination.device == destination.device
+                && operation.destination.inode == destination.inode
+                && operation.plan.encode() == expected.plan.encode()
+                && operation.preview == expected.preview
+                && serde_json::to_vec(&IntendedRecord::new(&operation.intended)).map_err(refused)?
+                    == serde_json::to_vec(&IntendedRecord::new(&expected.intended))
+                        .map_err(refused)?,
+        )?;
+        let (_, retained_candidate) = operation.paths();
+        let candidate = original_candidate(
+            &records,
+            &retained_candidate,
+            &operation.plan,
+            operation.binding()?,
+        )?;
+        self.authority.check_session(session).map_err(refused)?;
+        files::resync_bound(
+            path,
+            candidate.as_bytes(),
+            (destination.device, destination.inode),
+        )?;
+        let identity = (candidate.ciphertext_digest(), candidate.as_bytes().len() as u64);
+        self.authority
+            .publish_session(session, || identity)
+            .map_err(refused)
+    }
+
     /// The source remains inactive. This only captures and protects a frozen
     /// plan/body; no provider operation or destination publication occurs here.
     #[allow(clippy::too_many_arguments)]
@@ -795,15 +868,7 @@ impl NativeWallet {
         )?;
         admission.consume(self, session, binding)?;
         let candidate = if files::exists(&retained)? {
-            let raw = protected_read(&records, &retained, CANDIDATE_MAX)?;
-            let mut r = Reader(&raw);
-            require(r.take(8)? == b"CECS05C1" && r.id()? == binding)?;
-            let candidate = PortableCandidate::from_retained(
-                &operation.plan,
-                r.bytes(crate::wallet_recovery_package::MAX_CIPHERTEXT)?,
-            )?;
-            require(r.0.is_empty())?;
-            candidate
+            original_candidate(&records, &retained, &operation.plan, binding)?
         } else {
             // A missing saved candidate after any destination publication is an
             // uncertain outcome, never permission to generate replacement bytes.

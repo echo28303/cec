@@ -1,5 +1,6 @@
 //! Explicit local copy acquisition and mutation; display uses cached facts only.
 use super::*;
+use crate::native_restore_staging::RestoreExpectations;
 pub use crate::protected_setup::copies::CopyFailure;
 use crate::protected_setup::copies::{
     CopyCapture, CopyChange, CopyMutation, CopySnapshot, CopyStore,
@@ -247,6 +248,58 @@ impl NativeWallet {
         )?;
         self.copy_list(session, records)
     }
+    /// Check that a trusted pick identifies the same exact registered path.
+    /// This is selection confirmation only; verification opens the file itself.
+    pub fn check_saved_copy_path(
+        &self,
+        session: &Session,
+        records: &CopyRecords,
+        copy: Id,
+        path: &Path,
+    ) -> Result<()> {
+        self.check_copies(session, records)?;
+        let row = records.snapshot.copy(copy)?;
+        if row.path.as_os_str() != path.as_os_str() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.check_copies(session, records)
+    }
+    /// Retain a private, independent restore input from the actual protected
+    /// verification history. It still needs a separately trusted digest at
+    /// restore time, and it grants no current availability or spendability.
+    /// Exact retries preserve the same file and refuse an occupied mismatch.
+    pub fn retain_saved_copy_expectations(
+        &self,
+        session: &Session,
+        records: &CopyRecords,
+        copy: Id,
+        path: &Path,
+    ) -> Result<Id> {
+        self.check_copies(session, records)?;
+        if path.starts_with(&self.directory)
+            || records.pending.is_some()
+            || records.refresh != ObservationState::RetainedLocal
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let row = records.snapshot.copy(copy)?;
+        let receipt = row
+            .last_success
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let capture = records.snapshot.capture(row.capture)?;
+        let expected = SavedCopyExpectation::decode(&capture.expectations)?;
+        let restore = RestoreExpectations::new(
+            expected.plan,
+            expected.intended,
+            expected.preview,
+            receipt.digest,
+            receipt.len,
+        )?;
+        self.authority
+            .publish_session(session, || restore.retain_selected(path))
+            .map_err(refused)?
+    }
     /// Save through the existing frozen candidate/seal-marker path. The result
     /// remains Saved until a separate owning file opening succeeds.
     #[allow(clippy::too_many_arguments)]
@@ -291,6 +344,43 @@ impl NativeWallet {
         if Id::from(Sha256::digest(&raw)) != digest {
             return Err(WalletError::RecoveryGuarded);
         }
+        self.record_saved_copy(session, records, copy, digest, raw.len() as u64)?;
+        self.authority
+            .publish_session(session, || digest)
+            .map_err(refused)
+    }
+    /// Reconcile landed bytes and the same Saved bookkeeping operation after
+    /// an uncertain export. The current source factor unlocks the original
+    /// frozen candidate only. Missing/mismatched output remains guarded.
+    pub fn reconcile_exported_saved_copy(
+        &self,
+        session: &Session,
+        records: &mut CopyRecords,
+        copy: Id,
+        current: Credential<'_>,
+        own_original: Option<&setup::CreateWallet>,
+    ) -> Result<CopyRecordsView> {
+        self.check_copies(session, records)?;
+        let row = records.snapshot.copy(copy)?;
+        let capture = records.snapshot.capture(row.capture)?;
+        let expected = SavedCopyExpectation::decode(&capture.expectations)?;
+        let (digest, len) =
+            self.readback_composed_saved(session, current, own_original, &row.path, &expected)?;
+        match row.ciphertext {
+            None => self.record_saved_copy(session, records, copy, digest, len)?,
+            Some(identity) if identity == (digest, len) => (),
+            Some(_) => return Err(WalletError::RecoveryGuarded),
+        }
+        self.copy_list(session, records)
+    }
+    fn record_saved_copy(
+        &self,
+        session: &Session,
+        records: &mut CopyRecords,
+        copy: Id,
+        digest: Id,
+        len: u64,
+    ) -> Result<()> {
         let mut hash = Sha256::new();
         hash.update(b"CEC-W06-SAVED-OBSERVATION-v1");
         hash.update(copy);
@@ -302,12 +392,9 @@ impl NativeWallet {
             CopyChange::Saved {
                 copy_id: copy,
                 digest,
-                len: raw.len() as u64,
+                len,
             },
-        )?;
-        self.authority
-            .publish_session(session, || digest)
-            .map_err(refused)
+        )
     }
     /// Reverify original bytes using the original capture, without recapturing
     /// current source metadata or using local unlock enrollment as a credential.
@@ -534,11 +621,20 @@ impl NativeWallet {
         records: &mut CopyRecords,
         operation: Id,
     ) -> Result<CopyRecordsView> {
+        self.set_copy_verification_postponed(session, records, operation, true)
+    }
+    pub fn set_copy_verification_postponed(
+        &self,
+        session: &Session,
+        records: &mut CopyRecords,
+        operation: Id,
+        postponed: bool,
+    ) -> Result<CopyRecordsView> {
         self.mutate_copies(
             session,
             records,
             operation,
-            CopyChange::Postpone { postponed: true },
+            CopyChange::Postpone { postponed },
         )?;
         self.copy_list(session, records)
     }

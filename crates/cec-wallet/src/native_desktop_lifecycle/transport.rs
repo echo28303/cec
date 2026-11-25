@@ -196,6 +196,9 @@ impl InheritedDesktopLifecycle {
     pub fn bind_catalog(&self, lifecycle: crate::native_catalog::CatalogLifecycle) -> Result<()> {
         self.state.bind(Sink::Catalog(lifecycle))
     }
+    pub fn bind_restore(&self, lifecycle: RestoreLifecycle) -> Result<()> {
+        self.state.bind(Sink::Restore(lifecycle))
+    }
     pub(crate) fn bind_authority(&self, authority: Arc<InteractiveAuthority>) -> Result<()> {
         self.state.bind(Sink::Authority(authority))
     }

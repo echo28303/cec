@@ -280,7 +280,7 @@ fn random<const N: usize>() -> Result<[u8; N]> {
     OsRng.try_fill_bytes(&mut bytes).map_err(|_| Error::Io)?;
     Ok(bytes)
 }
-fn password_limit(password: &[u8]) -> Result<()> {
+pub(crate) fn password_limit(password: &[u8]) -> Result<()> {
     // Blank is an error, never an implicit mode change. All other bytes are
     // exact, including whitespace, UTF-8 or non-UTF-8; no normalization.
     if password.is_empty() || password.len() > 1024 {

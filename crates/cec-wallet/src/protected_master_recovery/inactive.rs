@@ -118,9 +118,11 @@ fn path_check(directory: &Path) -> Result<()> {
     )?;
     setup::private_directory(directory)
 }
-fn read_intent(directory: &Path, id: Id) -> Result<(Intent, Id)> {
+fn read_selected_intent(directory: &Path) -> Result<(Intent, Id)> {
     path_check(directory)?;
-    require(local_custody::read_marker(directory).map_err(refused)? == Some(id))?;
+    let id = local_custody::read_marker(directory)
+        .map_err(refused)?
+        .ok_or(WalletError::RecoveryGuarded)?;
     let raw = files::read(&directory.join(INTENT), 16384)?;
     let intent: Intent = serde_json::from_slice(&raw).map_err(refused)?;
     let metadata = std::fs::symlink_metadata(directory).map_err(refused)?;
@@ -128,6 +130,7 @@ fn read_intent(directory: &Path, id: Id) -> Result<(Intent, Id)> {
         intent.schema == 1
             && intent.purpose == "inactive-fullwallet-v3"
             && intent.id == id
+            && id != [0; 32]
             && intent.operation != [0; 32]
             && intent.source.package_id != [0; 32]
             && intent.source.ciphertext_digest != [0; 32]
@@ -137,6 +140,11 @@ fn read_intent(directory: &Path, id: Id) -> Result<(Intent, Id)> {
             && intent.inode == metadata.ino(),
     )?;
     Ok((intent, hash(&raw)))
+}
+fn read_intent(directory: &Path, id: Id) -> Result<(Intent, Id)> {
+    let (intent, digest) = read_selected_intent(directory)?;
+    require(intent.id == id)?;
+    Ok((intent, digest))
 }
 fn onboarding_mutation(intent: Id, id: Id, setup: Id) -> Id {
     let mut hash = Sha256::new();
@@ -206,21 +214,11 @@ pub(super) fn authenticate_promoted_parent(
     vault.configuration_check().map_err(vault_error)
 }
 impl InactiveMasterRecovery {
-    pub(crate) fn stage(
-        directory: &Path,
-        id: Id,
-        operation: Id,
-        source: SourceBinding,
-        material: InactiveV3Material,
-        intended: &IntendedCapture,
-        method: Protection<'_>,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<Self> {
-        let slot = match &method {
-            Protection::Password { slot, .. } => *slot,
-            _ => return Err(WalletError::RecoveryGuarded),
-        };
-        require(id != [0; 32] && operation != [0; 32] && !directory.exists())?;
+    pub(crate) fn select_original(directory: &Path) -> Result<(Id, Id, [u8; 16])> {
+        let (intent, _) = read_selected_intent(directory)?;
+        Ok((intent.id, intent.operation, intent.slot))
+    }
+    fn destination_parent(directory: &Path) -> Result<(u64, u64)> {
         let parent = directory.parent().ok_or(WalletError::Permissions)?;
         require(
             directory.is_absolute()
@@ -234,6 +232,39 @@ impl InactiveMasterRecovery {
                 && std::fs::canonicalize(parent).map_err(refused)? == parent,
         )?;
         setup::private_directory(parent)?;
+        let metadata = std::fs::symlink_metadata(parent).map_err(refused)?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    pub(crate) fn check_new_destination(directory: &Path) -> Result<(u64, u64)> {
+        let parent = Self::destination_parent(directory)?;
+        match std::fs::symlink_metadata(directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(parent),
+            _ => Err(WalletError::RecoveryGuarded),
+        }
+    }
+
+    pub(crate) fn stage(
+        directory: &Path,
+        expected_parent: Option<(u64, u64)>,
+        id: Id,
+        operation: Id,
+        source: SourceBinding,
+        material: InactiveV3Material,
+        intended: &IntendedCapture,
+        method: Protection<'_>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
+        let slot = match &method {
+            Protection::Password { slot, password } => {
+                vault::password_limit(password).map_err(vault_error)?;
+                require(*slot != [0; 16])?;
+                *slot
+            }
+            _ => return Err(WalletError::RecoveryGuarded),
+        };
+        require(id != [0; 32] && operation != [0; 32])?;
+        let parent = Self::check_new_destination(directory)?;
+        require(expected_parent.is_none_or(|expected| expected == parent))?;
         require(
             source.package_id == material.package_id()?
                 && source.ciphertext_digest == material.ciphertext_digest()?
@@ -248,7 +279,9 @@ impl InactiveMasterRecovery {
         let plaintext = Zeroizing::new(serde_json::to_vec(&captured).map_err(refused)?);
         require(plaintext.len() <= MAX_BODY)?;
         check()?;
+        require(Self::check_new_destination(directory)? == parent)?;
         setup::new_directory(directory)?;
+        require(Self::destination_parent(directory)? == parent)?;
         path_check(directory)?;
         let metadata = std::fs::symlink_metadata(directory).map_err(refused)?;
         let intent = Intent {
@@ -392,6 +425,7 @@ impl InactiveMasterRecovery {
         credential: Credential<'_>,
         checker: &OfflineChecker,
         helpers: &cec_disclosure::account_view::PinnedHelpers,
+        context: Option<[Id; 4]>,
         check: &dyn Fn() -> Result<()>,
         publish: &dyn Fn(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<Self> {
@@ -429,9 +463,11 @@ impl InactiveMasterRecovery {
         let intended: IntendedRecord =
             serde_json::from_slice(&serde_json::to_vec(&captured.intended).map_err(refused)?)
                 .map_err(refused)?;
+        let intended = intended.intended()?;
+        require(context.is_none_or(|context| intended.includes_context(context)))?;
         let material = InactiveV3Material::revalidate(
             Zeroizing::new(captured.raw.clone()),
-            &intended.intended()?,
+            &intended,
             checker,
             helpers,
         )?;
@@ -522,6 +558,11 @@ impl InactiveMasterRecovery {
         let data = self.load_payload(digest)?;
         external_swap::check_presence(&self.directory, &data)?;
         Ok(data)
+    }
+    pub(crate) fn captured_source(&self) -> Result<(SourceBinding, Id)> {
+        let (intent, digest) = read_intent(&self.directory, self.id)?;
+        self.load_payload(digest)?;
+        Ok((intent.source, intent.operation))
     }
     fn load_payload(&self, digest: Id) -> Result<InactivePayload> {
         let data: InactivePayload =
@@ -958,6 +999,7 @@ pub(crate) fn exercise_original_candidate(
     assert!(
         InactiveMasterRecovery::stage(
             &destination,
+            None,
             [82; 32],
             [83; 32],
             binding(),
@@ -1154,6 +1196,7 @@ pub(crate) fn exercise_original_candidate(
             credential(),
             checker,
             helpers,
+            None,
             &|| Ok(()),
             &|work| work(),
         )
@@ -1194,6 +1237,7 @@ pub(crate) fn exercise_original_candidate(
         credential(),
         checker,
         helpers,
+        None,
         &|| Ok(()),
         &|work| work(),
     )
@@ -1231,6 +1275,7 @@ pub(crate) fn exercise_original_candidate(
             credential(),
             checker,
             helpers,
+            None,
             &|| Ok(()),
             &|work| work(),
         )
@@ -1250,6 +1295,7 @@ pub(crate) fn exercise_original_candidate(
             credential(),
             checker,
             helpers,
+            None,
             &|| Ok(()),
             &|work| work(),
         )

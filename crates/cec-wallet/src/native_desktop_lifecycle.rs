@@ -14,6 +14,7 @@
 use crate::{
     Result, WalletError,
     interactive_authority::InteractiveAuthority,
+    native_restore_staging::RestoreLifecycle,
     native_session::{LifecycleEvent, NativeLifecycle, OpeningLifecycle},
 };
 use std::sync::{
@@ -26,6 +27,7 @@ enum Sink {
     #[cfg(test)]
     ObservedOpening(OpeningLifecycle, Arc<hardware_test::Observation>),
     Catalog(crate::native_catalog::CatalogLifecycle),
+    Restore(RestoreLifecycle),
     #[cfg(target_os = "linux")]
     Pipe(Arc<transport::PipeSink>),
     Opening(OpeningLifecycle),
@@ -39,6 +41,7 @@ impl Sink {
             #[cfg(test)]
             Self::ObservedOpening(v, _) => v.notify(event),
             Self::Catalog(v) => v.notify(event),
+            Self::Restore(v) => v.notify(event),
             #[cfg(target_os = "linux")]
             Self::Pipe(v) => {
                 v.revoke();
@@ -83,6 +86,10 @@ impl NativeDesktopLifecycle {
     /// exact subsequent opaque stages. Attach before the first prompt.
     pub fn subscribe_catalog(lifecycle: crate::native_catalog::CatalogLifecycle) -> Result<Self> {
         Self::start(Sink::Catalog(lifecycle))
+    }
+    /// Attach before selecting restore inputs or prompting for a factor.
+    pub fn subscribe_restore(lifecycle: RestoreLifecycle) -> Result<Self> {
+        Self::start(Sink::Restore(lifecycle))
     }
     /// Trusted recovered-owner host seam. Retain this handle alongside the exact
     /// authority through restore and cold-open session handoffs. The host still
