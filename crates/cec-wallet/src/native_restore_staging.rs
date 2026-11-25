@@ -316,10 +316,13 @@ impl RestoreOpening {
     /// Bind a retry to an operation retained by the native host before the
     /// original staging call. Protected opening still authenticates the intent.
     pub fn require_original_operation(&self, original: Id) -> Result<()> {
+        require(self.original_operation()? == original)
+    }
+    /// Lookup identity only until protected destination authentication passes.
+    pub fn original_operation(&self) -> Result<Id> {
         self.check()?;
-        require(
-            matches!(self.destination, RestoreDestination::Direct(_)) && self.operation == original,
-        )
+        require(matches!(self.destination, RestoreDestination::Direct(_)))?;
+        Ok(self.operation)
     }
     pub fn lifecycle_handle(&self) -> RestoreLifecycle {
         self.life.clone()

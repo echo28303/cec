@@ -34,6 +34,10 @@ impl PortableRecoveryAction {
     pub fn package_id(&self) -> Id {
         self.operation.plan.package_id()
     }
+    /// Exact frozen destination for trusted native review only.
+    pub fn destination(&self) -> &Path {
+        &self.operation.destination.path
+    }
     pub(crate) fn portable_plan(&self) -> &PortablePlan {
         &self.operation.plan
     }
@@ -72,13 +76,23 @@ impl PortableRecoveryAction {
         })
     }
     pub(super) fn copy_destination(&self) -> &Path {
-        &self.operation.destination.path
+        self.destination()
     }
     pub(super) fn check_copy_session(&self, wallet: &NativeWallet) -> Result<()> {
         wallet
             .authority
             .check_session(&self.session)
             .map_err(refused)
+    }
+    pub(super) fn check_copy_resume_output(&self) -> Result<()> {
+        self.operation.destination.recheck()?;
+        let (plan, candidate) = self.operation.paths();
+        if files::exists(self.destination())?
+            || (!files::exists(&candidate)? && files::exists(&plan.with_extension("seal-attempt"))?)
+        {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        Ok(())
     }
 }
 

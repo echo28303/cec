@@ -264,6 +264,47 @@ impl NativeWallet {
         }
         self.check_copies(session, records)
     }
+    /// Obtain a new exact native review of the registered original. A present
+    /// output requires readback. A consumed seal without a retained candidate
+    /// is uncertain. Neither condition authorizes another original.
+    pub fn resume_registered_saved_copy(
+        &self,
+        session: &Session,
+        records: &CopyRecords,
+        copy: Id,
+        current: Credential<'_>,
+        checker: &OfflineChecker,
+        helpers: &cec_disclosure::account_view::PinnedHelpers,
+    ) -> Result<PortableRecoveryAction> {
+        self.check_copies(session, records)?;
+        if records.pending.is_some() || records.refresh != ObservationState::RetainedLocal {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        let row = records.snapshot.copy(copy)?;
+        if row.ciphertext.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let capture = records.snapshot.capture(row.capture)?;
+        let parent = row.path.parent().ok_or(WalletError::Permissions)?;
+        let action = self.resume_composed_recovery(
+            session,
+            current,
+            None,
+            capture.package_id,
+            parent,
+            checker,
+            helpers,
+        )?;
+        if action.destination().as_os_str() != row.path.as_os_str()
+            || action.copy_expectation()?.encode()?.as_slice() != capture.expectations.as_slice()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        action.check_copy_resume_output()?;
+        self.authority
+            .publish_session(session, || action)
+            .map_err(refused)
+    }
     /// Retain a private, independent restore input from the actual protected
     /// verification history. It still needs a separately trusted digest at
     /// restore time, and it grants no current availability or spendability.
@@ -643,14 +684,19 @@ impl NativeWallet {
         self.check_copies(session, records)?;
         let result = records
             .store
-            .snapshot(|| self.check_copies(session, records));
+            .snapshot_for_reconciliation(|| self.check_copies(session, records));
         self.authority
             .publish_session(session, || match result {
-                Ok(snapshot) => {
+                Ok((snapshot, pending)) => {
                     records.snapshot = snapshot;
-                    records.refresh = ObservationState::RetainedLocal;
-                    records.pending = None;
-                    Ok(())
+                    records.pending = pending;
+                    if pending.is_some() {
+                        records.refresh = ObservationState::Guarded;
+                        Err(WalletError::PersistenceUncertain)
+                    } else {
+                        records.refresh = ObservationState::RetainedLocal;
+                        Ok(())
+                    }
                 }
                 Err(error) => {
                     records.refresh = ObservationState::Guarded;
