@@ -32,6 +32,10 @@ use std::{
 
 const SLOT: [u8; 16] = [0xa7; 16];
 
+#[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+#[path = "dpos_s08_stopped_wallet_audit.rs"]
+mod gui_stopped_audit;
+
 #[derive(Deserialize)]
 struct Request {
     phase: String,
@@ -662,7 +666,11 @@ async fn live_owner_phase() {
             | "s08-gui-fixture-accounting-before"
             | "s08-gui-fixture-accounting-after"
     );
-    if enroll || accounting {
+    let audit_gui_owner = cfg!(all(
+        target_os = "linux",
+        feature = "wallet-accounts-candidate"
+    )) && request.phase == "s08-gui-fixture-audit-owner";
+    if enroll || accounting || audit_gui_owner {
         let prefix = if gui { "wallet-gui-s08-" } else { "w21-s06-" };
         assert!(
             s01_candidate
@@ -682,6 +690,7 @@ async fn live_owner_phase() {
         "submit" if !membership => true,
         "reserve" if membership => true,
         "continue" | "confirm" | "fixture-enroll" | "s08-gui-fixture-enroll" => false,
+        "s08-gui-fixture-audit-owner" if audit_gui_owner => false,
         "confirm-retained" | "recover-reserve" if membership => false,
         "audit" => {
             audit(root, &native, &genesis, deadline);
@@ -762,6 +771,26 @@ async fn live_owner_phase() {
         .open(credential(&password), &binding, &create, &env)
         .unwrap();
     timing("same_owner_native_open", start);
+    #[cfg(all(target_os = "linux", feature = "wallet-accounts-candidate"))]
+    if audit_gui_owner {
+        let evidence = config.parent().unwrap();
+        assert_eq!(evidence.parent(), Some(root.join("s08-gui").as_path()));
+        assert!(
+            evidence
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("owner-audit-"))
+        );
+        let report = gui_stopped_audit::read(
+            &wallet, &session, &genesis, &native, root, evidence, deadline,
+        );
+        assert!(wallet.close().unwrap().is_none());
+        println!(
+            "A7_OWNER_RESULT {}",
+            json!({"phase":request.phase, "audit":report})
+        );
+        return;
+    }
     let guard = root.join("owner-chain-guard");
     let trust_mode =
         if initialize && !present(&vault.join("chain-trust-binding")) && !present(&guard) {
