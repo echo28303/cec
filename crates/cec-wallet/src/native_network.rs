@@ -154,6 +154,7 @@ pub enum ReleaseDefault {
     Production { mainnet: Id },
     PublicTestnet { testnet: Id },
 }
+#[derive(Clone)]
 pub struct NetworkConfiguration {
     installed: Vec<InstalledNetwork>,
     default: Id,
@@ -220,6 +221,10 @@ impl NetworkConfiguration {
     }
     pub(crate) fn default_context(&self) -> AccountContext {
         self.default_selection().context.into()
+    }
+
+    pub(crate) fn default_id(&self) -> Id {
+        self.default
     }
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -846,11 +851,11 @@ impl NativeNetwork {
         .map(|(network, _)| network)
     }
 
-    /// Recover an admitted verified receiving, Repeat, request or batch draft
-    /// write interrupted after its
-    /// authenticated candidate was recorded. Requires a freshly selected
-    /// operational account and the independently intended installed network.
-    /// Refuses unrelated pending operations and never creates a new intent.
+    /// Recover an admitted verified draft or local app proposal interrupted
+    /// after its authenticated candidate was recorded. Requires a freshly
+    /// selected operational account and the independently intended installed
+    /// network. Refuses unrelated pending operations and never creates a new
+    /// intent. An app request keeps its receipt, independent of owner edits.
     #[allow(clippy::too_many_arguments)]
     pub fn open_saved_recover_draft(
         directory: &Path,
@@ -951,6 +956,39 @@ impl NativeNetwork {
         Ok((network, recovered))
     }
 
+    pub(crate) fn recognize_interrupted_app_draft(
+        selected: &[u8],
+        candidate: &[u8],
+        account: &AccountRoute,
+        expected_network: Id,
+        operation: Id,
+        intent: Id,
+    ) -> Result<bool> {
+        let before: State = serde_json::from_slice(selected).map_err(refused)?;
+        let after: State = serde_json::from_slice(candidate).map_err(refused)?;
+        if before.app_drafts == after.app_drafts {
+            return Ok(false);
+        }
+        before.validate()?;
+        require(
+            encode(&before)? == selected
+                && !before.hide_amounts
+                && before.selected.id == expected_network
+                && before.selected.context == account.identity.context
+                && !before
+                    .drafts
+                    .iter()
+                    .any(|draft| draft.account == account.identity)
+                && after
+                    .drafts
+                    .last()
+                    .is_some_and(|draft| draft.account == account.identity)
+                && local_apps::pending_draft_revision(selected, candidate, operation, intent)?
+                    == Some(operation),
+        )?;
+        Ok(true)
+    }
+
     pub(crate) fn recognize_verified_draft_candidate(
         selected: &[u8],
         candidate: &[u8],
@@ -985,7 +1023,18 @@ impl NativeNetwork {
         if before != after {
             return Err(uncertain());
         }
+        let is_app_draft = |id| before.app_drafts.iter().any(|receipt| receipt.id == id);
         let exact = if let Some((index, next)) = new {
+            if is_app_draft(next.id) {
+                let receipt = local_apps::owner_draft_edit_receipt(account, &next)?;
+                if old.as_ref().is_some_and(|(old_index, old)| {
+                    index == *old_index && local_apps::owner_draft_successor(old, &next)
+                }) && receipt.operation == operation && receipt.intent == intent
+                {
+                    return Ok(receipt);
+                }
+                return Err(uncertain());
+            }
             let current_position = old
                 .as_ref()
                 .map_or(before.drafts.len(), |(index, _)| *index);
@@ -1010,7 +1059,6 @@ impl NativeNetwork {
                     || index != current_position
                     || receipt.operation != operation
                     || receipt.intent != intent
-                    || before.app_drafts.iter().any(|old| old.id == next.id)
                 {
                     return Err(uncertain());
                 }
@@ -1019,10 +1067,6 @@ impl NativeNetwork {
             }
             if next.revision == operation
                 && index == current_position
-                && !before
-                    .app_drafts
-                    .iter()
-                    .any(|receipt| receipt.id == next.id)
                 && batch_editor::managed_draft_successor(
                     old.as_ref().map(|(_, draft)| draft),
                     &next,
@@ -1073,6 +1117,7 @@ impl NativeNetwork {
             if old.verified_input().is_none()
                 && old.batch_receiving_inputs().is_none()
                 && !old.repeat_payment
+                && !is_app_draft(old.id)
             {
                 return Err(uncertain());
             }
@@ -1469,12 +1514,16 @@ impl NativeNetwork {
         self.ordinary_balance_cached(token)?;
         let (authority, session) = self.native()?;
         authority
-            .publish_session(session, || match (&self.store, &self.snapshot) {
-                (Some(store), Some(snapshot)) => store.publish_snapshot(snapshot, publish),
-                (None, None) if (self.current)() => Ok(publish()),
-                _ => Err(WalletError::RecoveryGuarded),
-            })
+            .publish_session(session, || self.publish_selected_snapshot(publish))
             .map_err(refused)?
+    }
+
+    fn publish_selected_snapshot<T>(&self, publish: impl FnOnce() -> T) -> Result<T> {
+        match (&self.store, &self.snapshot) {
+            (Some(store), Some(snapshot)) => store.publish_snapshot(snapshot, publish),
+            (None, None) if (self.current)() => Ok(publish()),
+            _ => Err(WalletError::RecoveryGuarded),
+        }
     }
     fn replay(&mut self, operation: Id, intent: Id) -> Result<bool> {
         self.require_writable()?;
@@ -1916,6 +1965,7 @@ impl NativeNetwork {
         let source = hash(&encode(&next.account)?);
         let fixed_request = next.fixed_request_input;
         let mut state = self.state.clone();
+        require(!state.app_drafts.iter().any(|receipt| receipt.id == next.id))?;
         let snapshot = self.snapshot.as_ref().ok_or(WalletError::RecoveryGuarded)?;
         if let Some(old) = state.drafts.iter_mut().find(|d| d.id == next.id) {
             require(old.account == next.account && next.parent == Some(old.revision))?;
@@ -1938,7 +1988,7 @@ impl NativeNetwork {
             require(old.receiving_input.is_none() || handoff.is_some())?;
             *old = next;
         } else {
-            require(next.parent.is_none() && !state.app_drafts.iter().any(|r| r.id == next.id))?;
+            require(next.parent.is_none())?;
             state.drafts.push(next);
         }
         // The same state validation and store CAS own occupancy for all formats.
@@ -1988,14 +2038,11 @@ impl NativeNetwork {
         if let Some(draft) = draft {
             require(draft.account == account.identity)?;
         }
-        let app_source = draft.and_then(|d| self.local_app_draft_source(account, d.id));
+        let app_draft = draft.filter(|draft| {
+            self.state.app_drafts.iter().any(|receipt| receipt.id == draft.id)
+        });
         let format = draft.map(|d| {
-            if self
-                .state
-                .app_drafts
-                .iter()
-                .any(|receipt| receipt.id == d.id)
-            {
+            if app_draft.is_some() {
                 DraftFormat::ExternalApp
             } else if let (Some(origin), Some(input)) = (&d.repeat_origin, d.receiving_input) {
                 DraftFormat::VerifiedRepeat(input, origin.key())
@@ -2015,7 +2062,7 @@ impl NativeNetwork {
                 DraftFormat::Other
             }
         });
-        self.publish_selected(token, || {
+        let project = |app_source| {
             account.check()?;
             require(!respect_privacy || !self.state.hide_amounts)?;
             Ok(publish(draft.zip(format).map(|(d, format)| DraftView {
@@ -2027,7 +2074,17 @@ impl NativeNetwork {
                 app_source,
                 format,
             })))
-        })?
+        };
+        if let Some(draft) = app_draft {
+            self.ordinary_balance_cached(token)?;
+            let (authority, session) = self.native()?;
+            return authority.publish_session(session, || {
+                self.publish_local_app_draft_source(account, draft.id, |source| {
+                    self.publish_selected_snapshot(|| project(source))?
+                })
+            }).map_err(refused)?;
+        }
+        self.publish_selected(token, || project(None))?
     }
     pub fn draft(&self, token: &ViewToken, account: &AccountRoute, id: Id) -> Result<DraftView> {
         let draft = self
@@ -2096,6 +2153,10 @@ impl NativeNetwork {
             .ok_or(WalletError::RecoveryGuarded)?;
         require(state.drafts[index].revision == parent)?;
         require(!state.drafts[index].repeat_payment || !self.state.hide_amounts)?;
+        require(
+            !self.state.hide_amounts
+                || !state.app_drafts.iter().any(|receipt| receipt.id == id),
+        )?;
         if state.drafts[index].batch.is_some() {
             require(!resolved && !self.state.hide_amounts)?;
             self.require_batch_unhanded(account, id, parent)?;
@@ -2201,6 +2262,7 @@ impl NativeNetwork {
             .ok_or(WalletError::RecoveryGuarded)?;
         require(
             d.account.context == self.state.selected.context
+                && !self.state.app_drafts.iter().any(|receipt| receipt.id == id)
                 && inputs.len() == d.fields.rows.len()
                 && (d.batch.is_none() || d.fields.rows.len() == 1)
                 && (!d.repeat_payment || d.repeat_origin.is_some()),

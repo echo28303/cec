@@ -1,6 +1,10 @@
 //! Independent readback of one stopped ordinary Linux onboarding installation.
 use super::*;
-use crate::{installed_setup::InstalledSetup, native_share::verify_complete_receiving};
+use crate::{
+    installed_setup::InstalledSetup,
+    native_network::{DraftFormat, local_apps},
+    native_share::verify_complete_receiving,
+};
 use cec_crypto::{
     pndr_contacts::ContactPublicKey,
     pndr_nd1::{Context as DeliveryContext, Purpose as DeliveryPurpose},
@@ -80,6 +84,63 @@ fn method_audit(cut: &str, custody: &ProtectedSetup, password: &[u8]) -> Result<
     })))
 }
 
+fn local_apps_audit(
+    network: &NativeNetwork,
+    wallet: &NativeWallet,
+    session: &Session,
+    route: &AccountRoute,
+) -> Result<Value> {
+    let grants = network.local_app_grants(wallet, session, route)?;
+    let mut grant_rows = Vec::with_capacity(grants.len());
+    for grant in grants {
+        grant_rows.push(json!({
+            "label": grant.label, "fingerprint": hex::encode(grant.fingerprint),
+            "scope": hex::encode(grant.scope), "generation": hex::encode(grant.generation),
+            "digest": hex::encode(grant.digest), "revoked": grant.revoked,
+            "permissions": {"ready": grant.permissions.ready,
+                            "status": grant.permissions.read_own_draft,
+                            "create": grant.permissions.create_draft},
+        }));
+    }
+    let draft = network.working_draft(&network.token()?, route)?;
+    let draft = match draft {
+        None => Value::Null,
+        Some(draft) => {
+            let [row] = draft.fields.rows.as_slice() else {
+                return Err(WalletError::RecoveryGuarded);
+            };
+            let source = draft.app_source.ok_or(WalletError::RecoveryGuarded)?;
+            require(
+                matches!(draft.format, DraftFormat::ExternalApp) && draft.selected_fee.is_none(),
+            )?;
+            let request = local_apps::Request::CreateDraft {
+                request_id: source.request_id,
+                receiver: row.input.clone(),
+                asset: hex::decode(&row.payment.asset_hex)
+                    .map_err(refused)?
+                    .try_into()
+                    .map_err(refused)?,
+                atoms: row.payment.amount,
+            };
+            require(
+                local_apps::request_digest(&request).map_err(refused)? == source.request_digest,
+            )?;
+            json!({
+                "id": hex::encode(draft.id), "revision": hex::encode(draft.revision),
+                "parent": draft.parent.map(hex::encode), "recipient": row.payment.root_hex,
+                "receiver_sha256": hex::encode(hash(&row.input)), "asset": row.payment.asset_hex,
+                "atoms": row.payment.amount.to_string(), "fee": draft.selected_fee,
+                "source": {"label": source.label, "fingerprint": hex::encode(source.fingerprint),
+                           "request_id": hex::encode(source.request_id),
+                           "request_digest": hex::encode(source.request_digest),
+                           "grant_generation": hex::encode(source.grant_generation),
+                           "permission_revoked": source.permission_revoked},
+            })
+        }
+    };
+    Ok(json!({"grants": grant_rows, "draft": draft}))
+}
+
 fn audit() -> Result<()> {
     let selected_sha = env::var("CEC_S13_AUDIT_INSTALLATION_SHA256").map_err(refused)?;
     let selected_sha: Id = hex::decode(selected_sha)
@@ -120,8 +181,16 @@ fn audit() -> Result<()> {
     }
     require(matches!(
         cut.as_str(),
-        "root" | "allocated" | "enrolled" | "complete" | "method" | "cold"
+        "root"
+            | "allocated"
+            | "enrolled"
+            | "complete"
+            | "method"
+            | "cold"
+            | "apps-baseline"
+            | "apps-observe"
     ))?;
+    let app_audit = matches!(cut.as_str(), "apps-baseline" | "apps-observe");
     let mut password = Zeroizing::new(Vec::new());
     std::io::stdin()
         .lock()
@@ -179,7 +248,13 @@ fn audit() -> Result<()> {
     let has_method_audit = method_security.is_some();
     if let Some(method_security) = method_security {
         result["method_security"] = method_security;
+    }
+    if has_method_audit || app_audit {
         result["setup_record_sha256"] = json!(hex::encode(hash(&encode(&record)?)));
+    }
+    if app_audit {
+        let password = custody.setup_audit_selected_password(SLOT, None)?;
+        result["protected_current_sha256"] = json!(hex::encode(password.current_sha256));
     }
     let [(account, receipt)] = census.accounts.as_slice() else {
         return Err(WalletError::RecoveryGuarded);
@@ -275,16 +350,39 @@ fn audit() -> Result<()> {
     network.attach_native(&wallet, &session)?;
     let selected = wallet.selected(&session)?;
     installation.existing_protection(&wallet, &session)?;
-    if has_method_audit {
+    if has_method_audit || app_audit {
         result["enrolled_identity_sha256"] = json!(hex::encode(hash(&selected.original()?.0)));
         result["saved_recovery_binding"] = json!(hex::encode(selected.saved_recovery_binding()?));
     }
-    let details = wallet.acquire_receiving(&session, &network, &route)?;
-    let clipboard = files::read(
-        &path("CEC_S13_AUDIT_CLIPBOARD")?,
-        crate::native_share::MAX_COMPLETE_BYTES,
-    )?;
-    result["receiving"] = details.publish(
+    if app_audit {
+        result["local_apps"] = local_apps_audit(&network, &wallet, &session, &route)?;
+    }
+    if cut == "apps-baseline" {
+        let receiver = path("CEC_S15_AUDIT_RECEIVER")?;
+        path_check(&receiver)?;
+        let details = wallet.acquire_receiving(&session, &network, &route)?;
+        let (data, package) = details.publish(&network, &wallet, &session, &route, |view, package| {
+            let package = package.ok_or(WalletError::RecoveryGuarded)?;
+            require(view.original_setup == OriginalSetup::Completed
+                && view.original_protection_retained
+                && view.policy_validity == PolicyValidity::ValidAtObservedTime
+                && view.destination == owner)?;
+            let binding = json!({
+                "recipient": hex::encode(view.contact_root), "bundle_id": view.bundle_id.map(hex::encode),
+                "sha256": hex::encode(hash(package)), "issued_at": view.issued_at,
+                "valid_until": view.valid_until, "observed_at": view.observed_at,
+            });
+            Ok::<_, WalletError>((binding, package.to_vec()))
+        })??;
+        files::publish_new(&receiver, &package)?;
+        result["receiving"] = data;
+    } else if !app_audit {
+        let details = wallet.acquire_receiving(&session, &network, &route)?;
+        let clipboard = files::read(
+            &path("CEC_S13_AUDIT_CLIPBOARD")?,
+            crate::native_share::MAX_COMPLETE_BYTES,
+        )?;
+        result["receiving"] = details.publish(
         &network,
         &wallet,
         &session,
@@ -323,6 +421,7 @@ fn audit() -> Result<()> {
             }))
         },
     )??;
+    }
     let saved = request.directory.join("saved");
     let kit = files::read(&saved.join("kit.cec"), MAX_KIT)?;
     let card = files::read(&saved.join("card.cec"), 233 + OVERHEAD)?;

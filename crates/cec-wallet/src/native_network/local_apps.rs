@@ -13,6 +13,8 @@ use std::{
     collections::BTreeSet,
     fs::File,
     io,
+    net::Shutdown,
+    os::unix::net::UnixStream,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -76,6 +78,98 @@ pub struct LocalAppDraftSource {
     pub request_digest: Id,
     pub grant_generation: Id,
     pub permission_revoked: bool,
+    pub permission_unavailable: bool,
+}
+
+/// Owner-editable fields of an app proposal. Its signed recipient, asset and
+/// app request receipt remain part of the same protected draft.
+pub struct LocalAppDraftEdit {
+    pub id: Id,
+    pub parent: Id,
+    pub revision: Id,
+    pub atoms: u64,
+    pub memo: String,
+    pub private_note: String,
+}
+
+pub struct PreparedLocalAppDraftEdit {
+    next: Draft,
+    receipt: DraftMutation,
+}
+
+impl PreparedLocalAppDraftEdit {
+    pub fn receipt(&self) -> DraftMutation {
+        self.receipt
+    }
+}
+
+impl DraftView {
+    /// Authenticate the retained proposal for inspection, including expired
+    /// proposals. Financial input acquisition continues to refuse app drafts.
+    pub fn local_app_receiving_input(&self, account: &AccountRoute) -> Result<ReceivingDraftInput> {
+        require(matches!(self.format, DraftFormat::ExternalApp) && self.app_source.is_some())?;
+        let [row] = self.fields.rows.as_slice() else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        account.check()?;
+        let policy = archived_receiver(row, account.context())?;
+        Ok(ReceivingDraftInput {
+            destination: policy.destination(),
+            delivery_generation: policy.context().generation(),
+        })
+    }
+}
+
+fn owner_draft_revision(draft: &Draft, edit: LocalAppDraftEdit) -> Result<Draft> {
+    require(
+        draft.id == edit.id
+            && draft.revision == edit.parent
+            && edit.revision != [0; 32]
+            && edit.revision != edit.parent
+            && edit.atoms > 0
+            && crate::pndr_api::memo_valid(&edit.memo)
+            && edit.private_note.len() <= 4096
+            && draft.selected_fee().is_none()
+            && draft.fields.request_id.is_none()
+            && draft.receiving_input.is_none()
+            && draft.fixed_request_input.is_none()
+            && draft.batch.is_none()
+            && !draft.repeat_payment
+            && draft.composition.is_none(),
+    )?;
+    let mut next = draft.clone();
+    let [row] = next.fields.rows.as_mut_slice() else {
+        return Err(WalletError::RecoveryGuarded);
+    };
+    row.payment.amount = edit.atoms;
+    next.parent = Some(edit.parent);
+    next.revision = edit.revision;
+    next.fields.memo = edit.memo;
+    next.fields.private_note = edit.private_note;
+    Ok(next)
+}
+
+pub(super) fn owner_draft_successor(old: &Draft, next: &Draft) -> bool {
+    let (Some(parent), [row]) = (next.parent, next.fields.rows.as_slice()) else {
+        return false;
+    };
+    let edit = LocalAppDraftEdit {
+        id: next.id,
+        parent,
+        revision: next.revision,
+        atoms: row.payment.amount,
+        memo: next.fields.memo.clone(),
+        private_note: next.fields.private_note.clone(),
+    };
+    owner_draft_revision(old, edit).is_ok_and(|expected| expected == *next)
+}
+
+pub(super) fn owner_draft_edit_receipt(account: &AccountRoute, next: &Draft) -> Result<DraftMutation> {
+    Ok(DraftMutation {
+        operation: next.revision,
+        source: account.digest()?,
+        intent: hash(&encode(&("CEC-LOCAL-APP-OWNER-EDIT-v1", next))?),
+    })
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +310,15 @@ impl LocalAppGrantChange {
         (!self.grant.revoked).then_some(self.binding)
     }
 
+    /// Check the independent app's proof before the host asks the owner to
+    /// authorize. Application rechecks this same binding at the grant store.
+    pub fn verify_enrollment_proof(&self, proof: [u8; 64]) -> Result<()> {
+        require(!self.grant.revoked)?;
+        let key = VerifyingKey::from_bytes(&self.grant.public_key).map_err(refused)?;
+        key.verify_strict(&self.binding, &Signature::from_bytes(&proof))
+            .map_err(refused)
+    }
+
     fn action(&self) -> LocalAction {
         grant_action(self.grant.revoked)
     }
@@ -237,11 +340,21 @@ pub struct LocalAppEndpoint {
     instance: Id,
     network: Id,
     scope: Id,
+    asset: Option<Id>,
 }
 
 pub struct LocalAppIncoming {
     endpoint: Id,
     incoming: wire::Incoming,
+}
+
+/// Host-only interruption of the accepted peer when the owner retires it.
+pub struct LocalAppInterrupt(UnixStream);
+
+impl LocalAppInterrupt {
+    pub fn stop(self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
 }
 
 pub struct LocalAppHello {
@@ -270,6 +383,10 @@ struct ChallengeStamp {
 }
 
 impl LocalAppEndpoint {
+    pub fn check_current(&self) -> io::Result<()> {
+        self.listener.check_current()
+    }
+
     /// Poll for one local peer. Read hello and authenticate without a host lock.
     pub fn accept(&self) -> io::Result<Option<LocalAppIncoming>> {
         Ok(self.listener.accept()?.map(|incoming| LocalAppIncoming {
@@ -280,6 +397,10 @@ impl LocalAppEndpoint {
 }
 
 impl LocalAppIncoming {
+    pub fn interrupt_handle(&self) -> io::Result<LocalAppInterrupt> {
+        self.incoming.interrupt_handle().map(LocalAppInterrupt)
+    }
+
     pub fn hello(self) -> io::Result<LocalAppHello> {
         Ok(LocalAppHello {
             endpoint: self.endpoint,
@@ -309,7 +430,10 @@ fn now() -> Result<u64> {
 
 /// Equality-only identity of the authenticated installation-local grant state.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct LocalAppGrantRevision(Option<Id>);
+pub(super) enum LocalAppGrantRevision {
+    Verified(Option<Id>),
+    Unavailable,
+}
 
 impl NativeNetwork {
     /// Called under protected CURRENT and the attached native session. Match
@@ -322,13 +446,20 @@ impl NativeNetwork {
     ) -> Result<T> {
         require(account.identity.context == self.state.selected.context)?;
         account.check()?;
-        let grants = GrantStore::new(account.key.clone())?.read()?;
+        // Ordinary wallet presentations need their own CURRENT, selection
+        // and owner leases even when app grant continuity is unavailable.
+        // App IPC and owner grant management still require a verified registry.
+        let grants = GrantStore::new(account.key.clone()).and_then(|store| store.read());
         let _selected = match (&self.store, &self.snapshot) {
             (Some(store), Some(snapshot)) => Some(store.lease_snapshot(snapshot)?),
             (None, None) if (self.current)() => None,
             _ => return Err(WalletError::RecoveryGuarded),
         };
-        publish(LocalAppGrantRevision(grants.revision()))
+        let revision = match &grants {
+            Ok(grants) => LocalAppGrantRevision::Verified(grants.revision()),
+            Err(_) => LocalAppGrantRevision::Unavailable,
+        };
+        publish(revision)
     }
 
     fn app_scope(
@@ -340,6 +471,63 @@ impl NativeNetwork {
         wallet.check_account_capability_scope()?;
         self.writable_source_account(wallet, session, account)?;
         account_scope(&account.identity)
+    }
+
+    pub fn prepare_local_app_draft_edit(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        edit: LocalAppDraftEdit,
+    ) -> Result<PreparedLocalAppDraftEdit> {
+        let scope = self.app_scope(wallet, session, account)?;
+        self.draft_scope(&self.token()?, account)?;
+        require(!self.state.hide_amounts)?;
+        require(self.state.app_drafts.iter().any(|r| r.scope == scope && r.id == edit.id))?;
+        let old = self.state.drafts.iter()
+            .find(|draft| draft.id == edit.id && draft.account == account.identity)
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let [row] = old.fields.rows.as_slice() else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        archived_receiver(row, account.context())?;
+        let next = owner_draft_revision(old, edit)?;
+        let receipt = owner_draft_edit_receipt(account, &next)?;
+        Ok(PreparedLocalAppDraftEdit { next, receipt })
+    }
+
+    /// Applying the owner's edit never consults or reactivates the app grant.
+    /// The original create receipt remains immutable for its exact retry.
+    pub fn edit_local_app_draft(
+        &mut self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        prepared: PreparedLocalAppDraftEdit,
+        permit_write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let scope = self.app_scope(wallet, session, account)?;
+        self.draft_scope(&self.token()?, account)?;
+        let PreparedLocalAppDraftEdit { next, receipt } = prepared;
+        require(
+            !self.state.hide_amounts
+                && receipt.source == account.digest()?
+                && next.account == account.identity
+                && self.state.app_drafts.iter().any(|r| r.scope == scope && r.id == next.id),
+        )?;
+        if self.replay(receipt.operation, receipt.intent)? {
+            return Ok(());
+        }
+        let mut state = self.state.clone();
+        let old = state.drafts.iter_mut()
+            .find(|draft| draft.id == next.id)
+            .ok_or(WalletError::RecoveryGuarded)?;
+        require(owner_draft_successor(old, &next))?;
+        *old = next;
+        self.commit_guarded(receipt.operation, receipt.intent, state, || {
+            require((account.current)())?;
+            permit_write()
+        })
     }
 
     fn app_snapshot_lease(&self) -> Result<File> {
@@ -372,6 +560,30 @@ impl NativeNetwork {
         account: &AccountRoute,
         endpoint: &Path,
     ) -> Result<LocalAppEndpoint> {
+        self.bind_local_apps_with_asset(wallet, session, account, endpoint, None)
+    }
+
+    /// A host's configured, authenticated denomination is the only asset
+    /// admitted for new drafts at this endpoint. The wire protocol is unchanged.
+    pub fn bind_local_apps_for_asset(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        endpoint: &Path,
+        asset: Id,
+    ) -> Result<LocalAppEndpoint> {
+        self.bind_local_apps_with_asset(wallet, session, account, endpoint, Some(asset))
+    }
+
+    fn bind_local_apps_with_asset(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        endpoint: &Path,
+        asset: Option<Id>,
+    ) -> Result<LocalAppEndpoint> {
         let scope = self.app_scope(wallet, session, account)?;
         let token = self.token()?;
         let _current = current_read_lease(&wallet.directory)?;
@@ -385,6 +597,7 @@ impl NativeNetwork {
                     instance: random()?,
                     network: self.instance,
                     scope,
+                    asset,
                 })
             })
             .map_err(refused)?
@@ -523,11 +736,7 @@ impl NativeNetwork {
         }
         match (change.grant.revoked, enrollment_proof) {
             (true, None) => {}
-            (false, Some(proof)) => {
-                let key = VerifyingKey::from_bytes(&change.grant.public_key).map_err(refused)?;
-                key.verify_strict(&change.binding, &Signature::from_bytes(&proof))
-                    .map_err(refused)?;
-            }
+            (false, Some(proof)) => change.verify_enrollment_proof(proof)?,
             _ => return Err(refused(())),
         }
         let store = GrantStore::new(account.key.clone())?;
@@ -723,6 +932,21 @@ impl NativeNetwork {
         }
     }
 
+    /// Observe whether ordinary Send advanced even if its admitted draft
+    /// could not be acknowledged to the external peer.
+    pub fn finish_local_app_with_change(
+        &mut self,
+        endpoint: &LocalAppEndpoint,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        request: LocalAppRequest,
+    ) -> (bool, io::Result<()>) {
+        let before = self.generation;
+        let result = self.finish_local_app(endpoint, wallet, session, account, request);
+        (self.generation != before, result)
+    }
+
     fn app_receipt(&self, scope: Id, public_key: Id, request_id: Id) -> Option<&AppDraftReceipt> {
         let revision = request_revision(scope, public_key, request_id);
         self.state
@@ -758,6 +982,9 @@ impl NativeNetwork {
             } else {
                 Reply::RequestConflict
             };
+        }
+        if endpoint.asset.is_some_and(|selected| asset != selected) {
+            return Reply::Denied;
         }
         if self
             .state
@@ -833,31 +1060,34 @@ impl NativeNetwork {
         }
     }
 
-    pub(super) fn local_app_draft_source(
+    pub(super) fn publish_local_app_draft_source<T>(
         &self,
         account: &AccountRoute,
         id: Id,
-    ) -> Option<LocalAppDraftSource> {
-        let r = self
-            .state
-            .app_drafts
-            .iter()
-            .find(|receipt| receipt.id == id)?;
-        let active = GrantStore::new(account.key.clone())
-            .and_then(|store| store.read())
-            .is_ok_and(|grants| {
-                grants
-                    .active(r.scope, r.public_key, r.grant_generation)
-                    .is_some()
-            });
-        Some(LocalAppDraftSource {
+        publish: impl FnOnce(Option<LocalAppDraftSource>) -> T,
+    ) -> T {
+        let Some(r) = self.state.app_drafts.iter().find(|receipt| receipt.id == id) else {
+            return publish(None);
+        };
+        // The caller owns the session. Keep the grant read lease through the
+        // selected snapshot publication, using the same order as app replies.
+        let grants = GrantStore::new(account.key.clone()).and_then(|store| store.read());
+        let revoked = grants.as_ref().ok().and_then(|grants| {
+            grants.grants().iter().find(|grant| {
+                grant.scope == r.scope
+                    && grant.public_key == r.public_key
+                    && grant.generation == r.grant_generation
+            }).map(|grant| grant.revoked)
+        });
+        publish(Some(LocalAppDraftSource {
             label: r.label.clone(),
             fingerprint: fingerprint(r.public_key),
             request_id: r.request_id,
             request_digest: r.request_digest,
             grant_generation: r.grant_generation,
-            permission_revoked: !active,
-        })
+            permission_revoked: revoked == Some(true),
+            permission_unavailable: revoked.is_none(),
+        }))
     }
 }
 
@@ -890,7 +1120,17 @@ fn proposed_receiver(
         .ok_or(WalletError::Request)?
         .try_into()
         .map_err(refused)?;
-    let expected = DeliveryContext::new(
+    CheckedReceivingPolicy::verify(receiver, root, &receiving_context(context)?, checked_at)
+}
+
+fn archived_receiver(row: &DraftRow, context: AccountContext) -> Result<CheckedReceivingPolicy> {
+    let mut root = [0; 32];
+    hex::decode_to_slice(&row.payment.root_hex, &mut root).map_err(refused)?;
+    CheckedReceivingPolicy::verify_archival_original(&row.input, root, &receiving_context(context)?)
+}
+
+fn receiving_context(context: AccountContext) -> Result<DeliveryContext> {
+    DeliveryContext::new(
         context.network,
         context.configuration,
         context.profile,
@@ -899,6 +1139,5 @@ fn proposed_receiver(
         1,
         1,
     )
-    .map_err(|_| WalletError::Network)?;
-    CheckedReceivingPolicy::verify(receiver, root, &expected, checked_at)
+    .map_err(|_| WalletError::Network)
 }

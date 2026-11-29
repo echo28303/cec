@@ -1230,6 +1230,15 @@ impl NetworkStore {
             operation.intent,
         )? {
             Some(finish)
+        } else if NativeNetwork::recognize_interrupted_app_draft(
+            selected.bytes(),
+            candidate.bytes(),
+            account,
+            expected_network,
+            operation.id,
+            operation.intent,
+        )? {
+            None
         } else {
             Some(NativeNetwork::recognize_verified_draft_candidate(
                 selected.bytes(),

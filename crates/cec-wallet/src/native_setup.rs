@@ -1,7 +1,7 @@
 //! Small native onboarding composition. Setup records contain references and
 //! advice, never roots, passwords, live grants or financial authority. Owners
 //! still decide protection, import, saved-copy verification and currentness.
-use crate::native_network::{AccountRoute, NativeNetwork, NetworkConfiguration};
+use crate::native_network::{AccountRoute, DraftMutation, NativeNetwork, NetworkConfiguration};
 use crate::native_receiving::{OriginalSetup, PolicyValidity, ReceivingDetails};
 use crate::native_restore_staging::{RestoreExpectations, RestoreOpening, StagedRestore};
 use crate::native_session::{
@@ -452,6 +452,7 @@ pub struct CreatedWallet {
     pub network: NativeNetwork,
     pub account: AccountRoute,
     pub copies: CopyRecords,
+    pub recovered_draft: Option<DraftMutation>,
 }
 impl std::fmt::Debug for NativeSetup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1146,11 +1147,36 @@ impl NativeSetup {
         drop(custody.open_copy_records(borrow(&current))?);
         self.life.check()?;
         opening.check_target(&self.intent.destination, self.intent.vault)?;
-        let mut network = NativeNetwork::open(&mut custody, borrow(&current), configuration)?;
+        let network =
+            match NativeNetwork::open(&mut custody, borrow(&current), configuration.clone()) {
+                Ok(network) => Some(network),
+                // Only a completed original may reconcile a pending draft. The
+                // saved store decides whether the candidate is the exact selected
+                // account's draft and never replaces an unverified candidate.
+                Err(WalletError::PersistenceUncertain) if record.stage == Stage::Receiving => None,
+                Err(error) => return Err(error),
+            };
         let account = AccountRoute::authenticate(&custody, binding)?;
         drop(custody);
         self.life.check()?;
         let (mut wallet, session) = opening.open(borrow(&current), binding, request, env)?;
+        let (mut network, recovered_draft) = match network {
+            Some(network) => (network, None),
+            None => {
+                self.life.check()?;
+                let expected_network = configuration.default_id();
+                NativeNetwork::open_saved_recover_draft(
+                    &self.intent.destination,
+                    self.intent.vault,
+                    borrow(&current),
+                    configuration,
+                    &wallet,
+                    &session,
+                    &account,
+                    expected_network,
+                )?
+            }
+        };
         let mut copies = wallet.open_copy_records(&session, current)?;
         network.attach_native(&wallet, &session)?;
         network.receiving_binding(&wallet, &session, &account)?;
@@ -1162,6 +1188,7 @@ impl NativeSetup {
                 network,
                 account,
                 copies,
+                recovered_draft,
             })
         })
     }

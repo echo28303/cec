@@ -2527,6 +2527,15 @@ current recipient information**, use the ordinary recipient flow. Recover an
 uncertain write by its original draft revision. A lost reply preserves the
 selected draft and its receipt. The owner may review, edit or discard a draft.
 Sending requires the ordinary exact Send review and a separate owner approval.
+A host that admits a single authenticated denomination can use
+`bind_local_apps_for_asset`. The ordinary Linux desktop uses this for its
+installed CEC denomination. The host can interrupt the accepted stream and
+join its peer helper during lifecycle cleanup. Use
+`finish_local_app_with_change` to refresh ordinary Send when its draft
+advanced, including after a lost peer reply. Installed and stopped protected
+opens reconcile admitted app candidates through the saved native store
+before exposing the owner draft.
+
 [Native S14 contract](W21-W27-03-BACKEND.md#s14-scoped-local-apps)
 
 ## S15 payment-first native presentation

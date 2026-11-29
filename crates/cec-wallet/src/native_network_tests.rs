@@ -1944,9 +1944,12 @@ fn s01_discard_preserves_real_protected_attempted_original_and_uncertainty() {
 
 #[test]
 fn s14_durable_app_candidate_precedes_revoke_and_recovers_exactly() {
+    use cec_crypto::pndr_nd1::{Context as DeliveryContext, Purpose};
     use crate::protected_setup::network_store::fail_after_next_candidate;
     use ed25519_dalek::{Signer, SigningKey};
-    use local_apps::{AppPermissions, ClientHandshake, Reply, Request, request_digest};
+    use local_apps::{
+        AppPermissions, ClientHandshake, LocalAppDraftEdit, Reply, Request, request_digest,
+    };
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let (fixture, mut custody) = Fixture::new();
@@ -2036,7 +2039,8 @@ fn s14_durable_app_candidate_precedes_revoke_and_recovers_exactly() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let (_, receiver) = signed_receiving_proposal(account.context(), now - 1, now + 60);
+    let (recipient_key, receiver) =
+        signed_receiving_proposal(account.context(), now - 1, now + 60);
     let request = Request::CreateDraft {
         request_id: random(),
         receiver,
@@ -2088,12 +2092,31 @@ fn s14_durable_app_candidate_precedes_revoke_and_recovers_exactly() {
         ),
         Err(WalletError::PersistenceUncertain)
     ));
+    let mut custody = ProtectedSetup::open(&fixture.directory, fixture.vault, current()).unwrap();
+    let store = custody.open_network_view(current(), b"").unwrap();
+    assert!(
+        store
+            .reconcile_verified_draft(&account, [2; 32], None)
+            .is_err()
+    );
+    assert_eq!(
+        NativeNetwork::pending_local_app_draft(&custody).unwrap(),
+        Some(revision)
+    );
+    let (_, owner_mutation) = store
+        .reconcile_verified_draft(&account, [1; 32], None)
+        .unwrap();
+    assert!(owner_mutation.is_none());
+    assert_eq!(NativeNetwork::pending_local_app_draft(&custody).unwrap(), None);
+    drop(store);
+    drop(custody);
+
     let mut network = NativeNetwork::open_saved(
         &fixture.directory,
         fixture.vault,
         current(),
         configuration(),
-        Some(revision),
+        None,
     )
     .unwrap();
     let (wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
@@ -2115,14 +2138,98 @@ fn s14_durable_app_candidate_precedes_revoke_and_recovers_exactly() {
     ));
     assert_eq!(fs::read(&selected_file).unwrap(), before);
     assert!(!fixture.directory.join("network-view-v1-candidate").exists());
-    let source = retained.app_source.unwrap();
+    let source = retained.app_source.as_ref().unwrap();
     assert_eq!(source.request_digest, request_digest(&request).unwrap());
     assert!(source.permission_revoked);
+    assert!(!source.permission_unavailable);
     assert_eq!(retained.fields.rows[0].payment.amount, u64::MAX);
     assert_eq!(
         retained.fields.rows[0].payment.asset_hex,
         hex::encode([0xff; 32])
     );
+    let recipient = retained.local_app_receiving_input(&account).unwrap();
+    assert!(retained.signed_receiving_input(&account).is_err());
+    let app_receipts = network.state.app_drafts.clone();
+    let successor = random();
+    let edit = |parent| LocalAppDraftEdit {
+        id: retained.id,
+        parent,
+        revision: successor,
+        atoms: 17,
+        memo: String::new(),
+        private_note: "Owner draft annotation".to_owned(),
+    };
+    assert!(
+        network.prepare_local_app_draft_edit(&wallet, &session, &account, edit(random())).is_err()
+    );
+    assert!(
+        network.edit_draft(
+            &network.token().unwrap(), &account, retained.id, Some(revision), random(),
+            retained.fields.clone(),
+        ).is_err()
+    );
+    let prepared = network
+        .prepare_local_app_draft_edit(&wallet, &session, &account, edit(revision))
+        .unwrap();
+    let edited_receipt = prepared.receipt();
+    fail_after_next_candidate();
+    assert!(network.edit_local_app_draft(
+        &wallet, &session, &account, prepared, || Ok(()),
+    ).is_err());
+    let store = network.store.as_ref().unwrap().clone();
+    let (_, owner_edit) = store.reconcile_verified_draft(&account, [1; 32], None).unwrap();
+    assert_eq!(owner_edit.unwrap().operation(), successor);
+    drop(store);
+    drop(network);
+
+    let mut network = NativeNetwork::open_saved(
+        &fixture.directory, fixture.vault, current(), configuration(), None,
+    ).unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    let token = network.token().unwrap();
+    let edited = network.working_draft(&token, &account).unwrap().unwrap();
+    assert_eq!((edited.id, edited.parent, edited.revision), (retained.id, Some(revision), successor));
+    assert_eq!(edited.selected_fee, None);
+    assert_eq!(edited.fields.rows[0].input, retained.fields.rows[0].input);
+    assert_eq!(edited.fields.rows[0].payment.asset_hex, retained.fields.rows[0].payment.asset_hex);
+    assert_eq!(edited.fields.rows[0].payment.amount, 17);
+    assert_eq!(edited.fields.private_note, "Owner draft annotation");
+    assert!(edited.local_app_receiving_input(&account).unwrap() == recipient);
+    assert_eq!(edited.app_source.as_ref(), Some(source));
+    assert!(network.state.app_drafts == app_receipts);
+    assert!(network.query_draft_mutation(&token, &account, edited_receipt).unwrap());
+    assert!(network.discard_draft(&token, &account, retained.id, revision, random()).is_err());
+    let context = account.context();
+    let delivery = DeliveryContext::new(
+        context.network,
+        context.configuration,
+        context.profile,
+        context.genesis,
+        Purpose::Delivery,
+        1,
+        1,
+    )
+    .unwrap();
+    let input = SignedInput::Receiving {
+        bytes: &edited.fields.rows[0].input,
+        intended_contact: recipient_key.public_key(),
+        expected_delivery: &delivery,
+    };
+    assert!(
+        network.prepare_batch(
+            &token, &account, edited.id, edited.revision, &[input], now, &wallet, &session,
+        ).is_err()
+    );
+
+    let discard = random();
+    fail_after_next_candidate();
+    assert!(network.discard_draft(&token, &account, retained.id, successor, discard).is_err());
+    let store = network.store.as_ref().unwrap().clone();
+    let (discarded, owner_discard) = store.reconcile_verified_draft(&account, [1; 32], None).unwrap();
+    assert_eq!(owner_discard.unwrap().operation(), discard);
+    let selected: State = serde_json::from_slice(discarded.bytes()).unwrap();
+    assert!(selected.drafts.is_empty());
+    assert!(selected.app_drafts == app_receipts);
     wallet.close().unwrap();
 }
 

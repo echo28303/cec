@@ -412,6 +412,10 @@ impl Exchange {
 pub(super) struct Incoming(Exchange);
 
 impl Incoming {
+    pub(super) fn interrupt_handle(&self) -> io::Result<UnixStream> {
+        self.0.stream.try_clone()
+    }
+
     pub(super) fn hello(mut self) -> io::Result<Connection> {
         let hello: Hello = self.0.read(CONTROL_CAP, false)?;
         let key = verifying_key(&hello.key)?;
