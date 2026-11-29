@@ -2423,6 +2423,48 @@ fn protect_wallet_with_custody(
             required_until,
         )?;
     }
+    #[cfg(all(
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate",
+        target_os = "linux"
+    ))]
+    if let Some(permit) = descriptor.local_pndr_authorization()
+        && permit.manifest()["schema_version"]
+            == cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
+        && root.as_path()
+            == cec_core::pndr_dpos_s06_binding::financial_owner_root(
+                Path::new(cec_core::pndr_dpos_s06_binding::GUI_S18_R1_ROOT),
+                "q",
+            )
+    {
+        use cec_crypto::pndr_nd1::{Context, Purpose};
+        let ProtectionCustody::Selected(_) = &custody else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        let binding = cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
+            .map_err(|_| WalletError::Network)?;
+        let contact = &binding.workers["contact"];
+        let worker =
+            crate::pndr_send_contact::PinnedContactWorker::pin(&contact.path, contact.sha256)?;
+        let change_root = issuers[1].public_key().contact_exchange_bytes();
+        let context = Context::new(
+            c.network,
+            c.config,
+            c.profile,
+            context.genesis,
+            Purpose::Delivery,
+            2,
+            1,
+        )
+        .map_err(|_| WalletError::Network)?;
+        wallet.pndr_retain_native_change(
+            &worker,
+            change_root,
+            &context,
+            &services.native_change_bundle()?,
+            services.trusted_now()?,
+        )?;
+    }
     drop((wallet, view));
     // A second challenge verifies real key/receipt retention after publication.
     mapped(protection::check_enrollment_protection(

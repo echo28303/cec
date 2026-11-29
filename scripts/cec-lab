@@ -78,6 +78,11 @@ GUI_S07_BINDINGS = {
 }
 GUI_S07_NAMESPACE = next((path for path in GUI_S07_BINDINGS if ROOT == path.parents[3]
                          and os.environ.get("CEC_LAB_GUI_S07_NATIVE") == str(path)), None)
+GUI_S18_NATIVE = GUI_S03_NATIVE.parents[2] / "gui-s18/r1/native"
+GUI_S18_BINDING = "cec-wallet-gui-s18-installed-r1-binding-v1"
+GUI_S18_AUTHORIZATION = "cec-wallet-gui-s18-installed-local-network-authorization-v1"
+GUI_S18_NAMESPACE = (ROOT == GUI_S18_NATIVE.parents[3]
+                     and os.environ.get("CEC_LAB_GUI_S18_NATIVE") == str(GUI_S18_NATIVE))
 
 W21_SWAP_NATIVE = Path("/media/echo/WD4TB1/privacy_coin/cec/.local/w21-swap/s09-v1/native")
 W21_SWAP_TOPIC = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/w21-w27-foundation/cec")
@@ -88,7 +93,7 @@ def w21_swap_worktree_run(path: Path) -> bool:
 
 
 def support_directory() -> Path:
-    if GUI_S03_NAMESPACE or GUI_S04_NAMESPACE or GUI_S05_NAMESPACE or GUI_S07_NAMESPACE:
+    if GUI_S03_NAMESPACE or GUI_S04_NAMESPACE or GUI_S05_NAMESPACE or GUI_S07_NAMESPACE or GUI_S18_NAMESPACE:
         # The isolated GUI launch binds the selected public policy file and
         # records the source checkout before entering the namespace.
         return ROOT.parent / "cec-support"
@@ -4074,6 +4079,7 @@ def dpos_s06_run_path(path):
                           Path("/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s02/r2/native"),
                           Path("/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s02/r3/native"),
                           GUI_S03_NATIVE, GUI_S04_NATIVE, *GUI_S05_BINDINGS, *GUI_S07_BINDINGS,
+                          GUI_S18_NATIVE,
                           wallet_w03_s08 / "r1/native",
                           wallet_w03_s07 / "r1/native", wallet_w03_s07 / "r2/native",
                           wallet_w03_s05 / "r1/native", wallet_w03_s05 / "r2/native",
@@ -4208,6 +4214,11 @@ def require_gui_plan(run: Path, plan: dict) -> None:
                 and type(binding) is dict and binding.get("schema_version") == GUI_S07_BINDINGS[run]
                 and binding.get("runtime_roles") == GUI_S05_RUNTIME_ROLES
                 and binding.get("service_seconds") == 7200, "GUI_S07_EXACT_PLAN_AND_NAMESPACE")
+    if run == GUI_S18_NATIVE or isinstance(binding, dict) and binding.get("schema_version") == GUI_S18_BINDING:
+        require(run == GUI_S18_NATIVE and GUI_S18_NAMESPACE and type(plan.get("dpos_s06")) is dict
+                and type(binding) is dict and binding.get("schema_version") == GUI_S18_BINDING
+                and binding.get("runtime_roles") == GUI_S03_RUNTIME_ROLES,
+                "GUI_S18_EXACT_PLAN_AND_NAMESPACE")
 
 
 def _finish_initialization_tail(run, plan, generated, native_roster, nodes, binaries, commands,
@@ -4266,6 +4277,8 @@ def _finish_initialization_tail(run, plan, generated, native_roster, nodes, bina
         }
         if wallet_s08_plan(plan):
             authorization["schema_version"] = "cec-wallet-w04-w05-s08-local-network-authorization-v1"
+        elif run == GUI_S18_NATIVE:
+            authorization["schema_version"] = GUI_S18_AUTHORIZATION
         if dpos_p3 or dpos_p5 or dpos_p6 or dpos_p7 or dpos_p9 or dpos_p10 or dpos_p11 or nam_s10 or nam_s12 or dpos_s06 or swaps_s04 or swaps_s05 or swaps_s06 or swaps_s08 or swaps_s18 or swaps_s09 or swaps_s07:
             bind_p3_pool_authorization(authorization_nodes, generated.get("native_genesis_pools"))
             authorization["local_profile_hex"] = plan["swaps_s08" if swaps_s08 else "swaps_s18" if swaps_s18 else "swaps_s09" if swaps_s09 else "swaps_s07" if swaps_s07 else "swaps_s06" if swaps_s06 else "swaps_s05" if swaps_s05 else "swaps_s04" if swaps_s04 else "dpos_s06" if dpos_s06 else "nam_s12" if nam_s12 else "nam_s10" if nam_s10 else "dpos_p11" if dpos_p11 else "dpos_p10" if dpos_p10 else "dpos_p9" if dpos_p9 else "dpos_p7" if dpos_p7 else "dpos_p6" if dpos_p6 else "dpos_p5" if dpos_p5 else "dpos_p3"]["local_profile_hex"]
@@ -4317,7 +4330,8 @@ def _finish_initialization_tail(run, plan, generated, native_roster, nodes, bina
         immutable.append("initialization-correction.json")
         immutable.extend(row["file"] for row in initialization_correction["retained_native_templates"].values())
     if ((GUI_S03_NAMESPACE and run == GUI_S03_NATIVE) or (GUI_S04_NAMESPACE and run == GUI_S04_NATIVE)
-            or run == GUI_S05_NAMESPACE or run == GUI_S07_NAMESPACE):
+            or run == GUI_S05_NAMESPACE or run == GUI_S07_NAMESPACE
+            or (GUI_S18_NAMESPACE and run == GUI_S18_NATIVE)):
         # The supervisor commits and seals source provenance on the host.
         # The fixture namespace has no access to the source repository's Git DB.
         binding = read_json(run / "artifact-build.json")

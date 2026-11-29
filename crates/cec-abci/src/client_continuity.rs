@@ -241,6 +241,7 @@ pub fn guarded_observe(
         deadline,
         guard_path,
         mode,
+        None,
     )
     .map(|(_, report)| report)
 }
@@ -267,7 +268,38 @@ impl GuardedClientTrust {
         mode: GuardMode,
     ) -> Result<Self> {
         open_guarded(
-            profile, genesis, helper, engine, blocks, pin, clock, deadline, guard_path, mode,
+            profile, genesis, helper, engine, blocks, pin, clock, deadline, guard_path, mode, None,
+        )
+        .map(|(trust, _)| trust)
+    }
+
+    /// Require a previously independently authenticated header in the same
+    /// verified prefix as the later current pin. Check before any guard writes.
+    pub fn bootstrap_with_ancestor(
+        profile: ClientTrustProfile,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        pin: IndependentHeaderPin,
+        clock: &mut impl ClientClock,
+        deadline: Instant,
+        guard_path: &Path,
+        mode: GuardMode,
+        ancestor: (u64, Id),
+    ) -> Result<Self> {
+        open_guarded(
+            profile,
+            genesis,
+            helper,
+            engine,
+            blocks,
+            pin,
+            clock,
+            deadline,
+            guard_path,
+            mode,
+            Some(ancestor),
         )
         .map(|(trust, _)| trust)
     }
@@ -495,6 +527,7 @@ fn open_guarded(
     deadline: Instant,
     guard_path: &Path,
     mode: GuardMode,
+    ancestor: Option<(u64, Id)>,
 ) -> Result<(GuardedClientTrust, CurrentObservation)> {
     let identity = ChainIdentity::from_genesis_for(genesis, profile)?;
     if mode == GuardMode::Create {
@@ -517,6 +550,7 @@ fn open_guarded(
                 &mut monitored,
                 deadline,
             )?;
+            require_ancestor(&trust.replay, trust.anchor, ancestor)?;
             let report = trust.observe(&mut monitored)?;
             let record = Record::from_trust(&trust, 1, report.evaluated_at)?;
             Ok((trust, report, record))
@@ -590,6 +624,7 @@ fn open_guarded(
             Ok(value) => value,
             Err(_) => return Err(ClientGuardError::Uncertain.into()),
         };
+        require_ancestor(&replay, anchor, ancestor)?;
         if exact.enforce(&identity, &replay, anchor).is_err()
             || retained
                 .as_ref()
@@ -635,8 +670,12 @@ fn open_guarded(
         );
         let trust = match result {
             Ok(value) => value,
+            // This selection has no authority to advance even the durable
+            // clock floor until the verified prefix includes its ancestor.
+            Err(error) if ancestor.is_some() => return Err(error),
             Err(error) => return refuse(&mut files, &mut selected, monitored.high, error),
         };
+        require_ancestor(&trust.replay, trust.anchor, ancestor)?;
         if let Err(error) = selected.enforce(&identity, &trust.replay, trust.anchor) {
             return refuse(&mut files, &mut selected, monitored.high, error);
         }
@@ -649,6 +688,22 @@ fn open_guarded(
     let next = Record::from_trust(&trust, selected.next_revision()?, report.evaluated_at)?;
     files.select(&next.encode()?)?;
     finish(files, next, trust, report, &mut monitored)
+}
+
+fn require_ancestor(
+    replay: &VerifiedReplay,
+    anchor: Anchor,
+    ancestor: Option<(u64, Id)>,
+) -> Result<()> {
+    if let Some((height, hash)) = ancestor
+        && (height == 0
+            || height >= anchor.height
+            || hash == [0; 32]
+            || replay.checkpoint(height)?.0 != hash)
+    {
+        return Err(ClientTrustError::Pin);
+    }
+    Ok(())
 }
 
 fn finish<C: ClientClock>(

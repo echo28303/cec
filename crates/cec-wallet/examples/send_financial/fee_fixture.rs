@@ -17,6 +17,8 @@ mod gui_s02_setup;
 mod gui_s05_original_audit;
 #[path = "gui_s05_recipient_audit.rs"]
 mod gui_s05_recipient_audit;
+#[path = "gui_s18_installed.rs"]
+mod gui_s18_installed;
 use cec_abci::{cli::NamProfileFiles, client_trust::GuardMode};
 use cec_api::{Code, Request};
 use cec_core::{conditional::FeeGroup, pndr_s28_capacity::DposS06Local};
@@ -70,6 +72,7 @@ fn identity() {
     mkdir(&base);
     let owners = [(0, "alice"), (1, "bob"), (2, "carol")]
         .into_iter()
+        .filter(|(index, _)| fixture() != Fixture::GuiS18 || *index != 1)
         .map(|(index, label)| {
             let directory = base.join(role(index).name());
             let vault = random();
@@ -1847,6 +1850,9 @@ pub(super) fn run(workers: &Workers) {
         },
     };
     let selection = PathBuf::from(std::env::args_os().nth(1).unwrap());
+    if fixture() == Fixture::GuiS18 {
+        return gui_s18_installed::run(&env, workers, &authorization, &phase);
+    }
     if let [flag, name] = phase.as_slice() {
         if flag == "--phase" && home_assets_fixture::accepts_phase(name) {
             return home_assets_fixture::run(&env, &selection, name);

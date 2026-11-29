@@ -706,6 +706,9 @@ mod p3 {
     fn s06(root: &Path) -> bool {
         cec_core::pndr_dpos_s06_binding::is_fixture_root(root)
     }
+    fn gui_s18(root: &Path) -> bool {
+        root == Path::new(cec_core::pndr_dpos_s06_binding::GUI_S18_R1_ROOT)
+    }
     fn s12(root: &Path) -> bool {
         cec_core::pndr_nam_s12_binding::is_fixture_root(root)
     }
@@ -1016,6 +1019,12 @@ mod p3 {
             None
         };
         for (name, label) in OWNERS.into_iter().chain([("reserve", "reserve")]) {
+            if gui_s18(root) && name == "q" {
+                // The installed wallet does not exist when genesis is prepared.
+                // This public placeholder carries no allocation or signing role.
+                owners.insert(label, hex::encode([1; 32]));
+                continue;
+            }
             if let Some(keys) = managed_owner_keys.as_ref().filter(|_| matches!(name, "p" | "q" | "r")) {
                 let value = keys["owners"][label]
                     .as_str()
@@ -1493,7 +1502,13 @@ mod p3 {
                     asset: NATIVE,
                     ordinal: 7,
                     amount: if s12(root) { 100 } else { 30 },
-                    owner: if s12(root) { owners[2] } else { owners[1] },
+                    owner: if gui_s18(root) {
+                        reserve
+                    } else if s12(root) {
+                        owners[2]
+                    } else {
+                        owners[1]
+                    },
                 });
             }
             if s10(root) || s06(root) || swaps(root) {
@@ -1907,10 +1922,11 @@ mod p3 {
             ),
             "DPOS_P3_REGISTRY",
         )?;
+        let reserve = owner("reserve")?;
         let mut allocations = allocation_plan(
             root,
             &owners,
-            owner("reserve")?,
+            reserve,
             if independent_validators(root) {
                 Some(owner("validator1")?)
             } else if commission_owner(root) {
@@ -1965,7 +1981,16 @@ mod p3 {
                 "W16_W20_S06_GENESIS_BINDING",
             )?;
             need(
-                binding.owners.iter().zip(&owners).all(|(bound, actual)| bound.owner_key == actual.bytes()),
+                binding.owners.iter().zip(&owners).enumerate().all(|(index, (bound, actual))| {
+                    if gui_s18(root) && index == 1 {
+                        // The permit's provisional q key is the separately selected
+                        // installer issuer. It is never a genesis note owner.
+                        !owners.iter().any(|owner| owner.bytes() == bound.owner_key)
+                            && bound.owner_key != reserve.bytes()
+                    } else {
+                        bound.owner_key == actual.bytes()
+                    }
+                }),
                 "W16_W20_S06_GENESIS_OWNER",
             )?;
             let mut pool_owners = Vec::with_capacity(4);

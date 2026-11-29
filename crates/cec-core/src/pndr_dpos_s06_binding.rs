@@ -55,7 +55,11 @@ pub const GUI_S07_R2_BINDING_SCHEMA: &str = "cec-wallet-gui-s07-repeat-r2-bindin
 pub const GUI_S07_R3_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S07_R3_ROOT;
 pub const GUI_S07_R3_BINDING_SCHEMA: &str = "cec-wallet-gui-s07-composition-r3-binding-v1";
 pub const GUI_S07_SERVICE_SECONDS: u64 = 7_200;
-pub const GUI_PAYMENT_BINDINGS: [(&str, &str); 11] = [
+pub const GUI_S18_R1_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S18_R1_ROOT;
+pub const GUI_S18_R1_BINDING_SCHEMA: &str = "cec-wallet-gui-s18-installed-r1-binding-v1";
+pub const GUI_S18_AUTHORIZATION_SCHEMA: &str =
+    "cec-wallet-gui-s18-installed-local-network-authorization-v1";
+pub const GUI_PAYMENT_BINDINGS: [(&str, &str); 12] = [
     (GUI_S02_ROOT, GUI_S02_BINDING_SCHEMA),
     (GUI_S02_R2_ROOT, GUI_S02_R2_BINDING_SCHEMA),
     (GUI_S02_R3_ROOT, GUI_S02_R3_BINDING_SCHEMA),
@@ -67,7 +71,18 @@ pub const GUI_PAYMENT_BINDINGS: [(&str, &str); 11] = [
     (GUI_S07_R1_ROOT, GUI_S07_R1_BINDING_SCHEMA),
     (GUI_S07_R2_ROOT, GUI_S07_R2_BINDING_SCHEMA),
     (GUI_S07_R3_ROOT, GUI_S07_R3_BINDING_SCHEMA),
+    (GUI_S18_R1_ROOT, GUI_S18_R1_BINDING_SCHEMA),
 ];
+
+/// The installed role uses the allocation created by the ordinary desktop.
+/// The other exact disposable roles retain their established layout.
+pub fn financial_owner_root(root: &std::path::Path, role: &str) -> std::path::PathBuf {
+    if root.as_os_str() == std::path::Path::new(GUI_S18_R1_ROOT).as_os_str() && role == "q" {
+        root.join("desktop/source/account")
+    } else {
+        root.join("custody").join(role).join("account")
+    }
+}
 
 fn gui_runtime_roles(root: &str) -> Value {
     let onward = if gui_mixed_service_seconds(std::path::Path::new(root)).is_some() {
@@ -88,6 +103,7 @@ pub fn gui_runtime_role_root(schema: &Value) -> Option<&'static std::path::Path>
         GUI_S07_R1_BINDING_SCHEMA => GUI_S07_R1_ROOT,
         GUI_S07_R2_BINDING_SCHEMA => GUI_S07_R2_ROOT,
         GUI_S07_R3_BINDING_SCHEMA => GUI_S07_R3_ROOT,
+        GUI_S18_R1_BINDING_SCHEMA => GUI_S18_R1_ROOT,
         _ => return None,
     }))
 }
@@ -347,7 +363,7 @@ pub fn verify(value: &Value) -> Result<Binding> {
             .ok_or(Error::Malformed)?;
         let roles = [("alice", "p", "p"), ("bob", "q", "q"), ("carol", "r", "r")];
         for (owner, (_, role, _)) in owners.iter_mut().zip(roles) {
-            if owner["owner_root"] != serde_json::json!(root.join("custody").join(role).join("account")) {
+            if owner["owner_root"] != serde_json::json!(financial_owner_root(root, role)) {
                 return Err(Error::InvalidAuthorization);
             }
             owner["owner_root"] = serde_json::json!(root.join("w").join(role));
@@ -359,7 +375,7 @@ pub fn verify(value: &Value) -> Result<Binding> {
             crate::pndr_publication::Capacity::DposI5LocalV1.identity(),
         )?;
         for (owner, (_, role, _)) in binding.owners.iter_mut().zip(roles) {
-            owner.owner_root = root.join("custody").join(role).join("account");
+            owner.owner_root = financial_owner_root(root, role);
         }
         return Ok(binding);
     }
@@ -458,7 +474,8 @@ mod tests {
                 .unwrap_or(FINANCIAL_BINDING_SCHEMA);
             selected["schema_version"] = json!(schema);
             for (index, role) in ["p", "q", "r"].into_iter().enumerate() {
-                selected["owners"][index]["owner_root"] = json!(format!("{root}/custody/{role}/account"));
+                selected["owners"][index]["owner_root"] =
+                    json!(financial_owner_root(std::path::Path::new(root), role));
             }
             if gui_runtime_role_root(&selected["schema_version"]).is_some() {
                 assert!(verify(&selected).is_err());

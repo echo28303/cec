@@ -44,6 +44,7 @@ pub struct NativeTrustInput {
     blocks: PathBuf,
     pub(crate) guard: PathBuf,
     pub(crate) mode: GuardMode,
+    ancestor: Option<(u64, Id)>,
 }
 impl NativeTrustInput {
     #[allow(clippy::too_many_arguments)]
@@ -73,7 +74,12 @@ impl NativeTrustInput {
             blocks,
             guard,
             mode,
+            ancestor: None,
         })
+    }
+    pub(crate) fn with_required_ancestor(mut self, height: u64, hash: Id) -> Self {
+        self.ancestor = Some((height, hash));
+        self
     }
     fn pin(&self) -> Result<IndependentHeaderPin> {
         // Maintained O_NOFOLLOW/O_NONBLOCK, owner-only regular-file and
@@ -238,18 +244,16 @@ impl NativeChainTrust {
         } else {
             profile
         };
-        let trust = GuardedClientTrust::bootstrap(
-            profile,
-            &genesis,
-            &input.helper,
-            &input.engine,
-            &input.blocks,
-            pin,
-            &mut clock,
-            deadline,
-            &input.guard,
-            input.mode,
-        )?;
+        let trust = match input.ancestor {
+            Some(ancestor) => GuardedClientTrust::bootstrap_with_ancestor(
+                profile, &genesis, &input.helper, &input.engine, &input.blocks, pin, &mut clock,
+                deadline, &input.guard, input.mode, ancestor,
+            )?,
+            None => GuardedClientTrust::bootstrap(
+                profile, &genesis, &input.helper, &input.engine, &input.blocks, pin, &mut clock,
+                deadline, &input.guard, input.mode,
+            )?,
+        };
         Ok(Arc::new(Self {
             genesis,
             helper: input.helper.clone(),
@@ -773,15 +777,18 @@ pub(crate) fn provision_native_chain(
         return Err(NativeTrustError::Required); // use renew/rebootstrap, preserving facts
     }
     let ledger = genesis.ledger();
-    let binding = serde_json::to_vec(&serde_json::json!({
+    let mut binding = serde_json::json!({
         "schema":"cec-b06-native-trust-path-v1", "guard":input.guard,
         "engine":hex::encode(genesis.engine_sha256()),
         "genesis":hex::encode(ledger.genesis_hash()),
         "network":hex::encode(ledger.context().network),
         "config":hex::encode(ledger.context().config),
         "profile":hex::encode(ledger.context().profile),
-    }))
-    .map_err(|_| NativeTrustError::Provisioning)?;
+    });
+    if let Some((height, hash)) = input.ancestor {
+        binding["ancestor"] = serde_json::json!({"height":height, "hash":hex::encode(hash)});
+    }
+    let binding = serde_json::to_vec(&binding).map_err(|_| NativeTrustError::Provisioning)?;
     let path = directory.join("chain-trust-binding");
     match input.mode {
         GuardMode::Create => {

@@ -3742,12 +3742,16 @@ impl crate::pndr_owner_runtime::ProtectedRuntimeCustody for SelectedOwner {
         use cec_core::pndr_dpos_s06_binding::{
             GUI_S03_R1_ROOT, GUI_S04_R1_ROOT, GUI_S05_R1_ROOT, GUI_S05_R2_ROOT, GUI_S05_R3_ROOT,
             GUI_S07_R1_ROOT, GUI_S07_R2_ROOT, GUI_S07_R3_ROOT,
+            GUI_S18_R1_ROOT, financial_owner_root,
         };
         let custody = self.directory.parent().and_then(Path::parent);
         if [GUI_S03_R1_ROOT, GUI_S04_R1_ROOT, GUI_S05_R1_ROOT, GUI_S05_R2_ROOT, GUI_S05_R3_ROOT,
             GUI_S07_R1_ROOT, GUI_S07_R2_ROOT, GUI_S07_R3_ROOT]
             .into_iter()
             .any(|root| custody == Some(Path::new(root).join("custody").as_path()))
+            || ["p", "q", "r"].into_iter().any(|role| {
+                self.directory == financial_owner_root(Path::new(GUI_S18_R1_ROOT), role)
+            })
         {
             // The host's configured expiry cannot extend the authenticated
             // protection term retained when this original kit was checked.

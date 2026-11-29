@@ -161,6 +161,7 @@ fn local_api_endpoint(
                     | "cec-swaps-s09-local-network-authorization-v1"
                     | "cec-swaps-s18-local-network-authorization-v1"
                     | "cec-dpos-s06-local-network-authorization-v3"
+                    | cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
                     | cec_core::pndr_dpos_b04_binding::AUTHORIZATION_SCHEMA
                     | cec_core::pndr_dpos_b06_binding::AUTHORIZATION_SCHEMA
                     | "cec-wallet-w04-w05-s01b-local-network-authorization-v1"
@@ -513,6 +514,12 @@ impl CheckedLocalSelection {
                     cec_core::pndr_wallet_s01b_binding::verify(&permit.manifest()["pndr_binding"])
                         .map_err(|_| Error::Configuration)?;
                     "cec-wallet-w04-w05-s01b-local-network-authorization-v1"
+                } else if permit.manifest()["schema_version"]
+                    == cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
+                {
+                    cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
+                        .map_err(|_| Error::Configuration)?;
+                    cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
                 } else {
                     "cec-dpos-s06-local-network-authorization-v3"
                 }
@@ -3297,6 +3304,7 @@ impl OwnerRuntimeHandle {
                         manifest["schema_version"].as_str(),
                         Some(
                             "cec-dpos-s06-local-network-authorization-v3"
+                                | cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
                                 | "cec-wallet-w04-w05-s01b-local-network-authorization-v1"
                                 | "cec-wallet-w04-w05-s02-local-network-authorization-v1"
                                 | cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA

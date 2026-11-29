@@ -127,6 +127,8 @@ pub const WALLET_GUI_S07_R2_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s07/r2";
 pub const WALLET_GUI_S07_R3_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s07/r3";
+pub const WALLET_GUI_S18_R1_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s18/r1";
 pub fn w16_w20_dpos_financial_roots() -> impl Iterator<Item = &'static str> {
     WALLET_W16_W20_S06_ROOTS
         .into_iter()
@@ -152,6 +154,7 @@ pub fn w16_w20_dpos_financial_roots() -> impl Iterator<Item = &'static str> {
             WALLET_GUI_S07_R1_ROOT,
             WALLET_GUI_S07_R2_ROOT,
             WALLET_GUI_S07_R3_ROOT,
+            WALLET_GUI_S18_R1_ROOT,
         ])
 }
 /// One fresh protected S01B fixture. The path selects routing DATA only;

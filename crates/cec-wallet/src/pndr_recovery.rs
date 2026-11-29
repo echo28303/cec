@@ -5951,7 +5951,8 @@ fn s09_protected_authority_scope(path: &Path) -> bool {
     if cec_core::pndr_dpos_s06_binding::financial_fixture_roots().any(|root| {
         let root = Path::new(root);
         ["p", "q", "r"].into_iter().any(|role| {
-            path == root.join(role) || path == root.join("custody").join(role).join("account")
+            path == root.join(role)
+                || path == cec_core::pndr_dpos_s06_binding::financial_owner_root(root, role)
         })
     }) {
         // Keep the frozen worker's generic isolated tmpfs mount name. It receives

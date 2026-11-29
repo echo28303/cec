@@ -1631,6 +1631,31 @@ and its bundle metadata. Local completion and policy validity remain separate
 from service availability, endpoint evidence and writer rights. A completed
 cold opening reads its exact saved original without rerunning protection.
 
+### Managed payments from the installed Derived wallet
+
+For the exact isolated S18 managed installation, keep the `NativeSetup`,
+`NativeWallet`, `Session`, `NativeNetwork` and `AccountRoute` returned by the
+ordinary setup and opening path. Continue to authenticate installed setup
+through its independent installer digest and signed checkpoint history.
+The separate [managed installation contract](GUI-S18-MANAGED-INSTALLATION.md)
+binds the actual created owner and its current managed provider route.
+
+After current explicit Start consent, call `InstalledSetup::start_managed`
+with that installed setup and the same wallet, session, network and account
+route. The host supplies a revocation-only check for its active workspace.
+The native gate checks completed setup, selected allocation and context,
+current custody and Direct policy before trust or provider work. It obtains
+the existing managed client from the attached wallet and rechecks the scope
+before returning. A failed post-Start currentness check revokes that wallet
+and joins the runtime.
+
+Start grants access to the ordinary scoped acquisition path. Use the managed
+client with native Sync, receiving discovery, balance, review and Activity
+owners. Publish balances only with the required signed and private cut.
+Lock or Close through the existing native lifecycle. A cold reopen follows
+the same installed selector and later explicit Start. Query any retained
+outgoing original through its existing Activity or original-lookup owner.
+
 ### Local password replacement for an installed Derived wallet
 
 Use the attached `NativeSetup`, `NativeWallet` and current `Session` from

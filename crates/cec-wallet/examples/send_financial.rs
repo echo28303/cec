@@ -561,6 +561,7 @@ fn main() {
         Fixture::GuiS07R1,
         Fixture::GuiS07R2,
         Fixture::GuiS07R3,
+        Fixture::GuiS18,
         Fixture::W21ProtectionRepair,
     ]
     .into_iter()
@@ -576,14 +577,18 @@ fn main() {
             value.as_u64().expect("invalid GUI fixture funded term")
         });
         assert_eq!(funded_seconds, kind.gui_payment_funded_seconds().unwrap());
-        let path = root().join("password");
-        if phase == ["--phase", "identity"] {
-            put(&path, hex::encode(random()).as_bytes());
+        let uses_peer_password = !(kind == Fixture::GuiS18
+            && matches!(phase.get(1).map(String::as_str), Some("gui-s18-audit" | "gui-s18-installed-audit")));
+        if uses_peer_password {
+            let path = root().join("password");
+            if phase == ["--phase", "identity"] {
+                put(&path, hex::encode(random()).as_bytes());
+            }
+            let password = fs::read(path).unwrap();
+            assert_eq!(password.len(), 64);
+            assert!(password.iter().all(u8::is_ascii_hexdigit));
+            GUI_PAYMENT_PASSWORD.set(password).unwrap();
         }
-        let password = fs::read(path).unwrap();
-        assert_eq!(password.len(), 64);
-        assert!(password.iter().all(u8::is_ascii_hexdigit));
-        GUI_PAYMENT_PASSWORD.set(password).unwrap();
     }
     let protection_repair = kind == Fixture::W21ProtectionRepair;
     let resume_protection = phase == ["--phase", "w21-protection-resume-v6"];
@@ -1024,7 +1029,7 @@ fn runtime_config_with_settings(
         .fixture_signed_policies(&owner.session, fixture(), role)
         .unwrap();
     let receive_only = if fixture().is_gui_s05() || fixture().is_gui_s07()
-        || matches!(fixture(), Fixture::GuiS03R1 | Fixture::GuiS04R1)
+        || matches!(fixture(), Fixture::GuiS03R1 | Fixture::GuiS04R1 | Fixture::GuiS18)
     {
         let permit = env
             .genesis

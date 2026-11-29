@@ -1,0 +1,827 @@
+#!/usr/bin/env python3
+"""Own one isolated installed-wallet live network and its independent peer."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+from cec_artifacts import Store, need, read_json, write_json
+
+sys.dont_write_bytecode = True
+SOURCE = Path(__file__).resolve().parents[1]
+CEC = Path("/media/echo/WD4TB1/privacy_coin/cec")
+ROOT = CEC / ".local/gui-s18/r1"
+NATIVE = ROOT / "native"
+HISTORY = ROOT / "history"
+SCHEMA = "cec-wallet-gui-s18-installed-r1-fixture-v1"
+BINDING = "cec-wallet-gui-s18-installed-r1-binding-v1"
+AUTHORIZATION = "cec-wallet-gui-s18-installed-local-network-authorization-v1"
+ROLES = {"p": "ordinary", "q": "ordinary", "r": "receive_only"}
+WINDOW = 3600
+HELD_TAG = b"CEC-ISOLATED-MANAGED-ADMISSION\x01"
+PIN_TAG = b"CEC-ISOLATED-MANAGED-HEADER-PIN\x01"
+S02_BUILD = "d9e155c6e6c0df5a689eef1f8dd0d537351fb1c2c8e9075abfb5f3accf0c5a99"
+GUARD = CEC.parent / "cec_subagents/dpos-source/.local/engine-guard-builds/s06-fast-v3-01/evidence/candidate-lock.json"
+RESOURCE = CEC.parent / "cec-support/config/resource-policy.json"
+RESOURCE_SHA = "a7709a113ab3026cf28800b951026323a0cca1fb6270caa1772b7a3dc72ce695"
+FILES = ("pndr-local-authorization.json", "engine-genesis.json")
+STAGING = ("original", "recovery-backend", "receive-key.cipher", "change-key.cipher")
+SERVICES = ("enrollment", "own-receive-enrollment", "writer-context", "own-receive-original",
+            "sender-original", "original-recovery-kit", "sa/config", "sb/config")
+SOCKETS = ("c.sock", "sa/m.sock", "sb/m.sock", "ra/m.sock", "rb/m.sock")
+TMP_DIRS = ("w", "p", "q", "r", "runtime-captures", "public-view")
+s13 = __import__("wallet-w21-w27-s13")
+s07 = __import__("wallet-w16-w20-s07")
+s13_setup = __import__("wallet-gui-s13-network")
+owner_file = s13_setup.owner_file
+publish = s13_setup.publish
+canonical = s13_setup.canonical_json
+
+
+def digest(path):
+    return s13_setup.BASE.sha(path)
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=SOURCE, text=True).strip()
+
+
+def file_pin(path):
+    return {"path": str(path), "sha256_hex": digest(path)}
+
+
+def build_roles(store, rows, directory, names, *, fixture=False):
+    found = {}
+    for name, role in names.items():
+        raw = rows.read_bytes()
+        artifacts = [row for row in map(json.loads, raw.splitlines()) if row["reason"] == "compiler-artifact"]
+        matching = [row for row in artifacts if row["target"]["name"] == name and row.get("executable")]
+        need(len(matching) == 1, f"S18_COMPILER_ROLE {role}")
+        need(not matching[0]["profile"]["test"], f"S18_ORDINARY_COMPILER_ARTIFACT {role}")
+        for row in artifacts:
+            if "local-fault-tests" in row["features"]:
+                need(fixture and row["target"]["name"] == "cec_node" and row["target"]["kind"] == ["lib"],
+                     f"S18_FAULT_FEATURE_SEPARATION {role}")
+        image = directory / name
+        depfile = directory / (name + ".d")
+        if not image.exists():
+            image = Path(matching[0]["executable"])
+            depfile = image.with_suffix(".d")
+        else:
+            # A frozen build role must match the compiler-selected .d, including
+            # standalone worker source that Cargo can otherwise report fresh.
+            need(depfile.is_file(), f"S18_ROLE_DEPS {role}")
+        need(image.resolve(strict=True) == image and image.stat().st_mode & 0o100,
+             f"S18_COMPILER_EXECUTABLE {role}")
+        dep_time = depfile.stat().st_mtime_ns
+        dependencies = shlex.split(depfile.read_text().split(": ", 1)[1].splitlines()[0])
+        inputs = {}
+        for value in dependencies:
+            path = Path(value).resolve(strict=True)
+            if path.is_relative_to(SOURCE) and not path.is_relative_to(SOURCE / "target"):
+                need(path.stat().st_mtime_ns <= dep_time, f"S18_INPUT_CHANGED_AFTER_BUILD {role} {path.name}")
+                inputs[str(path.relative_to(SOURCE))] = digest(path)
+        need(inputs, f"S18_SELECTED_SOURCE_INPUTS {role}")
+        sha = store.import_file(image)
+        if role in ("node", "wallet", "coordinator", "archive", "setup"):
+            # Existing scope routing is compiled into the actual consuming image.
+            with store.object(sha).open("rb") as binary:
+                import mmap
+                with mmap.mmap(binary.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                    need(data.find(os.fsencode(ROOT)) >= 0, f"S18_NEW_ROOT_IN_EXECUTABLE {role}")
+        found[role] = {
+            "binary_sha256": sha, "compiler_sha256": hashlib.sha256(raw).hexdigest(),
+            "depfile_sha256": digest(depfile), "inputs": inputs, "artifact": matching[0],
+        }
+    return found
+
+
+def seal(args):
+    store = Store(CEC / ".local/artifact-store", create=False)
+    _, previous = store.select(S02_BUILD)
+    previous_provenance = previous["provenance"]
+    need(git("merge-base", s13.PROVIDER_BASELINE, "HEAD") == s13.PROVIDER_BASELINE, "S18_PROVIDER_BASELINE")
+    provider_paths = ("admission.rs", "publication.rs", "store.rs")
+    provider = {name: digest(SOURCE / "experiments/pndr-mailbox/src" / name) for name in provider_paths}
+    for filename, symbol in (("store.rs", "pub fn get_batch("), ("publication.rs", "pub fn publication_get_batch(")):
+        need(symbol in (SOURCE / "experiments/pndr-mailbox/src" / filename).read_text(),
+             "S18_PROVIDER_AGGREGATION")
+    need(digest(RESOURCE) == RESOURCE_SHA, "S18_RESOURCE_CONFIG")
+    need(digest(GUARD) == previous_provenance["guard_candidate_sha256"], "S18_REVIEWED_GUARD")
+    config = {"head": git("rev-parse", "HEAD"), "tree": git("rev-parse", "HEAD^{tree}"),
+              "dirty_tree": git("status", "--porcelain", "--untracked-files=no").splitlines()}
+    need(not config["dirty_tree"], "S18_SEALED_COMMITTED_SOURCE")
+    lab = s13.load("gui_s18_host_lab", SOURCE / "scripts/cec-lab")
+    inherited = {role: store.object(previous["roles"][role]["sha256"]) for role in ("engine", "engine_guard", "helper")}
+    lab.reviewed_guard_candidate(GUARD, inherited["engine_guard"],
+                                 SOURCE / "artifacts/abci-engine-lock.json", dpos_s06=True)
+    native = build_roles(store, args.native_receipt, args.native, {
+        "cec-node": "node", "cec-wallet": "wallet", "cec-lab": "generator",
+        "pndr-archive-verifier": "verifier",
+    })
+    helpers = {}
+    for program, role in (("s17-archive-owner", "archive"), ("s17-coordinator", "coordinator")):
+        helpers.update(build_roles(
+            store, args.helpers / (program + ".compiler.jsonl"), args.helpers, {program: role},
+        ))
+    helpers.update(build_roles(store, args.setup_receipt, args.setup, {"send_financial": "setup"}, fixture=True))
+    all_roles = native | helpers
+    def pin(role):
+        sha = all_roles[role]["binary_sha256"]
+        return {"path": str(store.object(sha)), "sha256_hex": sha}
+    workers = {role: previous_provenance["workers"][role] for role in ("contact", "envelope", "seal")}
+    # These three workers consume public contact/envelope formats and have no
+    # root admission role. The selected source and package locks must match.
+    for path in ("crates/cec-crypto", "crates/cec-nam", "experiments/pndr-private/Cargo.lock"):
+        need(not git("diff", "--name-only", previous_provenance["source"]["head"], "--", path),
+             f"S18_INHERITED_WORKER_INPUT {path}")
+    for row in workers.values():
+        need(store.verify(row["sha256_hex"]) == Path(row["path"]), "S18_RETAINED_WORKER_PIN")
+    workers |= {role: pin(role) for role in ("archive", "coordinator", "verifier")}
+    workers["provider"] = workers["coordinator"]
+    build_roles_map = inherited | {role: Path(pin(role)["path"]) for role in ("node", "wallet", "generator")}
+    build_roles_map |= {name: SOURCE / "scripts" / filename for name, filename in (
+        ("driver", "cec-lab"), ("artifact_helper", "cec_artifacts.py"))}
+    build = store.publish_build(build_roles_map, {
+        "purpose": "S18 ordinary installed live account and independently authenticated peer",
+        "source": config, "providers": provider, "provider_baseline": s13.PROVIDER_BASELINE,
+        "frozen_roles": all_roles, "inherited_build": S02_BUILD,
+        "inherited_roles": [*inherited, "contact", "envelope", "seal"],
+        "guard_candidate_sha256": digest(GUARD), "resource_policy_sha256": RESOURCE_SHA,
+    })
+    selection = {
+        "schema": SCHEMA, "fixture": str(ROOT), "funded_seconds": WINDOW,
+        "source": config, "script_sha256": digest(Path(__file__)),
+        "workers": workers, "history_helper": file_pin(inherited["helper"]),
+        "executable": pin("setup"), "wallet": pin("wallet"), "artifact_export": str(store.root),
+        "artifact_build": build, "guard_candidate": str(GUARD),
+    }
+    write_json(args.output, selection)
+    print(digest(args.output), flush=True)
+
+
+def append_history(src, target, through):
+    target.mkdir(mode=0o700)
+    prefix, vectors, formats = [], [], set()
+    for height in range(1, through + 1):
+        checked = src.checkpoints[height]
+        row = {"height": height, "replay": {
+            "engine_block_hash_hex": checked.engine_block_hash.hex(), "state_hash_hex": checked.state_hash.hex(),
+            "root_hex": checked.root.hex(), "tree_size": checked.tree_size,
+        }}
+        for kind in ("block", "commit"):
+            name = f"{kind}-{height}.json"
+            raw = owner_file(HISTORY / name, 4_194_304)
+            obj = json.loads(raw)
+            formats.add("cometbft_rpc_v1" if "result" in obj else "cometbft_result_v1")
+            publish(target / name, raw, mode=0o400)
+            row[f"{kind}_sha256"] = hashlib.sha256(raw).hexdigest()
+            row[f"{kind}_bytes"] = len(raw)
+        vector = HISTORY / f"validators-{height + 1}.json"
+        if vector.exists():
+            raw = owner_file(vector, 262_144)
+            publish(target / vector.name, raw, mode=0o400)
+            vectors.append({"height": height + 1, "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)})
+        prefix.append(row)
+    need(len(formats) == 1, "S18_BOOTSTRAP_HISTORY_FORMAT")
+    manifest = target / "manifest.json"
+    publish(manifest, {"schema": "cec-retained-checkpoint-history-v3", "checkpoint_format": formats.pop(),
+                       "archived_height": through, "checkpoints": prefix, "native_validators": vectors}, mode=0o400)
+    return manifest
+
+
+def public_key(key):
+    raw = subprocess.check_output(["/usr/bin/openssl", "pkey", "-in", key, "-pubout", "-outform", "DER"])
+    need(len(raw) == 44 and raw.startswith(bytes.fromhex("302a300506032b6570032100")), "S18_ISSUER_ED25519")
+    return raw[-32:]
+
+
+def sign(key, message):
+    # OpenSSL Ed25519 needs the full exact file length and cannot use a pipe.
+    data = key.parent / "signing-message"
+    fd = os.open(data, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(message)
+        signature = subprocess.check_output(["/usr/bin/openssl", "pkeyutl", "-sign", "-rawin",
+                                             "-inkey", key, "-in", data], timeout=15)
+        need(len(signature) == 64, "S18_EXACT_ED25519_SIGNATURE")
+        return signature
+    finally:
+        data.unlink()
+
+
+def bootstrap_selection(history, selected, issuer):
+    public = ROOT / "public-retained"
+    public.mkdir(mode=0o700)
+    for name in FILES:
+        shutil.copyfile(NATIVE / name, public / name)
+        (public / name).chmod(0o400)
+    shutil.copytree(NATIVE / "profile", public / "profile")
+    manifest = append_history(history, public / "history", 10)
+    origin = int(time.time())
+    for name in ("clock", "funding-origin"):
+        seconds = origin.to_bytes(8, "big")
+        if name == "clock":
+            (ROOT / name).write_bytes(seconds)
+        else:
+            publish(ROOT / name, seconds)
+    path = public / "installation.json"
+    publish(path, {
+        "schema": "cec-isolated-linux-managed-installation-v1",
+        "bootstrap_permit_sha256": digest(public / "pndr-local-authorization.json"),
+        "history_manifest_sha256": digest(manifest), "history_tip_hash": history.checkpoint_hash(10),
+        "history_helper": selected["history_helper"], "admission_public_key": issuer.hex(),
+        "clock_seconds": origin, "funded_until": origin + WINDOW,
+    }, mode=0o400)
+    return path, origin
+
+
+def clock_update(origin):
+    now = int(time.time())
+    need(origin <= now < origin + WINDOW, "S18_SELECTED_ORIGINAL_TERM")
+    with (ROOT / "clock").open("r+b", buffering=0) as clock:
+        need(os.pwrite(clock.fileno(), now.to_bytes(8, "big"), 0) == 8, "S18_CLOCK_WRITE")
+
+
+def install_runtime(selection, permit, setup, until):
+    desktop = ROOT / "desktop/source/account"
+    q = ROOT / "q"
+    recipients = {}
+    for role in ("p", "r"):
+        receive = file_pin(ROOT / f"w/{role}/receive-key.cipher")
+        recipient = receive["sha256_hex"]
+        recipients[recipient] = {
+            "enrollment": file_pin(q / "routes" / recipient / "enrollment"), "key_cipher": receive,
+        }
+    service = {
+        "archive_codec": "dpos_i5_local_v1", "current_local_plan": file_pin(ROOT / "provider-setup-plan"),
+        "endpoint_root": str(q), "enrollment": file_pin(q / "enrollment"),
+        "receive_enrollment": file_pin(q / "own-receive-enrollment"),
+        "writer_context": file_pin(q / "writer-context"), "original": file_pin(desktop / "original"),
+        "replacement_bootstrap": None, "recovery_backend": file_pin(desktop / "recovery-backend"),
+        "clock": str(ROOT / "clock"), "recipients": recipients,
+        "sender_key_cipher": file_pin(desktop / "change-key.cipher"),
+        "discovery_original": file_pin(q / "own-receive-original"),
+        "discovery_key_cipher": file_pin(desktop / "receive-key.cipher"),
+        "required_until": until,
+    }
+    for field, role in (("archive_worker", "archive"), ("archive_verifier", "verifier"),
+                        ("envelope_worker", "envelope"), ("provider_worker", "provider"),
+                        ("current_discovery_worker", "provider")):
+        service[field] = selection["workers"][role]
+    installed_public = ROOT / "public-retained"
+    live_path = ROOT / "admission/live-authorization.json"
+    assert live_path.is_file()
+    return {
+        "schema": "cec-pndr-owner-runtime-v3", "owner_root": str(desktop),
+        "wallet_directory": str(desktop / "wallet"), "restored_indexed_directory": None,
+        "keyring_directory": str(desktop / "keyring"), "socket": str(desktop / "actor.sock"),
+        "open_mode": "published", "receive_only": False,
+        "expected": {name: permit[source] for name, source in (
+            ("network_hex", "network_id_hex"), ("config_hex", "config_hash_hex"),
+            ("profile_hex", "proof_profile_id_hex"), ("genesis_hex", "genesis_hash_hex"))},
+        "own_contact_root_hex": setup[96:128].hex(), "own_change_root_hex": setup[128:160].hex(),
+        "engine_genesis": file_pin(installed_public / "engine-genesis.json"),
+        "profile_directory": str(installed_public / "profile"),
+        "history_helper": selection["history_helper"], "history_blocks": str(HISTORY),
+        "public_pages": str(desktop / "public-pages"), "contact_history_worker": selection["workers"]["contact"],
+        "seal_worker": selection["workers"]["seal"], "escrow_worker": None, "services": service,
+        "release": {"mode": "local", "authorization": file_pin(live_path),
+                    "api_address": permit["nodes"][0]["api_address"], "maximum_response_bytes": 1048576,
+                    "timeout_ms": 30000},
+        "requests": None, "startup_timeout_seconds": 300, "proof_timeout_seconds": 1800,
+        "seal_timeout_ms": 120000, "history_target": None,
+    }
+
+
+def project_provider():
+    source, target = ROOT / "q", ROOT / "public-view/q"
+    relative = list(SERVICES)
+    for role in ("p", "r"):
+        raw = owner_file(ROOT / f"w/{role}/receive-key.cipher", 65536)
+        pin = hashlib.sha256(raw).hexdigest()
+        relative.append(f"routes/{pin}/enrollment")
+        peer = ROOT / f"public-view/w/{role}/receive-key.cipher"
+        publish(peer, raw)
+        need(digest(peer) == pin, "S18_EXACT_ENCRYPTED_PEER_PIN")
+    for name in relative:
+        dest = target / name
+        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        publish(dest, owner_file(source / name, 32768))
+    for name in SOCKETS:
+        selected = source / name
+        info = selected.lstat()
+        need(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
+             "S18_PRIVATE_PROVIDER_SOCKET")
+        dest = target / name
+        dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.link(selected, dest, follow_symlinks=False)
+
+
+def publish_admission(history, selected, path, issuer, origin, setup):
+    admit = ROOT / "admission"
+    permit = read_json(NATIVE / "pndr-local-authorization.json")
+    require_setup_context = b"".join(bytes.fromhex(permit[name]) for name in
+        ("network_id_hex", "config_hash_hex", "proof_profile_id_hex", "genesis_hash_hex"))
+    original = owner_file(ROOT / "w/q/original", 160)
+    setup_pin = bytes.fromhex(digest(path))
+    q = permit["pndr_binding"]["owners"][1]
+    need(len(setup) == 160 and setup[:32] == setup_pin and len(original) == 160
+         and setup[32:64] not in [bytes.fromhex(owner["owner_key_hex"]) for owner in permit["pndr_binding"]["owners"]]
+         and setup[64:96] == hashlib.sha256(original).digest() and original[:128] == require_setup_context
+         and any(setup[96:128]) and any(setup[128:160]) and setup[96:128] != setup[128:160]
+         and q["owner_root"] == str(ROOT / "desktop/source/account")
+         and q["endpoint_root"] == str(ROOT / "q"), "S18_EXACT_ORIGINAL_ENROLLMENT")
+    q["owner_key_hex"] = setup[32:64].hex()
+    local_permit = canonical(permit)
+    publish(admit / "live-authorization.json", local_permit)
+    profile = read_json(ROOT / "public-retained/profile/initialization-trust.json")
+    retained = canonical({
+        "schema": "cec-pndr-original-dpos-s06-history-source-v3",
+        "history": {
+            "schema": "cec-pndr-original-current-history-source-v2", "profile": "dpos-s06-local-v3",
+            "source": {"schema": "cec-pndr-original-history-source-v1",
+                       "engine_genesis_sha256_hex": permit["engine_genesis_sha256_hex"],
+                       "address": permit["nodes"][0]["api_address"]},
+            "genesis_artifact_hex": permit["genesis_artifact_hex"],
+            "proof_hex": profile["proof"], "policy_hex": profile["policy"],
+            "descriptor_hex": profile["descriptor"],
+            "local_authorization_b64": base64.b64encode(local_permit).decode(),
+        },
+        "history_helper_path": selected["history_helper"]["path"],
+        "history_helper_sha256_hex": selected["history_helper"]["sha256_hex"],
+        "binding": permit["pndr_binding"],
+    })
+    project_provider()
+    runtime = canonical(install_runtime(selected, permit, setup, origin + WINDOW))
+    message = HELD_TAG + setup[:96] + hashlib.sha256(retained).digest() + hashlib.sha256(runtime).digest()
+    publish(admit / "runtime.json", runtime)
+    publish(admit / "history-trust", retained)
+    # Setup starts by looking for this last file. All its companion bytes
+    # and scoped service mounts must already be visible by that point.
+    publish(admit / "signature", sign(issuer, message))
+    publish(ROOT / "installed-admission.json", {
+        "setup_sha256": hashlib.sha256(setup).hexdigest(), "original_sha256": setup[64:96].hex(),
+        "history_sha256": hashlib.sha256(retained).hexdigest(),
+        "runtime_sha256": hashlib.sha256(runtime).hexdigest(),
+        "permit_sha256": hashlib.sha256(local_permit).hexdigest(),
+        "selection_sha256": setup_pin.hex(), "owner": setup[32:64].hex(),
+        "authenticated_history_height": history.last,
+    })
+
+
+def header_pin(history, issuer, installation):
+    height = history.last
+    if not history.fresh_successor(height):
+        return
+    history.save_pin(height)
+    raw = owner_file(NATIVE / f"independent-pin-{height}.json", 16384)
+    sha = hashlib.sha256(raw).digest()
+    destination = ROOT / "admission" / f"pin-{sha.hex()}.json"
+    if destination.exists():
+        return
+    signature = sign(issuer, PIN_TAG + bytes.fromhex(digest(installation)) + sha)
+    publish(destination, raw, mode=0o400)
+    write_json(ROOT / "admission/current-pin.json",
+               {"pin_b64": base64.b64encode(raw).decode(), "signature_hex": signature.hex()}, replace=True)
+    write_json(ROOT / "peer-anchor.json", height, replace=True)
+
+
+def provider_plan(archive):
+    def blob(path):
+        raw = os.fsencode(path)
+        return len(raw).to_bytes(4, "big") + raw
+    return (b"PNDRCURRENTD\x01\x01" + blob(ROOT) + blob(ROOT / "clock")
+            + blob(archive["path"]) + bytes.fromhex(archive["sha256_hex"])
+            + b"".join(blob(ROOT / "w" / role / name) for role in ROLES for name in STAGING))
+
+
+def isolated_child(argv, name, *, custody=None):
+    # A wallet/peer actor has access only to its own protected owner. The
+    # controller alone has the installer key and the outer private run.
+    command = ["/usr/bin/bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--bind", str(ROOT), str(ROOT),
+               "--proc", "/proc", "--tmpfs", str(ROOT / "issuer")]
+    if custody != "installed":
+        command += ["--tmpfs", str(ROOT / "desktop"), "--ro-bind", "/dev/null", str(ROOT / "audit-password")]
+    if custody != "peer":
+        command += ["--tmpfs", str(ROOT / "custody"), "--ro-bind", "/dev/null", str(ROOT / "password")]
+    if custody == "installed":
+        for role in ("p", "r"):
+            command += ["--ro-bind", str(ROOT / f"public-view/w/{role}"), str(ROOT / f"w/{role}")]
+        command += ["--tmpfs", str(ROOT / "w/q")]
+    out = ROOT / f"{name}.log"
+    with out.open("xb") as log:
+        return subprocess.Popen([*command, "--", *map(str, argv)], stdout=log, stderr=subprocess.STDOUT,
+                                start_new_session=True, stdin=subprocess.DEVNULL, env=os.environ.copy())
+
+
+def wait_join(process, name, tick):
+    while process.poll() is None:
+        tick()
+        time.sleep(0.25)
+    need(process.returncode == 0, f"S18_{name.upper().replace('-', '_')}_FAILED")
+
+
+def included_height(history, candidate):
+    try:
+        value = history.run.public_request(history.address, {"operation": "get_payment_status",
+                                                             "tx_id_hex": candidate}, timeout=10)
+    except history.lab.LabError:
+        return None
+    if value.get("status") in ("CHECKPOINTED", "FINAL_NOT_YET_SPENDABLE"):
+        return value.get("checkpoint_height")
+    return None
+
+
+def run_inside(selection, expected):
+    need(os.getpid() <= 3 and SOURCE == CEC and digest(selection) == expected, "S18_OWNED_NAMESPACE")
+    need(Path("/proc/net/dev").read_text().count(":") == 1, "S18_LOOPBACK_ONLY")
+    selected = read_json(selection)
+    lab = s13.load("gui_s18_inner_lab", SOURCE / "scripts/cec-lab")
+    ctl = s07.load_controller()
+    ctl.ROOT, ctl.NATIVE, ctl.HISTORY, ctl.RECORD, ctl.PRIOR_REPLAY = ROOT, NATIVE, HISTORY, ROOT, None
+    ctl.FUNDED_SECONDS = WINDOW
+    key = ROOT / "issuer/key.pem"
+    issuer = public_key(key)
+    peer = Path(selected["executable"]["path"])
+    ctl.invoke(lab, [peer, selection, "--phase", "identity"], "protected-peer-identities", 180)
+    bare = ctl.make_plan(lab, selected, wallet=Path(selected["wallet"]["path"]),
+                         binding_schema=BINDING, runtime_roles=ROLES)
+    plan = read_json(bare)
+    provisional = plan["dpos_s06_binding"]["owners"][1]
+    provisional["owner_root"] = str(ROOT / "desktop/source/account")
+    provisional["owner_key_hex"] = issuer.hex()
+    final_plan = ROOT / "installed-plan.json"
+    ctl.save(lab, final_plan, plan)
+    ctl.invoke(
+        lab, [sys.executable, "-B", SOURCE / "scripts/cec-lab", "init", "--run", NATIVE,
+              "--input", final_plan, "--artifact-store", ROOT / "artifact-store",
+              "--artifact-build", selected["artifact_build"], "--engine-guard-candidate",
+              selected["guard_candidate"]], "native-init", 2400,
+    )
+    runner = NATIVE / "bin/cec-lab-driver.py"
+    lab = ctl.load("gui_s18_frozen_lab", runner)
+    native = lab.Run(NATIVE)
+    history = ctl.History(lab, native)
+    need(history.manifest["schema_version"] == AUTHORIZATION
+         and history.manifest["pndr_binding"] == plan["dpos_s06_binding"]
+         and history.manifest["local_profile_hex"] == ctl.LOCAL_PROFILE
+         and native.manifest["resources"]["checkpoint_interval_ms"] == ctl.BLOCK_INTERVAL_MS,
+         "S18_AUTHENTICATED_PROFILE_AND_MANAGED_ROUTING")
+    handover = ctl.FinancialAuthority(lab, native, history.manifest)
+    ready = s13.LiveReadiness("S18")
+    provider = None
+    active = None
+    origin = None
+    installation = None
+    try:
+        ctl.start_retained(lab, [sys.executable, "-B", runner, "start", "--run", NATIVE], handover)
+        history.progress(handover)
+        while not handover.tick():
+            time.sleep(0.5)
+        before = history.monetary_counts()
+        need(before == s07.expected_counters(0), "S18_ZERO_INITIAL_ADMISSIONS")
+        ctl.save(lab, ROOT / "monetary-counters-before.json", before)
+        need(not os.path.lexists(ROOT / "desktop/source"), "S18_INITIAL_INSTALLATION_EMPTY")
+        installation, origin = bootstrap_selection(history, selected, issuer)
+        header_pin(history, key, installation)
+        write_json(ROOT / "bringup.json", {
+            "schema": "cec-wallet-gui-s18-progressive-bringup-v1",
+            "selection_sha256": digest(installation), "signed_through": history.last,
+            "source": selected["source"], "validator_counters_sha256": digest(ROOT / "monetary-counters-before.json"),
+            "signed_bootstrap_replay_sha256": digest(ROOT / "authenticate-bringup.log"),
+        })
+        print("S18 selected H1, H5, H10 and H11 signed history; ordinary install is empty", flush=True)
+
+        def tick():
+            clock_update(origin)
+            handover.tick()
+            height = ready(history)
+            if height is not None:
+                history.advance(height - 1)
+                header_pin(history, key, installation)
+
+        def peer_job(name, *arguments, custody="peer"):
+            return isolated_child([peer, selection, "--phase", f"gui-s18-{name}", *arguments],
+                                  f"peer-{name}", custody=custody)
+
+        active = peer_job("stage")
+        wait_join(active, "stage", tick)
+        active = None
+        exchange = ROOT / "exchange"
+        setup_path = ROOT / "w/q/setup-admission"
+        while not setup_path.exists() and not (exchange / "stop").exists():
+            tick()
+            time.sleep(0.25)
+        if (exchange / "stop").exists():
+            return
+        setup = owner_file(setup_path, 160)
+        need(len(setup) == 160 and setup[:32].hex() == digest(installation), "S18_SETUP_HANDOFF_SELECTION")
+        provider = isolated_child([selected["workers"]["coordinator"]["path"], "--local-current",
+                                   ROOT / "provider-setup-plan"], "provider")
+        while not all((ROOT / role / "c.sock").exists() for role in ROLES):
+            need(provider.poll() is None, "S18_PROVIDER_PRE_ADMISSION_EXIT")
+            tick()
+            time.sleep(0.25)
+        publish_admission(history, selected, installation, key, origin, setup)
+        active = peer_job("protect-peer")
+        wait_join(active, "protect-peer", tick)
+        active = None
+
+        while not (exchange / "stop").exists():
+            need(provider.poll() is None, "S18_PROVIDER_EXIT")
+            tick()
+            if active and active.poll() is not None:
+                need(active.returncode == 0, f"S18_{phase.upper()}_FAILED")
+                active = None
+                if phase == "audit":
+                    audit = ROOT / "s18-signed-accounting.json"
+                    observed = read_json(audit)
+                    onward = observed["payments"][1]
+                    need(onward["candidate"] == binding["transaction_id"]
+                         and observed["payments"][0]["candidate"] == incoming["candidate"],
+                         "S18_WITHHELD_ORIGINAL_SIGNED_BINDING")
+                    publish(exchange / "onward-observed.json", {
+                        "schema": "cec-wallet-gui-s18-onward-observed-v1",
+                        "original_id": binding["original_id"], "request_sha256": binding["request_sha256"],
+                        "transaction_id": onward["candidate"], "height": onward["height"],
+                        "successor_height": onward["signed_successor_height"], "audit_sha256": digest(audit),
+                    })
+                    active = peer_job("intake", onward["candidate"], onward["height"])
+                    phase = "intake"
+            if not active:
+                if (exchange / "receiving-share.bin").exists() and not (ROOT / "peer-fund-installed.log").exists():
+                    need(not (ROOT / "peer-incoming-original.json").exists(), "S18_PEER_ORIGINAL_ALREADY_RETAINED")
+                    active, phase = peer_job("fund-installed"), "fund-installed"
+                elif (exchange / "held-acknowledgement.json").exists() and not (ROOT / "peer-audit.log").exists():
+                    witness = read_json(exchange / "held-acknowledgement.json")
+                    binding = witness["submission"]
+                    need(all(re.fullmatch(r"[0-9a-f]{64}", binding[name]) for name in
+                             ("transaction_id", "request_sha256"))
+                         and re.fullmatch(r"[0-9a-f]{32}", binding["original_id"]),
+                         "S18_HELD_ACK_EXACT_ORIGINAL")
+                    incoming = read_json(exchange / "funded.json")
+                    height = included_height(history, binding["transaction_id"])
+                    if type(height) is int and history.last > height:
+                        active, phase = peer_job("audit", incoming["candidate"], binding["transaction_id"],
+                                                 custody=None), "audit"
+                elif (exchange / "installed-audit.json").exists() and not (ROOT / "peer-installed-audit.log").exists():
+                    request = read_json(exchange / "installed-audit.json")
+                    need((ROOT / "peer-onward-intake.json").exists(), "S18_PEER_MUST_JOIN_BEFORE_Q_COLD_AUDIT")
+                    active, phase = peer_job("installed-audit", request["original_id"], request["request_sha256"],
+                                             custody="installed"), "installed-audit"
+            time.sleep(0.25)
+    finally:
+        if active:
+            s13_setup.shut_down(active, peer)
+        if provider:
+            driver = Path(selected["workers"]["coordinator"]["path"])
+            stopped = s13_setup.shut_down(provider, driver)
+        else:
+            stopped = None
+        projected = ROOT / "public-view/q"
+        for name in SOCKETS:
+            alias = projected / name
+            if alias.exists():
+                need(stat.S_ISSOCK(alias.lstat().st_mode), "S18_SELECTED_SOCKET_TYPE")
+                alias.unlink()
+        if native:
+            try:
+                ctl.save(lab, ROOT / "monetary-counters-after.json", history.monetary_counts())
+            finally:
+                try:
+                    handover.stop()
+                finally:
+                    ctl.invoke(lab, [sys.executable, "-B", runner, "stop", "--run", NATIVE], "native-stop", 90)
+        retained_sockets = [str(path.relative_to(ROOT)) for role in ROLES
+                            for path in (ROOT / role).rglob("*") if stat.S_ISSOCK(path.lstat().st_mode)]
+        write_json(ROOT / "joined.json", {"provider_exit": stopped, "sockets_remaining": retained_sockets,
+                                          "native_stop_sha256": digest(ROOT / "native-stop.log")})
+        need(stopped in (None, 0) and not retained_sockets, "S18_PROVIDER_AND_SOCKET_CLEANUP")
+
+
+def select_build(selection, expected):
+    need(digest(selection) == expected, "S18_SELECTION_DIGEST")
+    selected = read_json(selection)
+    need(selected["schema"] == SCHEMA and selected["fixture"] == str(ROOT)
+         and selected["source"]["head"] == git("rev-parse", "HEAD")
+         and selected["source"]["tree"] == git("rev-parse", "HEAD^{tree}")
+         and not git("status", "--porcelain", "--untracked-files=no")
+         and selected["script_sha256"] == digest(Path(__file__)), "S18_EXACT_SEALED_SOURCE")
+    store = Store(selected["artifact_export"], create=False)
+    _, build = store.select(selected["artifact_build"])
+    need(build["provenance"]["source"] == selected["source"], "S18_BUILD_SOURCE")
+    for row in (selected["executable"], selected["wallet"], selected["history_helper"], *selected["workers"].values()):
+        need(str(store.verify(row["sha256_hex"])) == row["path"], "S18_EXACT_EXECUTABLE_PIN")
+    return selected, build, store
+
+
+def launch(args):
+    selection = args.selection.resolve(strict=True)
+    selected, build, artifact_source = select_build(selection, args.sha256)
+    root = args.backing
+    need(root.is_absolute() and str(root) == str(root.resolve()) and root.parent == SOURCE / ".local"
+         and re.fullmatch("gui-s18-r1-[a-z0-9-]+", root.name) and not os.path.lexists(root),
+         "S18_FRESH_DISK_BACKING")
+    # tmpfs is required only for protected service inputs and original wallet.
+    # Node databases and the artifact stage need the disk's emergency reserve.
+    memory = Path("/dev/shm") / f"cec-{root.name}"
+    need(not os.path.lexists(memory), "S18_FRESH_TMPFS_BACKING")
+    root.parent.mkdir(mode=0o700, exist_ok=True)
+    root.mkdir(mode=0o700)
+    memory.mkdir(mode=0o700)
+    main = root / "main"
+    main.mkdir(mode=0o700)
+    for name in ("history", "exchange"):
+        (main / name).mkdir(mode=0o700)
+    for name in (*TMP_DIRS, "admission", "desktop", "issuer"):
+        (memory / name).mkdir(mode=0o700)
+    for role in ROLES:
+        (memory / "w" / role).mkdir(mode=0o700)
+    for role in ("p", "r"):
+        (memory / "public-view/w" / role).mkdir(mode=0o700, parents=True)
+    (memory / "public-view/q").mkdir(mode=0o700)
+    shutil.copyfile(selection, main / "selection.json")
+    (main / "selection.json").chmod(0o400)
+    publish(main / "audit-password", secrets.token_urlsafe(32).encode())
+    issuer = memory / "issuer/key.pem"
+    subprocess.run(["/usr/bin/openssl", "genpkey", "-algorithm", "ED25519", "-out", issuer],
+                   stdout=subprocess.DEVNULL, check=True)
+    publish(memory / "clock", bytes(8))
+    publish(main / "provider-setup-plan", provider_plan(selected["workers"]["archive"]), mode=0o400)
+    artifact_stage = Store(main / "artifact-store")
+    for row in build["roles"].values():
+        object_source = artifact_source.object(row["sha256"])
+        os.link(object_source, artifact_stage.object(row["sha256"]), follow_symlinks=False)
+    build_id = selected["artifact_build"]
+    write_json(artifact_stage.root / "builds" / (build_id + ".json"), build)
+    write_json(root / "backing.json", {"memory": str(memory), "main": str(main), "selection_sha256": args.sha256})
+
+    info_read, info_write = os.pipe()
+    cmd = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--clearenv", "--new-session",
+           "--info-fd", str(info_write), "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+           "--ro-bind", "/usr", "/usr", "--ro-bind", "/sys", "/sys", "--tmpfs", "/sys/firmware",
+           "--tmpfs", "/sys/kernel", "--tmpfs", "/dev/shm",
+           "--setenv", "PATH", "/usr/sbin:/usr/bin", "--setenv", "HOME", "/tmp",
+           "--setenv", "PYTHONNOUSERSITE", "1", "--setenv", "RAYON_NUM_THREADS", "4",
+           "--setenv", "CEC_LAB_REPOSITORY", str(CEC), "--setenv", "CEC_LAB_GUI_S18_NATIVE", str(NATIVE),
+           "--setenv", "CEC_RESOURCE_CONFIG", str(RESOURCE)]
+    for directory in ("/bin", "/sbin", "/lib", "/lib64"):
+        cmd += ["--symlink", os.readlink(directory), directory]
+    for exact in ("/etc/ld.so.cache", "/etc/passwd", "/etc/group", "/etc/localtime"):
+        cmd += ["--ro-bind", exact, exact]
+    for relative in ("scripts", "artifacts/abci-engine-lock.json", "artifacts/abci-observer-s06-subset-lock.json",
+                     "crates/cec-lab/examples/local-plan.json", "Cargo.lock"):
+        cmd += ["--ro-bind", str(SOURCE / relative), str(CEC / relative)]
+    for exact in [GUARD, RESOURCE, *sorted({Path(row["path"]) for row in
+                  (selected["executable"], selected["wallet"], selected["history_helper"], *selected["workers"].values())})]:
+        cmd += ["--ro-bind", str(exact), str(exact)]
+    cmd += ["--bind", str(main), str(ROOT)]
+    for name in (*TMP_DIRS, "admission", "desktop", "issuer", "clock"):
+        cmd += ["--bind", str(memory / name), str(ROOT / name)]
+    cmd += ["--remount-ro", "/", "--chdir", str(CEC), "--", sys.executable, "-B",
+            str(CEC / "scripts" / Path(__file__).name), "inside", str(ROOT / "selection.json"), args.sha256]
+    with (root / "controller.log").open("xb") as log:
+        process = subprocess.Popen(cmd, pass_fds=(info_write,), stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        os.close(info_write)
+        try:
+            with os.fdopen(info_read) as pipe:
+                pid = json.load(pipe)["child-pid"]
+            identity = s13_setup.proc_identity(pid)
+            need(identity["net_namespace"] != Path("/proc/self/ns/net").stat().st_ino,
+                 "S18_NEW_LOOPBACK_NAMESPACE")
+            write_json(root / "namespace.json", identity)
+            return process.wait()
+        finally:
+            # The owner stops by durable request. A host-control failure
+            # still terminates only this run's private namespace.
+            if process.poll() is None:
+                process.terminate()
+                process.wait()
+
+
+def plans(args):
+    root = args.backing
+    maps = read_json(root / "backing.json")
+    main, memory = Path(maps["main"]), Path(maps["memory"])
+    install = main / "public-retained/installation.json"
+    selected = read_json(main / "selection.json")
+    ready = read_json(main / "bringup.json")
+    need(ready["selection_sha256"] == digest(install), "S18_INSTALLED_SELECTION_CHANGED")
+    factor = main / "audit-password"
+    need(factor.is_file(), "S18_PRIVATE_FACTOR_LOCATOR")
+    def item(source, target, kind, writable=False, sha=None):
+        row = {"path": str(source), "target": str(target), "kind": kind, "writable": writable}
+        if sha is not None:
+            row["sha256"] = sha
+        return row
+    mounts = {
+        "installation": item(memory / "desktop", ROOT / "desktop", "directory", True),
+        "selection": item(install, ROOT / "public-retained/installation.json", "file", sha=digest(install)),
+        "public": item(main / "public-retained", ROOT / "public-retained", "directory"),
+        "admission": item(memory / "admission", ROOT / "admission", "directory"),
+        "current_history": item(main / "history", ROOT / "history", "directory"),
+        "clock": item(memory / "clock", ROOT / "clock", "file"),
+        "origin": item(main / "funding-origin", ROOT / "funding-origin", "file", sha=digest(main / "funding-origin")),
+        "provider_plan": item(main / "provider-setup-plan", ROOT / "provider-setup-plan", "file",
+                              sha=digest(main / "provider-setup-plan")),
+        "provider_q": item(memory / "public-view/q", ROOT / "q", "directory", True),
+        "peer_key_p": item(memory / "public-view/w/p", ROOT / "w/p", "directory"),
+        "peer_key_r": item(memory / "public-view/w/r", ROOT / "w/r", "directory"),
+    }
+    for field in (selected["history_helper"], *selected["workers"].values()):
+        path = Path(field["path"])
+        mounts[path.name] = item(path, path, "executable", sha=field["sha256_hex"])
+    permit = read_json(main / "public-retained/pndr-local-authorization.json")
+    for index, node in enumerate(permit["nodes"]):
+        path = Path(node["engine_config_path"])
+        relative = path.relative_to(ROOT)
+        mounts[f"engineconfig_{index}"] = item(main / relative, path, "file", sha=node["engine_config_sha256_hex"])
+        genesis = path.with_name("genesis.json")
+        mounts[f"enginegenesis_{index}"] = item(main / genesis.relative_to(ROOT), genesis, "file",
+                                                sha=permit["engine_genesis_sha256_hex"])
+    forbid = {
+        "issuer": {"path": str(memory / "issuer"), "target": str(ROOT / "issuer")},
+        "peer": {"path": str(main / "custody"), "target": str(ROOT / "custody")},
+        "prepared_peer_factor": {"path": str(main / "password"), "target": str(ROOT / "password")},
+        "desktop_factor": str(factor),
+    }
+    namespace = {"path": str(root / "namespace.json"), "sha256": digest(root / "namespace.json")}
+    for lane in (args.lane,):
+        plan = mounts.copy()
+        forbidden = forbid.copy()
+        if lane == "create":
+            plan["enrollment_staging"] = item(memory / "w/q", ROOT / "w/q", "directory", True)
+        else:
+            forbidden["warm_staging"] = {"path": str(memory / "w/q"), "target": str(ROOT / "w/q")}
+            need(args.warm is not None, "S18_EXACT_WARM_EVIDENCE_EXCLUSION")
+            forbidden["warm_evidence"] = str(args.warm.resolve(strict=True))
+        write_json(root / f"launch-{lane}.json", {
+            "schema": "peerlync-s13-desktop-launch-v1", "lane": lane, "mounts": plan,
+            "forbidden": forbidden, "relay": "installation", "namespace": namespace,
+        })
+        print(f"{lane} {digest(root / ('launch-' + lane + '.json'))}", flush=True)
+
+
+def exchange(args):
+    inbox = args.backing / "main/exchange"
+    lane = args.evidence
+    need(inbox.is_dir() and lane.is_dir(), "S18_EXISTING_HANDOFF_DIRECTORIES")
+    pairs = [(lane, inbox, "receiving-share.bin", 32768), (inbox, lane, "funded.json", 65536),
+             (lane, inbox, "held-acknowledgement.json", 65536), (inbox, lane, "onward-observed.json", 65536)]
+    while True:
+        for source, destination, name, maximum in pairs:
+            if (source / name).exists() and not (destination / name).exists():
+                publish(destination / name, owner_file(source / name, maximum))
+        if (lane / "onward-observed.json").exists() or (inbox / "stop").exists():
+            return
+        time.sleep(0.2)
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    seal_parser = commands.add_parser("seal")
+    for flag in ("native", "native-receipt", "helpers", "setup", "setup-receipt", "output"):
+        seal_parser.add_argument("--" + flag, type=Path, required=True)
+    for name in ("launch", "inside"):
+        group = commands.add_parser(name)
+        group.add_argument("selection", type=Path)
+        group.add_argument("sha256")
+        if name == "launch":
+            group.add_argument("backing", type=Path)
+    plan_parser = commands.add_parser("plans")
+    plan_parser.add_argument("backing", type=Path)
+    plan_parser.add_argument("--lane", choices=("create", "cold"), required=True)
+    plan_parser.add_argument("--warm", type=Path)
+    handoff = commands.add_parser("exchange")
+    handoff.add_argument("backing", type=Path)
+    handoff.add_argument("evidence", type=Path)
+    stop = commands.add_parser("stop")
+    stop.add_argument("backing", type=Path)
+    args = parser.parse_args()
+    if args.action == "inside":
+        return run_inside(args.selection, args.sha256)
+    if args.action == "stop":
+        return publish(args.backing / "main/exchange/stop", b"join\n")
+    return {"seal": seal, "launch": launch, "plans": plans, "exchange": exchange}[args.action](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -477,6 +477,56 @@ fn receipt(report: CurrentObservation, record: &Record) {
 
 #[test]
 #[ignore = "requires CEC_S07_P8_PUBLIC whitelisted P6 public history and CEC_S07_OBSERVER exact helper"]
+fn genuine_guarded_required_ancestor_refuses_without_writing() {
+    let retained = PathBuf::from(
+        std::env::var_os("CEC_S07_P8_PUBLIC").expect("retained public-material parent"),
+    );
+    let helper =
+        PathBuf::from(std::env::var_os("CEC_S07_OBSERVER").expect("exact pinned observer"));
+    let j = Journey::setup(&retained, helper);
+    let h2 = id("f6c6a6b7d16bb47d354695b511bda7eb616c8cd18ae711bf6348574061ec5798");
+    let h3 = id("d5823dad309d5609387e4c367fcc91ffa6a7afd5d741cb02c83ca4b28e3c9dd7");
+    let guard = j.work.join("ancestor-guard");
+    j.write_pin(3, h3);
+    let genesis = j
+        .options(&guard, GuardMode::Create, 3)
+        .load_genesis(&j.profile)
+        .unwrap();
+    let bootstrap = |mode, hash, now| {
+        GuardedClientTrust::bootstrap_with_ancestor(
+            ClientTrustProfile::S07,
+            &genesis,
+            &j.helper,
+            &j.engine,
+            &j.blocks,
+            IndependentHeaderPin::load(&j.pin).unwrap(),
+            &mut Clock::new([t(now, 0), t(now + 1, 0), t(now + 2, 0), t(now + 3, 0)]),
+            Instant::now() + Duration::from_secs(120),
+            &guard,
+            mode,
+            (2, hash),
+        )
+    };
+    assert!(matches!(
+        bootstrap(GuardMode::Create, [0x55; 32], 200),
+        Err(ClientTrustError::Pin)
+    ));
+    assert!(!guard.exists());
+    drop(bootstrap(GuardMode::Create, h2, 204).unwrap());
+    let before = j.selected(&guard);
+    assert_eq!(before.anchor_hash, h3);
+    assert!(matches!(
+        bootstrap(GuardMode::Open, [0x55; 32], 208),
+        Err(ClientTrustError::Pin)
+    ));
+    assert_eq!(j.selected(&guard), before);
+    drop(bootstrap(GuardMode::Open, h2, 208).unwrap());
+    assert_eq!(j.selected(&guard).revision, before.revision + 1);
+    fs::remove_dir_all(&j.work).unwrap();
+}
+
+#[test]
+#[ignore = "requires CEC_S07_P8_PUBLIC whitelisted P6 public history and CEC_S07_OBSERVER exact helper"]
 fn genuine_guarded_handler_full_reopen_clock_frontier_and_exact_recovery() {
     let retained = PathBuf::from(
         std::env::var_os("CEC_S07_P8_PUBLIC").expect("retained public-material parent"),

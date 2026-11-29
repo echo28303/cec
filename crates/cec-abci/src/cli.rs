@@ -249,6 +249,7 @@ impl NamProfileFiles {
                     }
                     Some(
                         "cec-dpos-s06-local-network-authorization-v3"
+                        | cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA,
                     ) => ApplicationGenesis::load_dpos_s06_local_with_cancel,
                     Some("cec-nam-s12-local-network-authorization-v1") => {

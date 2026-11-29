@@ -691,6 +691,47 @@ impl AuthenticatedContactHistory {
     }
 }
 impl WalletV2 {
+    /// Select the already enrolled local change policy while original
+    /// protection owns the protected writer. This creates no payee consent.
+    #[cfg(all(
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate",
+        target_os = "linux"
+    ))]
+    pub(crate) fn pndr_retain_native_change(
+        &mut self,
+        worker: &PinnedContactWorker,
+        root: Id,
+        context: &Context,
+        signed: &[u8],
+        now: u64,
+    ) -> Result<()> {
+        let (new, policy) = if self.store.pndr_contact(&root)?.is_some() {
+            (None, self.pndr_current_contact(worker, root, context, now)?)
+        } else {
+            let (data, policy) = self.pndr_prepare_contact_history(
+                worker,
+                root,
+                context,
+                &[signed.to_vec()],
+                now,
+                None,
+            )?;
+            (Some(data), policy)
+        };
+        policy.contact_valid_at(now)?;
+        if policy.signed_bundle() != signed
+            || policy.generation() != 1
+            || policy.destination() != self.nam_owner()?.bytes()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if let Some(data) = new {
+            self.store.pndr_save_contact(&data)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn pndr_contact_roots(&mut self) -> Result<Vec<Id>> {
         self.store.pndr_contact_roots()
     }

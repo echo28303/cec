@@ -1613,6 +1613,10 @@ impl LocalPndrAuthorization {
                 cec_core::pndr_wallet_s02_binding::AUTHORIZATION_SCHEMA
             } else if cec_core::pndr_wallet_s01b_binding::verify(&m["pndr_binding"]).is_ok() {
                 "cec-wallet-w04-w05-s01b-local-network-authorization-v1"
+            } else if m["pndr_binding"]["schema_version"]
+                == cec_core::pndr_dpos_s06_binding::GUI_S18_R1_BINDING_SCHEMA
+            {
+                cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
             } else {
                 "cec-dpos-s06-local-network-authorization-v3"
             };

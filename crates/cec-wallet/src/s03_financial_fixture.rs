@@ -63,6 +63,7 @@ pub enum Fixture {
     GuiS07R1,
     GuiS07R2,
     GuiS07R3,
+    GuiS18,
     W21ProtectionRepair,
 }
 impl Fixture {
@@ -101,6 +102,7 @@ impl Fixture {
             Self::GuiS07R1 => cec_core::pndr_dpos_s06_binding::GUI_S07_R1_ROOT,
             Self::GuiS07R2 => cec_core::pndr_dpos_s06_binding::GUI_S07_R2_ROOT,
             Self::GuiS07R3 => cec_core::pndr_dpos_s06_binding::GUI_S07_R3_ROOT,
+            Self::GuiS18 => cec_core::pndr_dpos_s06_binding::GUI_S18_R1_ROOT,
             Self::W21ProtectionRepair => cec_core::pndr_s28_grant::WALLET_W21_W27_S04_ROOT,
         })
     }
@@ -126,6 +128,7 @@ impl Fixture {
             Self::GuiS07R1 => Some("cec-wallet-gui-s07-repeat-r1-selection-v1"),
             Self::GuiS07R2 => Some("cec-wallet-gui-s07-repeat-r2-selection-v1"),
             Self::GuiS07R3 => Some("cec-wallet-gui-s07-composition-r3-selection-v1"),
+            Self::GuiS18 => Some("cec-wallet-gui-s18-installed-r1-fixture-v1"),
             _ => None,
         }
     }
@@ -134,6 +137,7 @@ impl Fixture {
         match self {
             Self::GuiS02 | Self::GuiS02R2 => Some(1_800),
             Self::GuiS02R3 | Self::GuiS03R1 => Some(3_600),
+            Self::GuiS18 => Some(3_600),
             Self::GuiS04R1 => Some(cec_core::pndr_dpos_s06_binding::GUI_S04_SERVICE_SECONDS),
             Self::GuiS05R1 | Self::GuiS05R2 | Self::GuiS05R3 => Some(cec_core::pndr_dpos_s06_binding::GUI_S05_SERVICE_SECONDS),
             Self::GuiS07R1 | Self::GuiS07R2 | Self::GuiS07R3 => Some(cec_core::pndr_dpos_s06_binding::GUI_S07_SERVICE_SECONDS),
@@ -334,8 +338,17 @@ pub struct GuiS02Accounting {
     pub candidate_sha256: Id,
     pub proof_sha256: Id,
     pub inputs: Vec<Id>,
+    pub input_origins: Vec<GuiS18AccountingInput>,
     pub outputs: Vec<GuiS02AccountingOutput>,
     pub fixed_request: Option<GuiS04FixedRequestEvidence>,
+}
+
+pub struct GuiS18AccountingInput {
+    pub origin: Id,
+    pub output_index: u16,
+    pub commitment: Id,
+    pub nullifier: Id,
+    pub atoms: u64,
 }
 
 #[doc(hidden)]
@@ -949,6 +962,7 @@ impl NativeWallet {
             Fixture::GuiS02R3,
             Fixture::GuiS03R1,
             Fixture::GuiS04R1,
+            Fixture::GuiS18,
         ]
         .into_iter()
         .find(|fixture| selected.directory() == fixture.root().join("custody/p/account"));
@@ -1240,7 +1254,13 @@ impl NativeWallet {
         use cec_nam::{note::NATIVE, operation::Candidate, private::Payload};
 
         let selected = self.selected(session)?;
-        let root = gui_payment_payer_root(selected.directory())?;
+        let installed_root = Fixture::GuiS18.root();
+        let installed = selected.directory() == installed_root.join("desktop/source/account");
+        let root = if installed {
+            installed_root
+        } else {
+            gui_payment_payer_root(selected.directory())?
+        };
         let descriptor = env.genesis.ledger().descriptor();
         let permit = descriptor
             .local_pndr_authorization()
@@ -1254,10 +1274,9 @@ impl NativeWallet {
                 && binding["schema_version"].as_str()
                     == cec_core::pndr_dpos_s06_binding::lifecycle_binding_schema(root)
                 && cec_core::pndr_dpos_s06_binding::verify(binding).is_ok_and(|binding| {
-                    binding
-                        .owners
-                        .first()
-                        .is_some_and(|owner| owner.owner_root == selected.directory())
+                    binding.owners.get(usize::from(installed))
+                        .is_some_and(|owner| owner.owner_root == selected.directory()
+                            && (!installed || selected.public_owner().is_ok_and(|key| key == owner.owner_key)))
                 }),
         )?;
         let _lease = selected.setup_lease()?;
@@ -1335,6 +1354,18 @@ impl NativeWallet {
         )?;
 
         let notes = wallet.store.nam_notes(None, 32)?;
+        let input_origins = if installed {
+            intent.inputs.iter().map(|nullifier| {
+                let note = notes.iter().find(|note| note.nullifier == *nullifier)
+                    .ok_or(WalletError::Note)?;
+                let opening = note.opening()?;
+                require(opening.asset == NATIVE && !note.internal)?;
+                Ok(GuiS18AccountingInput {
+                    origin: note.origin, output_index: note.output_index,
+                    commitment: note.commitment, nullifier: note.nullifier, atoms: opening.amount,
+                })
+            }).collect::<Result<Vec<_>>>()?
+        } else { vec![] };
         let mut outputs = Vec::with_capacity(2);
         for (index, output) in outbox.outputs.iter().enumerate() {
             let payload = Payload::decode(&output.payload).map_err(|_| WalletError::Artifact)?;
@@ -1418,6 +1449,7 @@ impl NativeWallet {
             candidate_sha256: Sha256::digest(&outbox.bytes).into(),
             proof_sha256: Sha256::digest(&candidate.proof).into(),
             inputs: intent.inputs.clone(),
+            input_origins,
             outputs,
             fixed_request: request_binding.map(|(_, evidence)| evidence),
         })

@@ -1,0 +1,564 @@
+//! Independent signed public accounting for the two installed-wallet transfers.
+use super::*;
+use cec_nam::operation::AdmissionPolicy;
+
+pub(super) fn audit(env: &SetupEnvironment<'_>, incoming_tx_hex: &str, outgoing_tx_hex: &str) {
+    let started = Instant::now();
+    let expected = [incoming_tx_hex, outgoing_tx_hex].map(|text| {
+        let id = cec_api::id(text).expect("canonical payment identity");
+        assert_eq!(hex::encode(id), text);
+        id
+    });
+    assert_ne!(expected[0], expected[1]);
+    let latest = fs::read_dir(env.history_blocks)
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name();
+            let name = name.to_str()?;
+            let height: u64 = name
+                .strip_prefix("commit-")?
+                .strip_suffix(".json")?
+                .parse()
+                .ok()?;
+            (name == format!("commit-{height}.json")).then_some(height)
+        })
+        .max()
+        .expect("signed successor file");
+    let height = latest.checked_sub(1).expect("nonzero signed cut");
+    assert!(height >= 10);
+    let replay = VerifiedReplay::replay_until(
+        &env.genesis,
+        env.history_helper,
+        env.engine_genesis,
+        env.history_blocks,
+        height,
+        Instant::now() + Duration::from_secs(300),
+    )
+    .expect("independent signed replay");
+    let successor = replay
+        .verify_follow_on_until(
+            &env.genesis,
+            env.history_helper,
+            env.engine_genesis,
+            env.history_blocks,
+            Instant::now() + Duration::from_secs(120),
+        )
+        .expect("independent signed successor");
+    assert_eq!(successor.height, latest);
+    let ledger = replay.ledger();
+    assert!(ledger.descriptor().dpos_s06_local());
+    let payments = ledger.committed_payments();
+    assert_eq!(payments.len(), expected.len());
+    let staking = ledger.staking().expect("selected DPoS accounting");
+    let mut total_fee = 0_u128;
+    let mut joined = Vec::new();
+    for (committed, expected_id) in payments.iter().zip(expected) {
+        let payment = committed.payment();
+        assert_eq!(*payment.tx_id(), expected_id);
+        assert_eq!(ledger.applied()[&expected_id].0, committed.height());
+        assert_eq!(payment.nullifiers().len(), 1);
+        assert_eq!(
+            ledger.spends().get(&payment.nullifiers()[0]),
+            Some(&expected_id)
+        );
+        assert_eq!(payment.commitments().len(), 2);
+        let candidate = Candidate::decode(payment.bytes()).expect("canonical signed candidate");
+        assert_eq!(candidate.identity().unwrap(), expected_id);
+        assert!(matches!(candidate.body.kind, Kind::Transfer));
+        assert!(matches!(
+            candidate.body.admission,
+            AdmissionPolicy::HistoricalNam2
+        ));
+        assert!(!candidate.proof.is_empty());
+        let inclusion_index = usize::try_from(committed.height() - 1).unwrap();
+        let inclusion = &replay.blocks()[inclusion_index];
+        let following = replay
+            .blocks()
+            .get(inclusion_index + 1)
+            .unwrap_or(&successor);
+        assert_eq!(following.height, inclusion.height + 1);
+        let funded = staking.funding_record(inclusion.height).unwrap();
+        assert_eq!(funded.fee_atoms, payment.fee());
+        total_fee += u128::from(funded.fee_atoms);
+        for (index, commitment) in payment.commitments().iter().enumerate() {
+            assert_eq!(
+                ledger.commitments()[committed.first_position() as usize + index],
+                *commitment
+            );
+        }
+        joined.push(json!({
+            "candidate": hex::encode(expected_id),
+            "candidate_sha256": hex::encode(Sha256::digest(payment.bytes())),
+            "proof_sha256": hex::encode(Sha256::digest(&candidate.proof)),
+            "proof_bytes": candidate.proof.len(),
+            "nullifiers": payment.nullifiers().iter().map(hex::encode).collect::<Vec<_>>(),
+            "first_position": committed.first_position(),
+            "commitments": payment.commitments().iter().map(hex::encode).collect::<Vec<_>>(),
+            "height": inclusion.height,
+            "block_hash": hex::encode(inclusion.block_hash),
+            "state_hash": hex::encode(inclusion.state_hash),
+            "signed_successor_height": following.height,
+            "signed_successor_hash": hex::encode(following.block_hash),
+            "fee_atoms": payment.fee(),
+            "block_subsidy_atoms": funded.reward_atoms,
+        }));
+    }
+    assert!(payments[0].height() < payments[1].height());
+    assert_eq!(ledger.spends().len(), 2);
+    assert_eq!(staking.funded_fee_atoms(), total_fee);
+    assert_eq!(ledger.collected_fees(), 0);
+    let context = ledger.context();
+    save(
+        "s18-signed-accounting.json",
+        &json!({
+            "schema": "cec-wallet-gui-s18-signed-accounting-v1",
+            "elapsed_ms": started.elapsed().as_millis(),
+            "height": height,
+            "state_hash": hex::encode(ledger.state_hash()),
+            "block_hash": hex::encode(replay.native_tip()),
+            "signed_successor_height": successor.height,
+            "signed_successor_hash": hex::encode(successor.block_hash),
+            "engine_genesis_sha256": hex::encode(replay.engine_genesis_sha256()),
+            "genesis": hex::encode(ledger.genesis_hash()),
+            "network": hex::encode(context.network),
+            "configuration": hex::encode(context.config),
+            "profile": hex::encode(context.profile),
+            "payments": joined,
+            "spent_nullifiers": ledger.spends().len(),
+            "initial_issued_atoms": env.genesis.ledger().issued().to_string(),
+            "issued_atoms": ledger.issued().to_string(),
+            "funded_subsidy_atoms": staking.funded_subsidy_atoms().to_string(),
+            "funded_fee_atoms": total_fee.to_string(),
+            "residual_fee_holding_atoms": ledger.collected_fees().to_string(),
+        }),
+    );
+}
+
+pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, request_sha256: &str) {
+    use cec_wallet::{
+        installed_setup::{INSTALLED_PASSWORD_SLOT, InstalledSetup},
+        native_setup::{BackupAdvice, Stage},
+        pndr_api::Command as ContactCommand,
+        runtime_client::OriginalDeliveryEvidence,
+        runtime_ipc::TypedRuntimeCommand,
+    };
+    use zeroize::Zeroizing;
+
+    let started = Instant::now();
+    let original_bytes: [u8; 16] = hex::decode(original).unwrap().try_into().unwrap();
+    assert_eq!(hex::encode(original_bytes), original);
+    assert_eq!(
+        hex::encode(cec_api::id(request_sha256).unwrap()),
+        request_sha256
+    );
+    let path = root().join("public-retained/installation.json");
+    let installation_digest = sha(&path);
+    let install = InstalledSetup::load(&path, installation_digest).unwrap();
+    assert!(install.supports_managed());
+    let context = AccountContext::from_setup(env);
+    assert!(AccountContext::from_setup(&install.environment()) == context);
+    let source = install.owner_directory();
+    let password = Zeroizing::new(fs::read(root().join("audit-password")).unwrap());
+    let credential = || Credential::Password {
+        slot: INSTALLED_PASSWORD_SLOT,
+        password: &password,
+    };
+    let mut setup = NativeSetup::open_password_create(
+        &install.installation_directory().join("onboarding-intent"),
+        source,
+        INSTALLED_PASSWORD_SLOT,
+        context,
+        installation_digest,
+    )
+    .unwrap();
+    let opening = setup.begin_created_wallet_opening().unwrap();
+    drop(setup.open_created_root(credential()).unwrap());
+    let (create_command, backend) = setup.created_route_ids().unwrap();
+    let request = CreateWallet {
+        command_id: create_command,
+        directory: source.join("account"),
+        transport: TransportMode::Off,
+    };
+    let mut created = setup
+        .attach_created_wallet(
+            opening,
+            credential(),
+            &install.account_binding(backend),
+            &request,
+            &install.environment(),
+            NetworkConfiguration::new_isolated(
+                context.network,
+                "Isolated CEC network".into(),
+                context,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let progress = setup.progress().unwrap();
+    assert!(progress.initial_allocated && !progress.paused && !progress.pending_original);
+    assert_eq!(progress.stage, Stage::Receiving);
+    assert_eq!(progress.backup, BackupAdvice::Postponed);
+    setup
+        .refresh_copies(&created.wallet, &created.session, &mut created.copies)
+        .unwrap();
+    assert!(created.wallet.runtime_is_finished());
+    let state = request.directory.join("runtime-client");
+    let client = Arc::new(
+        created
+            .wallet
+            .runtime_client(
+                &created.session,
+                &request.directory.join("actor.sock"),
+                &state,
+            )
+            .unwrap(),
+    );
+    let route = created
+        .network
+        .open_original_with_client(
+            &created.wallet,
+            &created.session,
+            &created.account,
+            &client,
+            original,
+        )
+        .unwrap();
+    assert_eq!(route.local_request_id(), original);
+    assert_eq!(route.request_sha256_hex(), request_sha256);
+    assert_eq!(
+        route.delivery_evidence().unwrap(),
+        OriginalDeliveryEvidence::AttemptReceipt
+    );
+    let retained = route.load_original().unwrap();
+    let TypedRuntimeCommand::ContactPayment {
+        operation: ContactCommand::Confirm { command_id, quote },
+    } = retained.command()
+    else {
+        panic!("retained original must be the native payment approval");
+    };
+    assert_eq!(command_id, original);
+    let [recipient] = quote.legs.as_slice() else {
+        panic!("expected one approved CEC payment leg");
+    };
+    let peer: Value = load("peer-receiving.json");
+    assert_eq!(recipient.payment.root_hex, peer["contact_root"]);
+    assert_eq!(recipient.policy_commitment_hex, peer["policy_commitment"]);
+    assert_eq!(recipient.bundle_id_hex, peer["bundle_id"]);
+    assert_eq!(recipient.payment.asset_hex, hex::encode(NATIVE));
+    let incoming: Value = load("peer-incoming-settlement.json");
+    let signed: Value = load("s18-signed-accounting.json");
+    let payment = &signed["payments"][1];
+    assert_eq!(signed["payments"][0]["candidate"], incoming["candidate"]);
+    let stored = created
+        .wallet
+        .fixture_guarded_gui_s02_accounting(&created.session, env, original_bytes)
+        .unwrap();
+    assert_eq!(stored.fees.original_request_sha256_hex, request_sha256);
+    assert_eq!(stored.fees.approved_fee, quote.fee);
+    assert_eq!(
+        stored.fees.collected.as_ref().unwrap().checkpoint.height,
+        payment["height"]
+    );
+    assert_eq!(hex::encode(stored.candidate), payment["candidate"]);
+    assert_eq!(
+        hex::encode(stored.candidate_sha256),
+        payment["candidate_sha256"]
+    );
+    assert_eq!(hex::encode(stored.proof_sha256), payment["proof_sha256"]);
+    assert_eq!(
+        stored.inputs.iter().map(hex::encode).collect::<Vec<_>>(),
+        *payment["nullifiers"].as_array().unwrap()
+    );
+    let [owned_input] = stored.input_origins.as_slice() else {
+        panic!("expected one received and subsequently spent input");
+    };
+    assert_eq!(hex::encode(owned_input.origin), incoming["candidate"]);
+    assert_eq!(
+        hex::encode(owned_input.commitment),
+        incoming["recipient_commitment"]
+    );
+    assert_eq!(owned_input.output_index, incoming["output_index"]);
+    assert_eq!(owned_input.atoms, incoming["principal"]);
+    assert_eq!(owned_input.nullifier, stored.inputs[0]);
+    assert!(stored.fixed_request.is_none());
+    let [recipient_output, change] = stored.outputs.as_slice() else {
+        panic!("expected exact recipient and change outputs");
+    };
+    assert!(!recipient_output.change && change.change);
+    assert_eq!(recipient_output.atoms, recipient.payment.amount);
+    for output in &stored.outputs {
+        assert_eq!(
+            hex::encode(output.commitment),
+            payment["commitments"][usize::from(output.index)]
+        );
+    }
+    assert_eq!(
+        incoming["principal"],
+        recipient_output.atoms + quote.fee + change.atoms
+    );
+    assert!(stored.balances.valid());
+    let cec = stored
+        .balances
+        .assets
+        .iter()
+        .find(|row| row.asset == NATIVE)
+        .unwrap();
+    assert_eq!(cec.ordinary_held.atomic().0, u128::from(change.atoms));
+    assert_eq!(cec.available_at_cut.atomic().0, u128::from(change.atoms));
+    assert_eq!(cec.reserved_inputs.atomic().0, 0);
+    let receipt = route
+        .recorded_response_with_client(&client)
+        .unwrap()
+        .unwrap();
+    let mut admitted = Vec::new();
+    for entry in fs::read_dir(&state).unwrap() {
+        let path = entry.unwrap().path();
+        if !path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .ends_with(".request.json")
+        {
+            continue;
+        }
+        let request = client.load_retained_file(&path).unwrap();
+        if matches!(
+            request.command(),
+            TypedRuntimeCommand::ContactPayment {
+                operation: ContactCommand::Confirm { .. }
+                    | ContactCommand::Reserve { .. }
+                    | ContactCommand::Contribute { .. },
+            }
+        ) && state
+            .join(format!("{}.delivery.lock", request.local_request_id()))
+            .exists()
+        {
+            admitted.push(request.local_request_id().to_owned());
+        }
+    }
+    assert_eq!(admitted, [original]);
+    assert_eq!(client.financial_dispatch_counts(), (0, 0));
+    let evidence = json!({
+        "schema": "cec-wallet-gui-s18-installed-accounting-v1",
+        "installation_sha256": hex::encode(installation_digest),
+        "setup_command": hex::encode(create_command),
+        "setup_backend": hex::encode(backend),
+        "catalog_allocated": progress.initial_allocated,
+        "backup_postponed": true,
+        "wallet_id": hex::encode(stored.balances.wallet_id),
+        "original": original,
+        "request_sha256": request_sha256,
+        "candidate": hex::encode(stored.candidate),
+        "approved_fee_atoms": quote.fee,
+        "principal_atoms": recipient_output.atoms,
+        "change_atoms": change.atoms,
+        "signed_input_nullifiers": stored.inputs.iter().map(hex::encode).collect::<Vec<_>>(),
+        "spent_received_output": {
+            "candidate": hex::encode(owned_input.origin),
+            "index": owned_input.output_index,
+            "commitment": hex::encode(owned_input.commitment),
+            "nullifier": hex::encode(owned_input.nullifier),
+            "atoms": owned_input.atoms,
+        },
+        "initial_protection": "established",
+        "retained_attempt_state": "receipt",
+        "retained_reply_status": receipt.status,
+        "protected_request_sha256": hex::encode(sha(&client.request_file(&retained).unwrap())),
+        "protected_receipt_sha256": hex::encode(sha(&client.receipt_file(&retained).unwrap())),
+        "delivery_lock_sha256": hex::encode(sha(&state.join(format!("{original}.delivery.lock")))),
+        "exact_admitted_money_originals": admitted,
+        "balances": stored.balances,
+        "auditor_proof_jobs": 0,
+        "auditor_financial_dispatch_counts": [0, 0],
+        "elapsed_ms": started.elapsed().as_millis(),
+    });
+    drop(route);
+    drop(client);
+    verify_installed_tor_refusal(&install, &setup, &mut created);
+    assert!(created.wallet.close().unwrap().is_none());
+    save("s18-installed-accounting.json", &evidence);
+}
+
+fn verify_installed_tor_refusal(
+    installation: &cec_wallet::installed_setup::InstalledSetup,
+    setup: &NativeSetup,
+    created: &mut cec_wallet::native_setup::CreatedWallet,
+) {
+    use cec_core::pndr_private_routes::{self as wire, Binding, Manifest, Route, RouteRole};
+    use cec_wallet::native_network::{
+        HistoryRoute, ServicePurpose, ServiceRoutes, ServiceTransport,
+    };
+    use ed25519_dalek::Signer;
+    use std::{cell::Cell, io::ErrorKind, os::unix::net::UnixListener};
+
+    assert!(matches!(
+        installation.start_managed(
+            setup,
+            &mut created.wallet,
+            &created.session,
+            &created.network,
+            &created.account,
+            || false,
+        ),
+        Err(cec_wallet::WalletError::RecoveryGuarded)
+    ));
+    assert!(created.wallet.runtime_is_finished());
+    let environment = installation.environment();
+    let directory_key = SigningKey::from_bytes(&random());
+    let service_key = SigningKey::from_bytes(&random()).verifying_key().to_bytes();
+    let binding = Binding::new(
+        environment.genesis.ledger().context().network,
+        HistoryRoute::onion_context(&environment.genesis),
+        random(),
+        directory_key.verifying_key().to_bytes(),
+    )
+    .unwrap();
+    let mut digest = Command::new("/usr/bin/openssl")
+        .args(["dgst", "-sha3-256", "-binary"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = digest.stdin.take().unwrap();
+        input.write_all(b".onion checksum").unwrap();
+        input.write_all(&service_key).unwrap();
+        input.write_all(&[3]).unwrap();
+    }
+    let digest = digest.wait_with_output().unwrap();
+    assert!(digest.status.success() && digest.stdout.len() == 32);
+    let mut address_bytes = service_key.to_vec();
+    address_bytes.extend(&digest.stdout[..2]);
+    address_bytes.push(3);
+    let alphabet = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut onion = String::new();
+    let mut window = 0_u16;
+    let mut bits = 0;
+    for byte in address_bytes {
+        window = (window << 8) | u16::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            onion.push(alphabet[usize::from((window >> bits) & 31)] as char);
+        }
+    }
+    assert_eq!(bits, 0);
+    onion.push_str(".onion");
+    assert_eq!(wire::onion_identity(&onion).unwrap(), service_key);
+    let alias = "s18-payment-policy-test";
+    let route = Route::new(
+        RouteRole::PublicHistory,
+        service_key,
+        alias.into(),
+        onion,
+        80,
+        vec![17],
+    )
+    .unwrap();
+    let moment = now();
+    let mut manifest = Manifest::new(
+        binding.clone(),
+        1,
+        [0; 32],
+        moment - 1,
+        moment + 300,
+        vec![route],
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    let message = wire::signature_message(&manifest).unwrap();
+    manifest.extend(directory_key.sign(&message).to_bytes());
+    let socket = installation
+        .installation_directory()
+        .join("route-policy-test.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let tor = HistoryRoute::tor_required(
+        &environment.genesis,
+        binding,
+        &manifest,
+        wire::signed_digest(&manifest).unwrap(),
+        service_key,
+        alias,
+        &socket,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    let tor_id = tor.id();
+    let routes = ServiceRoutes::new(None, vec![tor]).unwrap();
+    created.network.bind_service_routes(&routes).unwrap();
+    let choice = created
+        .network
+        .review_service_route(
+            &created.wallet,
+            &created.session,
+            &created.account,
+            &routes,
+            tor_id,
+        )
+        .unwrap();
+    created
+        .network
+        .select_service_route(
+            &created.wallet,
+            &created.session,
+            &created.account,
+            &routes,
+            random(),
+            choice,
+        )
+        .unwrap();
+    assert_eq!(
+        created
+            .network
+            .service_route(
+                &created.wallet,
+                &created.session,
+                &created.account,
+                &routes,
+                ServicePurpose::PublicHistory,
+            )
+            .unwrap()
+            .transport,
+        ServiceTransport::TorRequired
+    );
+    let checks = Cell::new(0);
+    assert!(matches!(
+        installation.start_managed(
+            setup,
+            &mut created.wallet,
+            &created.session,
+            &created.network,
+            &created.account,
+            || {
+                checks.set(checks.get() + 1);
+                true
+            },
+        ),
+        Err(cec_wallet::WalletError::ServiceTransportRequired)
+    ));
+    assert_eq!(
+        checks.get(),
+        1,
+        "refused at the first current account/policy guard"
+    );
+    assert!(created.wallet.runtime_is_finished());
+    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    drop(listener);
+    fs::remove_file(socket).unwrap();
+    save(
+        "s18-installed-tor-refusal.json",
+        &json!({
+            "schema": "cec-wallet-gui-s18-installed-tor-refusal-v1",
+            "stale_current_refused": true,
+        "saved_tor_required": true,
+            "typed_start_transport_refusal": true,
+            "first_current_policy_check_refused": true,
+            "actor_started": false,
+            "tor_connections": 0,
+            "admission_and_provider_lane_entered": false,
+        }),
+    );
+}

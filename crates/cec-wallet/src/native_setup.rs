@@ -1201,6 +1201,31 @@ impl NativeSetup {
         wallet: &NativeWallet,
         session: &Session,
     ) -> Result<()> {
+        self.check_completed_installed_wallet(wallet, session)?;
+        require(wallet.runtime_is_finished())
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn check_installed_managed_start(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        installation: Id,
+        context: AccountContext,
+    ) -> Result<()> {
+        self.check_completed_installed_wallet(wallet, session)?;
+        require(
+            self.intent.installation == Some(installation)
+                && self.intent.context == Some(context.into()),
+        )
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn check_completed_installed_wallet(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+    ) -> Result<()> {
         self.advancing()?;
         let record = self.record.as_ref().ok_or(WalletError::RecoveryGuarded)?;
         require(
@@ -1217,7 +1242,6 @@ impl NativeSetup {
                 && wallet.directory == self.intent.destination
                 && wallet.vault_id == self.intent.vault
                 && wallet.interaction_status().protection == LocalProtection::Protected
-                && wallet.runtime_is_finished()
                 && matches!(&self.access, Some(Access::Native(authority, _))
                     if Arc::ptr_eq(authority, &wallet.authority)),
         )?;
