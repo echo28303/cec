@@ -856,14 +856,18 @@ impl InstalledSetup {
             Err(_) => return Err(WalletError::Io),
         }
         wallet.start(session, config, deadline)?;
-        let client =
-            match check(wallet).and_then(|()| wallet.runtime_client(session, &socket, &state)) {
-                Ok(client) => client,
-                Err(error) => {
-                    wallet.lock()?;
-                    return Err(error);
-                }
-            };
+        let client = match check(wallet).and_then(|()| {
+            let client = wallet.runtime_client(session, &socket, &state)?;
+            wallet.admit_installed_managed_client(session, &client)?;
+            check(wallet)?;
+            Ok(client)
+        }) {
+            Ok(client) => client,
+            Err(error) => {
+                wallet.lock()?;
+                return Err(error);
+            }
+        };
         Ok(InstalledManaged {
             client,
             engine: self.engine.clone(),

@@ -654,38 +654,76 @@ impl NativeWallet {
 
     #[cfg(feature = "pndr-local-network-candidate")]
     fn gui_receive_only(selected: &SelectedOwner, env: &setup::SetupEnvironment<'_>) -> Result<bool> {
-        use cec_core::pndr_dpos_s06_binding::{gui_runtime_role_root, verify};
+        use cec_core::pndr_dpos_s06_binding::{
+            GUI_S18_AUTHORIZATION_SCHEMA, GUI_S18_R1_BINDING_SCHEMA, GUI_S18_R1_ROOT,
+            gui_runtime_role_root, verify,
+        };
 
         let descriptor = env.genesis.ledger().descriptor();
-        let Some(binding) = descriptor
+        let Some(manifest) = descriptor
             .local_pndr_authorization()
-            .map(|permit| &permit.manifest()["pndr_binding"])
-            .filter(|binding| gui_runtime_role_root(&binding["schema_version"]).is_some())
+            .map(|permit| permit.manifest())
+            .filter(|manifest| {
+                gui_runtime_role_root(&manifest["pndr_binding"]["schema_version"]).is_some()
+            })
         else {
             return Ok(false);
         };
         if !descriptor.dpos_s06_local() || !descriptor.network_admission_allowed() {
             return Err(WalletError::Network);
         }
+        let binding = &manifest["pndr_binding"];
         let owner_key = selected.public_owner()?;
         let checked = verify(binding).map_err(|_| WalletError::Network)?;
         let owner = checked
             .owners
             .iter()
-            .find(|owner| {
-                owner.owner_root == selected.directory() && owner.owner_key == owner_key
-            })
+            .find(|owner| owner.owner_root == selected.directory())
             .ok_or(WalletError::RecoveryGuarded)?;
         let role = owner
             .endpoint_root
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or(WalletError::Network)?;
+        if owner.owner_key != owner_key {
+            let public = Path::new(GUI_S18_R1_ROOT).join("public-retained");
+            if manifest["schema_version"] == GUI_S18_AUTHORIZATION_SCHEMA
+                && binding["schema_version"] == GUI_S18_R1_BINDING_SCHEMA
+                && role == "q"
+                && binding["runtime_roles"][role] == "ordinary"
+                && env.engine_genesis.as_os_str() == public.join("engine-genesis.json").as_os_str()
+                && env.history_blocks.as_os_str() == public.join("history").as_os_str()
+            {
+                // The checked installer uses the issuer as the provisional q
+                // binding while ordinary Create enrolls its own Derived owner.
+                return Ok(true);
+            }
+            return Err(WalletError::RecoveryGuarded);
+        }
         match binding["runtime_roles"][role].as_str() {
             Some("ordinary") => Ok(false),
             Some("receive_only") => Ok(true),
             _ => Err(WalletError::Network),
         }
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn admit_installed_managed_client(
+        &mut self,
+        session: &Session,
+        client: &RuntimeClient,
+    ) -> Result<()> {
+        use cec_core::pndr_dpos_s06_binding::{GUI_S18_R1_ROOT, financial_owner_root};
+
+        if self.runtime_is_finished()
+            || self.selected(session)?.directory()
+                != financial_owner_root(Path::new(GUI_S18_R1_ROOT), "q")
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.check_managed_client(session, client)?;
+        self.gui_receive_only = false;
+        Ok(())
     }
     /// Method management also works before operational enrollment. This session
     /// cannot issue owner/client/view capabilities because none is selected.
