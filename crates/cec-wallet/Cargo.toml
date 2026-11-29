@@ -98,6 +98,10 @@ name = "send_financial"
 required-features = ["wallet-accounts-candidate", "pndr-local-network-candidate"]
 
 [[example]]
+name = "installed_history_routes"
+required-features = ["wallet-accounts-candidate", "pndr-local-network-candidate"]
+
+[[example]]
 name = "batch_editor"
 required-features = ["wallet-accounts-candidate", "pndr-local-network-candidate"]
 

@@ -588,9 +588,31 @@ fn main() {
     let protection_repair = kind == Fixture::W21ProtectionRepair;
     let resume_protection = phase == ["--phase", "w21-protection-resume-v6"];
     let integrated_protection = phase == ["--phase", "w21-integrated-protection"];
+    let stage_protection = phase == ["--phase", "w21-stage-protection-observation"];
+    let audit_protection = matches!(
+        phase.as_slice(),
+        [flag, action] if flag == "--phase" && matches!(
+            action.as_str(), "w21-protection-audit-before" | "w21-protection-audit-after"
+        )
+    );
+    let protection_services = phase == ["--phase", "w21-protection-services"];
+    if stage_protection || audit_protection || protection_services {
+        assert!(protection_repair);
+        assert_eq!(selected["schema"], "cec-wallet-gui-s17-protection-setup-v1");
+        if !protection_services {
+            GUI_PAYMENT_PASSWORD
+                .set(protection_repair_fixture::s17_password(&config))
+                .unwrap();
+        }
+    }
     assert_eq!(
         protection_repair,
-        integrated_protection || resume_protection || phase == ["--phase", "w21-protection-repair"]
+        integrated_protection
+            || resume_protection
+            || stage_protection
+            || audit_protection
+            || protection_services
+            || phase == ["--phase", "w21-protection-repair"]
     );
     if matches!(
         phase.as_slice(),
@@ -645,6 +667,18 @@ fn main() {
     }
     if resume_protection {
         return protection_repair_fixture::resume_v6(&config, &selected, &workers, &helper);
+    }
+    if audit_protection {
+        return protection_repair_fixture::audit_s17(
+            &config,
+            &selected,
+            &workers,
+            &helper,
+            phase[1] == "w21-protection-audit-after",
+        );
+    }
+    if protection_services {
+        return protection_repair_fixture::serve_s17(&workers);
     }
     if kind == Fixture::S05AtomicRepair && phase == ["--phase", "reconcile"] {
         batch_fixture::reconcile(&config, &selected, &workers, &helper);
@@ -719,7 +753,7 @@ fn main() {
             .create_root(
                 Protection::Password {
                     slot: SLOT,
-                    password: PASSWORD,
+                    password: fixture_password(),
                 },
                 credential(),
             )
@@ -899,7 +933,14 @@ fn main() {
     }
     let payer = &mut owners[0];
     if protection_repair {
-        protection_repair_fixture::run(&mut chain, payer, &env, &workers, required_until);
+        protection_repair_fixture::run(
+            &mut chain,
+            payer,
+            &env,
+            &workers,
+            required_until,
+            stage_protection.then_some(&config),
+        );
     } else if kind != Fixture::S03 {
         batch_fixture::run(&mut chain, payer, &env, &workers, &config, required_until);
     } else {

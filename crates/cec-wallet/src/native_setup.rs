@@ -1150,9 +1150,8 @@ impl NativeSetup {
         let network =
             match NativeNetwork::open(&mut custody, borrow(&current), configuration.clone()) {
                 Ok(network) => Some(network),
-                // Only a completed original may reconcile a pending draft. The
-                // saved store decides whether the candidate is the exact selected
-                // account's draft and never replaces an unverified candidate.
+                // The saved store recognizes exact admitted local changes for
+                // the selected account. It preserves unverified candidates.
                 Err(WalletError::PersistenceUncertain) if record.stage == Stage::Receiving => None,
                 Err(error) => return Err(error),
             };
@@ -1165,7 +1164,7 @@ impl NativeSetup {
             None => {
                 self.life.check()?;
                 let expected_network = configuration.default_id();
-                NativeNetwork::open_saved_recover_draft(
+                NativeNetwork::open_saved_recover_pending(
                     &self.intent.destination,
                     self.intent.vault,
                     borrow(&current),
@@ -1174,6 +1173,7 @@ impl NativeSetup {
                     &session,
                     &account,
                     expected_network,
+                    true,
                 )?
             }
         };

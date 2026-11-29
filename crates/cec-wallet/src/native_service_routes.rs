@@ -1,8 +1,8 @@
 //! Selected remote service calls. Owns one bounded signed-history read, with no
 //! default discovery, financial dispatch, provider writes or private inputs.
 use super::{
-    AccountIdentity, AccountRoute, Id, NativeNetwork, NativeWallet, Result, Session, ViewToken,
-    WalletError, context_valid, encode, hash, random, require,
+    AccountIdentity, AccountRoute, Id, NativeNetwork, NativeWallet, Result, Session, State,
+    ViewToken, WalletError, context_valid, encode, hash, random, require,
 };
 use crate::{private_network, wallet_accounts::AccountContext};
 use cec_abci::{genesis::ApplicationGenesis, observer::VerifiedReplay};
@@ -15,6 +15,7 @@ use cec_api::{
     },
     private_transport::PrivateTorConfig,
 };
+pub use cec_core::pndr_private_routes::Binding as HistoryDirectoryBinding;
 use cec_core::pndr_private_routes::{self as manifests, RouteRole};
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -88,6 +89,27 @@ pub(super) struct ServicePreference {
     account: AccountIdentity,
     transport: ServiceTransport,
     route: Id,
+}
+
+impl ServicePreference {
+    pub(super) fn new(account: &AccountRoute, transport: ServiceTransport, route: Id) -> Self {
+        Self {
+            account: account.identity.clone(),
+            transport,
+            route,
+        }
+    }
+
+    pub(super) fn intent(&self) -> Result<Id> {
+        Ok(hash(&encode(&("service-route-v1", self))?))
+    }
+
+    pub(super) fn apply(self, state: &mut State) {
+        state
+            .history_routes
+            .retain(|saved| !saved.account.same_source(&self.account));
+        state.history_routes.push(self);
+    }
 }
 
 pub(super) fn validate_preferences(preferences: &[ServicePreference]) -> Result<()> {
@@ -647,6 +669,52 @@ impl NativeNetwork {
         Ok(())
     }
 
+    #[cfg(all(
+        test,
+        feature = "pndr-local-network-candidate",
+        feature = "local-fault-tests"
+    ))]
+    pub(crate) fn selected_snapshot_revision(&self) -> Result<u64> {
+        let token = self.token()?;
+        let snapshot = self.snapshot.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        self.publish_selected(&token, || snapshot.revision())
+    }
+
+    /// Identify the exact operation already written by the stopped selector.
+    /// The catalog may since be absent or expired, so recovery checks the
+    /// saved intent and exact state transition without choosing another route.
+    pub(crate) fn recognize_interrupted_service_selection(
+        selected: &[u8],
+        candidate: &[u8],
+        account: &AccountRoute,
+        expected_network: Id,
+        intent: Id,
+    ) -> Result<bool> {
+        let mut before: State =
+            serde_json::from_slice(selected).map_err(|_| WalletError::RecoveryGuarded)?;
+        let after: State =
+            serde_json::from_slice(candidate).map_err(|_| WalletError::RecoveryGuarded)?;
+        if let Some(preference) = after.history_routes.last()
+            && preference.intent()? == intent
+        {
+            before.validate()?;
+            after.validate()?;
+            require(
+                encode(&before)? == selected
+                    && before.selected.id == expected_network
+                    && before.selected.context == account.identity.context
+                    && preference.account == account.identity,
+            )?;
+            preference.clone().apply(&mut before);
+            require(encode(&before)? == candidate)?;
+            return Ok(true);
+        }
+        if before.history_routes != after.history_routes {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        Ok(false)
+    }
+
     fn service_preference(&self, account: &AccountIdentity) -> Option<&ServicePreference> {
         self.state
             .history_routes
@@ -771,18 +839,17 @@ impl NativeNetwork {
                 && route.context == account.context()
                 && route.view() == choice.view,
         )?;
-        let preference = ServicePreference {
-            account: account.identity.clone(),
-            transport: route.mode(),
-            route: route.id,
-        };
-        let intent = hash(&encode(&("service-route-v1", &preference))?);
+        let preference = ServicePreference::new(account, route.mode(), route.id);
+        let intent = preference.intent()?;
         let mut state = self.state.clone();
-        state
-            .history_routes
-            .retain(|saved| !saved.account.same_source(&account.identity));
-        state.history_routes.push(preference);
-        wallet.with_stopped_service_owner(session, || self.update(operation, intent, state))
+        preference.apply(&mut state);
+        let result =
+            wallet.with_stopped_service_owner(session, || self.update(operation, intent, state));
+        if result.is_err() && self.uncertain {
+            Err(WalletError::PersistenceUncertain)
+        } else {
+            result
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -795,6 +862,31 @@ impl NativeNetwork {
         expected: &HistoryCheckpoint,
         deadline: Instant,
     ) -> Result<ServiceCheckpoint> {
+        self.read_service_checkpoint_guarded(
+            wallet,
+            session,
+            account,
+            routes,
+            expected,
+            deadline,
+            || true,
+        )
+    }
+
+    /// The trusted host can retire a navigation without blocking on transport.
+    /// Check that lease before every transport reentry and after the response.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_service_checkpoint_guarded(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        routes: &ServiceRoutes,
+        expected: &HistoryCheckpoint,
+        deadline: Instant,
+        current: impl Fn() -> bool,
+    ) -> Result<ServiceCheckpoint> {
+        require(current())?;
         let (token, account_id) = self.service_scope(wallet, session, account, routes)?;
         let (mut view, route) = self.service_policy(account, routes, ServicePurpose::PublicHistory);
         let route = route.ok_or(WalletError::Network)?;
@@ -810,7 +902,11 @@ impl NativeNetwork {
                 .check_session(session)
                 .map_err(|_| Code::LocalAuthRequired)?;
             account.check().map_err(|_| Code::LocalAuthRequired)?;
-            self.sample_current().map_err(|_| Code::LocalAuthRequired)
+            self.sample_current().map_err(|_| Code::LocalAuthRequired)?;
+            if !current() {
+                return Err(Code::LocalAuthRequired);
+            }
+            Ok(())
         };
         let deadline = deadline.min(Instant::now() + Duration::from_secs(130));
         let decoded = route
@@ -820,6 +916,7 @@ impl NativeNetwork {
                 Code::Malformed => WalletError::History,
                 _ => WalletError::Network,
             })?;
+        require(current())?;
         expected.verify(decoded)?;
         account.check_wallet(wallet, session)?;
         require(Instant::now() < deadline && route.fresh())?;

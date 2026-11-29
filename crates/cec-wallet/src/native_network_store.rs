@@ -180,6 +180,21 @@ fn batch_mutation_request(operation: Id, parent: Id, intent: Id) -> Id {
     h.finalize().into()
 }
 
+fn view_mutation_request(operation: Id, parent: Id, body: &[u8]) -> Id {
+    let mut request = Sha256::new();
+    request.update(b"CEC-S11-VIEW-MUTATION-v1\0");
+    request.update(operation);
+    request.update(parent);
+    request.update(body);
+    request.finalize().into()
+}
+
+pub(crate) struct PendingServiceSelection {
+    operation: Id,
+    intent: Id,
+    candidate: Id,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NetworkSnapshot {
@@ -852,6 +867,49 @@ impl NetworkStore {
         Ok((selected, operation))
     }
 
+    pub(crate) fn pending_service_selection(
+        &self,
+        account: &crate::native_network::AccountRoute,
+        expected_network: Id,
+    ) -> Result<Option<PendingServiceSelection>> {
+        let (selected, candidate) = self.snapshot_and_candidate()?;
+        let Some(candidate) = candidate else {
+            return Ok(None);
+        };
+        let op = candidate.operations.last().ok_or_else(refused)?;
+        if !crate::native_network::NativeNetwork::recognize_interrupted_service_selection(
+            selected.bytes(),
+            candidate.bytes(),
+            account,
+            expected_network,
+            op.intent,
+        )? {
+            return Ok(None);
+        }
+        if selected.batches != candidate.batches
+            || op.request != view_mutation_request(op.id, op.parent, candidate.bytes())
+        {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        Ok(Some(PendingServiceSelection {
+            operation: op.id,
+            intent: op.intent,
+            candidate: candidate.digest(),
+        }))
+    }
+
+    pub(crate) fn reconcile_service_selection(
+        &self,
+        pending: PendingServiceSelection,
+    ) -> Result<NetworkSnapshot> {
+        self.reconcile_matching(
+            pending.operation,
+            Some(pending.intent),
+            Some(pending.candidate),
+        )?
+        .ok_or(WalletError::PersistenceUncertain)
+    }
+
     pub(crate) fn pending_local_app_draft(&self) -> Result<Option<Id>> {
         let (selected, candidate) = self.snapshot_and_candidate()?;
         let Some(candidate) = candidate else {
@@ -996,12 +1054,7 @@ impl NetworkStore {
             self.check()?;
             return Ok(None);
         };
-        let mut request = Sha256::new();
-        request.update(b"CEC-S11-VIEW-MUTATION-v1\0");
-        request.update(operation);
-        request.update(known.parent);
-        request.update(body);
-        if known.request != <Id>::from(request.finalize()) {
+        if known.request != view_mutation_request(operation, known.parent, body) {
             return Err(refused());
         }
         if self.pending()?.is_some() {
@@ -1048,12 +1101,7 @@ impl NetworkStore {
         }
         let guard = lease(self.key.root())?;
         let old = self.read_path(&self.key.root().join(SELECTED))?;
-        let mut request = Sha256::new();
-        request.update(b"CEC-S11-VIEW-MUTATION-v1\0");
-        request.update(operation);
-        request.update(parent);
-        request.update(body);
-        let request: Id = request.finalize().into();
+        let request = view_mutation_request(operation, parent, body);
         if let Some(known) = old.operations.iter().find(|o| o.id == operation) {
             if known.request != request || known.intent != intent {
                 return Err(refused());
@@ -1173,14 +1221,14 @@ impl NetworkStore {
         Ok(next)
     }
     pub(crate) fn reconcile(&self, operation: Id) -> Result<Option<NetworkSnapshot>> {
-        self.reconcile_matching(operation, None)
+        self.reconcile_matching(operation, None, None)
     }
     pub(crate) fn reconcile_intent(
         &self,
         operation: Id,
         intent: Id,
     ) -> Result<Option<NetworkSnapshot>> {
-        self.reconcile_matching(operation, Some(intent))
+        self.reconcile_matching(operation, Some(intent), None)
     }
     pub(crate) fn reconcile_verified_draft(
         &self,
@@ -1257,6 +1305,7 @@ impl NetworkStore {
         &self,
         operation: Id,
         intent: Option<Id>,
+        bound_candidate: Option<Id>,
     ) -> Result<Option<NetworkSnapshot>> {
         self.check()?;
         if operation == [0; 32] {
@@ -1265,6 +1314,9 @@ impl NetworkStore {
         let guard = lease(self.key.root())?;
         let selected = self.read_path(&self.key.root().join(SELECTED))?;
         let Some(candidate) = self.pending()? else {
+            if bound_candidate.is_some_and(|bound| selected.digest() != bound) {
+                return Err(WalletError::PersistenceUncertain);
+            }
             let found = match intent {
                 Some(intent) => selected.has_intent(operation, intent)?,
                 None => selected
@@ -1278,6 +1330,7 @@ impl NetworkStore {
             return Ok(found.then_some(selected));
         };
         if !candidate.successor_of(&selected)
+            || bound_candidate.is_some_and(|bound| candidate.digest() != bound)
             || candidate
                 .operations
                 .last()

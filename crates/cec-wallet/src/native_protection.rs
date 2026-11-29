@@ -424,6 +424,22 @@ mod native {
             client: &'a RuntimeClient,
             original: &'a OriginalCommandRoute,
         ) -> Result<NativeProtectionQuery<'a>> {
+            self.begin_original_protection_guarded(wallet, session, account, client, original, || {
+                true
+            })
+        }
+
+        /// The host may retire this native observation with its workspace.
+        /// The guard is sampled under native authority and must not take locks.
+        pub fn begin_original_protection_guarded<'a>(
+            &self,
+            wallet: &NativeWallet,
+            session: &Session,
+            account: &AccountRoute,
+            client: &'a RuntimeClient,
+            original: &'a OriginalCommandRoute,
+            current: impl Fn() -> bool + Send + Sync + 'static,
+        ) -> Result<NativeProtectionQuery<'a>> {
             let token = self.token()?;
             let (account, context) =
                 self.original_protection_binding(wallet, session, account, client, original)?;
@@ -450,12 +466,18 @@ mod native {
                 ticket,
                 action: ProtectionAction::StartObserve,
             };
+            let lease = self.original_protection_lease(&token)?;
             wallet
                 .authority
                 .bind_protection_selection(
                     session,
                     request.clone(),
-                    self.original_protection_lease(&token)?,
+                    Arc::new(move || {
+                        if !current() {
+                            return Err(WalletError::RecoveryGuarded);
+                        }
+                        lease()
+                    }),
                 )
                 .map_err(guarded)?;
             Ok(NativeProtectionQuery {

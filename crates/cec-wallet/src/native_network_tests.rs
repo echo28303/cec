@@ -125,6 +125,132 @@ impl Drop for Fixture {
     }
 }
 #[test]
+fn s17_pending_service_selection_recovers_only_exact_account_cas_after_cold_reopen() {
+    use crate::protected_setup::network_store::fail_after_next_candidate;
+
+    let (fixture, mut custody) = Fixture::new();
+    let mut foreign = binding(10);
+    foreign.backend.opaque_id = [99; 32];
+    let network = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();
+    let account = AccountRoute::authenticate(&custody, &binding(10)).unwrap();
+    let snapshot = network.snapshot.as_ref().unwrap();
+    let store = network.store.as_ref().unwrap();
+    let selected_path = fixture.directory.join("network-view-v1");
+    let pending_path = fixture.directory.join("network-view-v1-candidate");
+    let before = fs::read(&selected_path).unwrap();
+
+    let tor = service_routes::ServicePreference::new(
+        &account,
+        ServiceTransport::TorRequired,
+        [24; 32],
+    );
+    let operation = random();
+    let intent = tor.intent().unwrap();
+    let mut after = network.state.clone();
+    tor.clone().apply(&mut after);
+    fail_after_next_candidate();
+    assert!(matches!(
+        store.update_intent(operation, snapshot.digest(), intent, &encode(&after).unwrap()),
+        Err(WalletError::PersistenceUncertain)
+    ));
+    let candidate = fs::read(&pending_path).unwrap();
+    assert_eq!(fs::read(&selected_path).unwrap(), before);
+    drop(network);
+    drop(custody);
+    drop(account);
+
+    assert!(matches!(
+        NativeNetwork::open_saved(
+            &fixture.directory,
+            fixture.vault,
+            current(),
+            configuration(),
+            None,
+        ),
+        Err(WalletError::PersistenceUncertain)
+    ));
+    assert!(
+        NativeNetwork::open_saved(
+            &fixture.directory,
+            fixture.vault,
+            current(),
+            configuration(),
+            Some(random()),
+        )
+        .is_err()
+    );
+    let mut custody =
+        ProtectedSetup::open_network_view_custody(&fixture.directory, fixture.vault, current())
+            .unwrap();
+    let account = AccountRoute::authenticate(&custody, &binding(10)).unwrap();
+    let other = AccountRoute::authenticate(&custody, &foreign).unwrap();
+    let store = custody
+        .open_network_view(
+            current(),
+            &encode(&NativeNetwork::initial_state(&configuration())).unwrap(),
+        )
+        .unwrap();
+    assert!(store.pending_service_selection(&other, [1; 32]).is_err());
+    assert!(store.pending_service_selection(&account, [2; 32]).is_err());
+    assert!(store.reconcile_verified_draft(&account, [1; 32], None).is_err());
+    assert_eq!(fs::read(&selected_path).unwrap(), before);
+    assert_eq!(fs::read(&pending_path).unwrap(), candidate);
+
+    let pending = store
+        .pending_service_selection(&account, [1; 32])
+        .unwrap()
+        .unwrap();
+    let retry = store
+        .pending_service_selection(&account, [1; 32])
+        .unwrap()
+        .unwrap();
+    let recovered = store.reconcile_service_selection(pending).unwrap();
+    assert_eq!(recovered.revision(), 1);
+    assert!(recovered.has_intent(operation, intent).unwrap());
+    assert_eq!(recovered, store.reconcile_service_selection(retry).unwrap());
+    assert_eq!(fs::read(&selected_path).unwrap(), candidate);
+    assert!(!pending_path.exists());
+    drop(store);
+    drop(custody);
+
+    let network = NativeNetwork::open_saved(
+        &fixture.directory,
+        fixture.vault,
+        current(),
+        configuration(),
+        None,
+    )
+    .unwrap();
+    assert!(network.state.history_routes == [tor]);
+
+    // A valid selector intent alongside an unrelated body change is not the
+    // operation that the route chooser could have admitted.
+    let mut wrong_body = network.state.clone();
+    let direct = service_routes::ServicePreference::new(
+        &account,
+        ServiceTransport::Direct,
+        [25; 32],
+    );
+    let direct_intent = direct.intent().unwrap();
+    direct.apply(&mut wrong_body);
+    wrong_body.hide_amounts = true;
+    let store = network.store.as_ref().unwrap();
+    fail_after_next_candidate();
+    assert!(matches!(
+        store.update_intent(
+            random(),
+            recovered.digest(),
+            direct_intent,
+            &encode(&wrong_body).unwrap(),
+        ),
+        Err(WalletError::PersistenceUncertain)
+    ));
+    assert!(store.pending_service_selection(&account, [1; 32]).is_err());
+    assert_eq!(fs::read(&selected_path).unwrap(), candidate);
+    assert!(pending_path.is_file());
+}
+
+#[test]
 fn real_selection_preserves_original_native_grant_and_lock_revokes() {
     let (fixture, mut custody) = Fixture::new();
     let mut network = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();

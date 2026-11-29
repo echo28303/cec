@@ -2,7 +2,10 @@
 use super::*;
 use crate::{
     installed_setup::InstalledSetup,
-    native_network::{DraftFormat, local_apps},
+    native_network::{
+        DraftFormat, ServicePurpose, ServiceRouteStatus, ServiceRoutes, ServiceTransport,
+        local_apps,
+    },
     native_share::verify_complete_receiving,
 };
 use cec_crypto::{
@@ -141,6 +144,40 @@ fn local_apps_audit(
     Ok(json!({"grants": grant_rows, "draft": draft}))
 }
 
+fn service_route_audit(
+    network: &mut NativeNetwork,
+    wallet: &NativeWallet,
+    session: &Session,
+    account: &AccountRoute,
+) -> Result<Value> {
+    // Exclude all launcher or service configuration. Only the authenticated
+    // stopped selector can provide a saved route identity in this audit.
+    let catalog = ServiceRoutes::new(None, Vec::new())?;
+    network.bind_service_routes(&catalog)?;
+    let view = network.service_route(
+        wallet,
+        session,
+        account,
+        &catalog,
+        ServicePurpose::PublicHistory,
+    )?;
+    let transport = match (view.selection, view.status, view.transport) {
+        (None, ServiceRouteStatus::NoQualifiedDefault, ServiceTransport::Direct) => {
+            "default-direct"
+        }
+        (Some(_), ServiceRouteStatus::SavedRouteUnavailable, ServiceTransport::Direct) => "direct",
+        (Some(_), ServiceRouteStatus::SavedRouteUnavailable, ServiceTransport::TorRequired) => {
+            "tor-required"
+        }
+        _ => return Err(WalletError::RecoveryGuarded),
+    };
+    Ok(json!({
+        "transport": transport,
+        "selected_route_id": view.selection.map(hex::encode),
+        "protected_selector_revision": network.selected_snapshot_revision()?,
+    }))
+}
+
 fn audit() -> Result<()> {
     let selected_sha = env::var("CEC_S13_AUDIT_INSTALLATION_SHA256").map_err(refused)?;
     let selected_sha: Id = hex::decode(selected_sha)
@@ -189,8 +226,9 @@ fn audit() -> Result<()> {
             | "cold"
             | "apps-baseline"
             | "apps-observe"
+            | "s17-route"
     ))?;
-    let app_audit = matches!(cut.as_str(), "apps-baseline" | "apps-observe");
+    let app_audit = matches!(cut.as_str(), "apps-baseline" | "apps-observe" | "s17-route");
     let mut password = Zeroizing::new(Vec::new());
     std::io::stdin()
         .lock()
@@ -356,6 +394,9 @@ fn audit() -> Result<()> {
     }
     if app_audit {
         result["local_apps"] = local_apps_audit(&network, &wallet, &session, &route)?;
+    }
+    if cut == "s17-route" {
+        result["service_route"] = service_route_audit(&mut network, &wallet, &session, &route)?;
     }
     if cut == "apps-baseline" {
         let receiver = path("CEC_S15_AUDIT_RECEIVER")?;

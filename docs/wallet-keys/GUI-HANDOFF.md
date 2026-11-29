@@ -118,6 +118,15 @@ native result and render the verified cut only through
 account, network or protected revision changes. Inspect original operations
 through their existing owners. [S03 API and supported operations](W21-W27-03-BACKEND.md#s03-selected-service-profiles)
 
+The ordinary installed desktop's Connection & Protection Health workspace
+provides a native workspace guard to the checkpoint read. The selected
+installation derives the expected historical cut from its pinned history
+manifest, helper and signed successor. On an interrupted preference write,
+fresh installed unlock recovers the exact protected candidate under the
+stopped-writer lease. It validates the original selector operation, selected
+account and configuration, predecessor and candidate before publishing.
+Catalog reachability is independent of this local reconciliation.
+
 ## W21–W27.03 S04 protection and repair
 
 Use the protected native original route from Activity. Begin, start and
@@ -131,6 +140,13 @@ result through the same query. Surface verified degradation or restoration
 notices once and keep ordinary timeouts quiet. Discard on Lock or context
 change. Show payment confirmation, recipient availability and wallet backups
 through their own owners. [S04 native caller and eligibility contract](W21-W27-03-BACKEND.md#s04-original-protection)
+
+For the inspection-only desktop workspace, bind the managed original with
+`begin_original_protection_guarded`. The host supplies a lock-free
+lifecycle guard which also fences native observation work when the workspace
+is retired. Start and collect the same native query. Scope its display and
+Activity link to that original and leave the separately authorized
+maintenance path with its existing owner.
 
 ## B06 current chain trust join
 

@@ -701,12 +701,13 @@ impl DraftMutation {
 enum OpenOriginal<'a> {
     Required(Id),
     Draft(DraftMutation),
-    InterruptedVerifiedDraft {
+    InterruptedLocalChange {
         wallet: &'a NativeWallet,
         session: &'a Session,
         account: &'a AccountRoute,
         expected_network: Id,
         payer: Option<Id>,
+        recover_service_selection: bool,
     },
 }
 pub struct BatchPreparation {
@@ -867,6 +868,31 @@ impl NativeNetwork {
         account: &AccountRoute,
         expected_network: Id,
     ) -> Result<(Self, Option<DraftMutation>)> {
+        Self::open_saved_recover_pending(
+            directory,
+            vault,
+            current,
+            configuration,
+            wallet,
+            session,
+            account,
+            expected_network,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_saved_recover_pending(
+        directory: &Path,
+        vault: Id,
+        current: Credential<'_>,
+        configuration: NetworkConfiguration,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        expected_network: Id,
+        recover_service_selection: bool,
+    ) -> Result<(Self, Option<DraftMutation>)> {
         account.check_wallet(wallet, session)?;
         let selected = wallet.selected(session)?;
         require(
@@ -888,7 +914,7 @@ impl NativeNetwork {
             &mut custody,
             current,
             configuration,
-            Some(OpenOriginal::InterruptedVerifiedDraft {
+            Some(OpenOriginal::InterruptedLocalChange {
                 wallet,
                 session,
                 account,
@@ -896,6 +922,7 @@ impl NativeNetwork {
                 payer: selected
                     .fixed_request_payer(account.context(), account.identity.owner)
                     .ok(),
+                recover_service_selection,
             }),
         )
     }
@@ -908,19 +935,46 @@ impl NativeNetwork {
         let initial = Self::initial_state(&configuration);
         let store = custody.open_network_view(current, &encode(&initial)?)?;
         let (snapshot, recovered) = match original {
-            Some(OpenOriginal::InterruptedVerifiedDraft {
+            Some(OpenOriginal::InterruptedLocalChange {
                 wallet,
                 session,
                 account,
                 expected_network,
                 payer,
-            }) => wallet
-                .authority
-                .publish_session(session, || {
-                    account.check()?;
-                    store.reconcile_verified_draft(account, expected_network, payer)
-                })
-                .map_err(refused)??,
+                recover_service_selection,
+            }) => {
+                let service_selection = if recover_service_selection {
+                    wallet
+                        .authority
+                        .publish_session(session, || {
+                            account.check()?;
+                            store.pending_service_selection(account, expected_network)
+                        })
+                        .map_err(refused)??
+                } else {
+                    None
+                };
+                if let Some(pending) = service_selection {
+                    let snapshot = wallet.with_stopped_service_owner(session, || {
+                        wallet
+                            .authority
+                            .publish_session(session, || {
+                                account.check()?;
+                                store.reconcile_service_selection(pending)
+                            })
+                            .map_err(refused)?
+                    })?;
+                    (snapshot, None)
+                } else {
+                    wallet
+                        .authority
+                        .publish_session(session, || {
+                            account.check()?;
+                            store.reconcile_verified_draft(account, expected_network, payer)
+                        })
+                        .map_err(refused)??
+                }
+            }
             Some(OpenOriginal::Required(id)) => {
                 require(store.reconcile(id)?.is_some())?;
                 (store.snapshot()?, None)

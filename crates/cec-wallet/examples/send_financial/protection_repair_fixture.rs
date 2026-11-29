@@ -126,6 +126,7 @@ pub(super) fn run(
     env: &SetupEnvironment<'_>,
     workers: &Workers,
     required_until: u64,
+    stage_only: Option<&Path>,
 ) {
     let deadline = Instant::now() + Duration::from_secs(900);
     // This selected NAM fixture has no staking and no epochs. Finish its
@@ -194,7 +195,313 @@ pub(super) fn run(
         )
         .unwrap();
     eprintln!("W21_S04_ORIGINAL_STAGED proof=1 monetary_submissions=0 signed_history_tip=3");
+    if let Some(selection) = stage_only {
+        stage_s17(selection, owner, env, workers, &settings, &staged, deadline);
+        return;
+    }
     inspect_repair(owner, env, workers, &settings, staged, deadline, false);
+}
+
+pub(super) fn s17_password(selection: &Path) -> Vec<u8> {
+    use std::os::unix::fs::MetadataExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(selection.with_file_name("disposable-factor"))
+        .unwrap();
+    let mode = file.metadata().unwrap();
+    assert!(mode.is_file() && mode.nlink() == 1 && mode.mode() & 0o077 == 0);
+    assert_eq!(mode.uid(), unsafe { libc::geteuid() });
+    let data = std::io::read_to_string(std::io::Read::take(file, 65)).unwrap();
+    assert_eq!(data.len(), 64);
+    assert!(data.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    data.into_bytes()
+}
+
+fn stage_s17(
+    selection: &Path,
+    owner: &mut Owner,
+    env: &SetupEnvironment<'_>,
+    workers: &Workers,
+    settings: &ServiceSettings,
+    staged: &W21StagedProtection,
+    deadline: Instant,
+) {
+    let config = runtime_config_with_settings(owner, env, workers, None, Role::Payer, settings);
+    let socket = config.socket.clone();
+    let state = owner.request.directory.join("s04-native-client");
+    let runtime = root().join("s17-observation-runtime.json");
+    put(&runtime, &serde_json::to_vec(&config).unwrap());
+    mkdir(&state);
+    owner
+        .wallet
+        .start(&owner.session, config, deadline)
+        .unwrap();
+    let client = Arc::new(
+        owner
+            .wallet
+            .runtime_client(&owner.session, &socket, &state)
+            .unwrap(),
+    );
+    let original = owner
+        .wallet
+        .fixture_bind_w21_protection_route(
+            &owner.session,
+            &owner.network,
+            &owner.account,
+            &client,
+            staged,
+        )
+        .unwrap();
+    assert_eq!(client.financial_dispatch_counts(), (0, 0));
+    let stopped = owner.wallet.lock().unwrap().unwrap();
+    assert_eq!(
+        (
+            stopped.proof_jobs_started,
+            stopped.network_jobs_started,
+            stopped.unfinished_workers
+        ),
+        (0, 0, 0)
+    );
+    assert!(stopped.terminal_error.is_none());
+    assert!(!socket.exists());
+
+    let path = selection.with_file_name("desktop-selection.json");
+    let authorization = root().join("local-authorization.json");
+    let anchor = root().join("native/independent-pin-3.json");
+    let funded_until =
+        cec_core::pndr_s28_grant::verify_s28_endpoint_files(&root().join("p/c.sock"))
+            .unwrap()
+            .max_funded_until;
+    assert!(settings.required_until < funded_until && now() < funded_until);
+    put(
+        &path,
+        &serde_json::to_vec_pretty(&json!({
+            "schema": "cec-wallet-gui-s17-protection-desktop-v1",
+            "root": root(),
+            "owner_opening": pin(&root().join("owner-p.json")),
+            "runtime": pin(&runtime),
+            "authorization": pin(&authorization),
+            "engine_genesis": pin(env.engine_genesis),
+            "observer": pin(env.history_helper),
+            "independent_pin": pin(&anchor),
+            "archive": workers.archive,
+            "original": pin(&root().join("s04-fixture-original-intent")),
+            "funded_until": funded_until,
+        }))
+        .unwrap(),
+    );
+    put(
+        &selection.with_file_name("setup-result.json"),
+        &serde_json::to_vec_pretty(&json!({
+            "fixture_original_command_id": original.local_request_id(),
+            "fixture_original_request_sha256": original.request_sha256_hex(),
+            "staged_financial_state_sha256": hex::encode(staged.financial_state),
+            "one_test_proof": true,
+            "initial_provider_protection_established": true,
+            "monetary_submissions": 0,
+            "repair_operations": 0,
+            "signed_public_tip": 3,
+            "protected_owner_cut": 2,
+        }))
+        .unwrap(),
+    );
+}
+
+pub(super) fn serve_s17(workers: &Workers) {
+    assert!(!root().join("s04-copy-repair").exists());
+    assert!(!root().join("s04-copy-lost").exists());
+    let authority =
+        cec_core::pndr_s28_grant::verify_s28_endpoint_files(&root().join("p/c.sock")).unwrap();
+    assert!(
+        now() < authority.max_funded_until,
+        "selected S28 service term elapsed"
+    );
+    let services = Services::resume_fixture(
+        fixture(),
+        workers,
+        &workers.coordinator,
+        Instant::now() + Duration::from_secs(120),
+    )
+    .unwrap();
+    let clock = WallClock::start();
+    println!("S17_PROTECTION_SERVICES_READY");
+    std::io::stdout().flush().unwrap();
+    let mut end = [0];
+    assert_eq!(
+        std::io::Read::read(&mut std::io::stdin().lock(), &mut end).unwrap(),
+        0
+    );
+    services.stop().unwrap();
+    drop(clock);
+    assert!(
+        ["p", "q", "r"]
+            .iter()
+            .all(|role| !root().join(role).join("c.sock").exists())
+    );
+    println!("S17_PROTECTION_SERVICES_JOINED");
+}
+
+pub(super) fn audit_s17(
+    selection: &Path,
+    selected: &Value,
+    workers: &Workers,
+    helper: &Path,
+    after: bool,
+) {
+    let protocol: Value = serde_json::from_slice(
+        &fs::read(selection.with_file_name("desktop-selection.json")).unwrap(),
+    )
+    .unwrap();
+    let authorization = fs::read(root().join("local-authorization.json")).unwrap();
+    assert_eq!(
+        hex::encode(Sha256::digest(&authorization)),
+        protocol["authorization"]["sha256_hex"]
+    );
+    let manifest: Value = serde_json::from_slice(&authorization).unwrap();
+    let id = |key: &str| -> Id {
+        hex::decode(manifest[key].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap()
+    };
+    let engine = PathBuf::from(selected["public_engine_genesis"].as_str().unwrap());
+    assert_eq!(
+        hex::encode(sha(&engine)),
+        protocol["engine_genesis"]["sha256_hex"]
+    );
+    let blocks = root().join("native/blocks");
+    let profile = cec_abci::cli::NamProfileFiles::load(&root().join("profile")).unwrap();
+    let genesis = Arc::new(
+        ApplicationGenesis::load_nam_local(
+            helper,
+            &engine,
+            id("engine_genesis_sha256_hex"),
+            id("config_hash_hex"),
+            profile.artifacts(),
+            profile.trust(),
+            &authorization,
+        )
+        .unwrap(),
+    );
+    let env = SetupEnvironment {
+        genesis,
+        history_helper: helper,
+        engine_genesis: &engine,
+        history_blocks: &blocks,
+        original_height: 2,
+        archive_worker: ArchiveWorkerPin {
+            path: workers.archive.path.clone(),
+            sha256: hex::decode(&workers.archive.sha256_hex)
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        },
+    };
+    let mut owner = open_retained_owner(&env);
+    let guard = cec_abci::client_trust::GuardMode::Open;
+    trust(&owner, &env, 3, guard);
+    let intent = sha(&root().join("s04-fixture-original-intent"));
+    assert_eq!(hex::encode(intent), protocol["original"]["sha256_hex"]);
+    let staged = owner
+        .wallet
+        .fixture_load_w21_protected_original(&owner.session, intent)
+        .unwrap();
+    let keyring = owner.request.directory.join("keyring/current-head");
+    let financial = json!({
+        "protected_original_sha256": hex::encode(intent),
+        "guarded_financial_state_sha256": hex::encode(staged.financial_state),
+        "original_financial_command_sha256": hex::encode(Sha256::digest(staged.command)),
+        "current_head_sha256": hex::encode(sha(&keyring)),
+        "one_retained_proved_original": true,
+        "one_retained_lock": true,
+        "no_submission_receipt": true,
+    });
+    if !after {
+        put(
+            &selection.with_file_name("audit-before.json"),
+            &serde_json::to_vec_pretty(&financial).unwrap(),
+        );
+        owner.wallet.close().unwrap();
+        return;
+    }
+    let before: Value =
+        serde_json::from_slice(&fs::read(selection.with_file_name("audit-before.json")).unwrap())
+            .unwrap();
+    assert_eq!(financial, before);
+    let runtime = root().join("s17-observation-runtime.json");
+    assert_eq!(
+        hex::encode(sha(&runtime)),
+        protocol["runtime"]["sha256_hex"]
+    );
+    let runtime: cec_wallet::pndr_owner_runtime::OwnerRuntimeConfig =
+        serde_json::from_slice(&fs::read(runtime).unwrap()).unwrap();
+    let socket = runtime.socket.clone();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    owner
+        .wallet
+        .start(&owner.session, runtime, deadline)
+        .unwrap();
+    let state = owner.request.directory.join("s04-native-client");
+    let client = Arc::new(
+        owner
+            .wallet
+            .runtime_client(&owner.session, &socket, &state)
+            .unwrap(),
+    );
+    let setup: Value =
+        serde_json::from_slice(&fs::read(selection.with_file_name("setup-result.json")).unwrap())
+            .unwrap();
+    let original = owner
+        .network
+        .open_original_with_client(
+            &owner.wallet,
+            &owner.session,
+            &owner.account,
+            &client,
+            setup["fixture_original_command_id"].as_str().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        original.request_sha256_hex(),
+        setup["fixture_original_request_sha256"]
+    );
+    let (_, display) = observe(&owner, &client, &original, deadline);
+    assert!(display.observation.initial_protection_verified);
+    assert_eq!(display.observation.checked_public_height, Some(2));
+    assert_eq!(display.coverage.enumerated_obligations, 1);
+    assert!(!display.coverage.complete);
+    let observation_jobs = match display.observation.status {
+        ProtectionStatus::Protected => 1,
+        ProtectionStatus::NeedsAttention
+            if display.observation.reason
+                == cec_wallet::native_protection::ProtectionReason::SelectedAssuranceTermElapsed => 0,
+        _ => panic!("expected either verified copies or authenticated elapsed assurance"),
+    };
+    assert_eq!(client.financial_dispatch_counts(), (0, 0));
+    let stopped = owner.wallet.lock().unwrap().unwrap();
+    assert_eq!(
+        (
+            stopped.proof_jobs_started,
+            stopped.network_jobs_started,
+            stopped.unfinished_workers
+        ),
+        (0, observation_jobs, 0)
+    );
+    assert!(stopped.terminal_error.is_none() && !socket.exists());
+    assert_eq!(hex::encode(sha(&keyring)), financial["current_head_sha256"]);
+    owner.wallet.close().unwrap();
+    put(
+        &selection.with_file_name("audit-after.json"),
+        &serde_json::to_vec_pretty(&json!({
+            "same_financial_evidence": financial,
+            "independent_native_display": display,
+            "zero_actor_financial_dispatches_and_proofs": true,
+            "provider_observation_jobs": observation_jobs,
+            "actor_socket_removed": true,
+        }))
+        .unwrap(),
+    );
 }
 
 pub(super) fn resume_v6(selection: &Path, selected: &Value, workers: &Workers, helper: &Path) {

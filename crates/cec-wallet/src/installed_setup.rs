@@ -57,6 +57,8 @@ pub struct InstalledSetup {
     engine: PathBuf,
     history: PathBuf,
     helper: PathBuf,
+    history_manifest: Id,
+    history_helper: Id,
     binding: route::Binding,
     genesis: Arc<ApplicationGenesis>,
     selection: Id,
@@ -178,6 +180,7 @@ impl InstalledSetup {
             .history_helper
             .worker()
             .map_err(|_| WalletError::Artifact)?;
+        let history_helper = id(&selected.history_helper.sha256_hex)?;
         let helper = selected.history_helper.path;
         let profile =
             NamProfileFiles::load(&public.join("profile")).map_err(|_| WalletError::Artifact)?;
@@ -196,7 +199,8 @@ impl InstalledSetup {
             .map_err(|_| WalletError::History)?,
         );
         let manifest = setup::read(&history.join("manifest.json"), MAX_PUBLIC)?;
-        if digest(&manifest) != id(&selected.history_manifest_sha256)?
+        let history_manifest = id(&selected.history_manifest_sha256)?;
+        if digest(&manifest) != history_manifest
             || genesis
                 .ledger()
                 .staking()
@@ -235,6 +239,8 @@ impl InstalledSetup {
             engine,
             history,
             helper,
+            history_manifest,
+            history_helper,
             binding,
             genesis,
             selection: expected_sha256,
@@ -257,6 +263,51 @@ impl InstalledSetup {
 
     pub fn environment(&self) -> SetupEnvironment<'_> {
         self.environment_for(Arc::clone(&self.genesis))
+    }
+
+    /// Check a historical public-service cut and its signed successor within
+    /// the independently selected installed history.
+    pub fn authenticate_service_checkpoint(
+        &self,
+        height: u64,
+        deadline: Instant,
+    ) -> Result<crate::native_network::HistoryCheckpoint> {
+        if height == 0 || height >= HISTORY_HEIGHT {
+            return Err(WalletError::History);
+        }
+        let check_manifest = || {
+            let manifest = setup::read(&self.history.join("manifest.json"), MAX_PUBLIC)?;
+            if digest(&manifest) != self.history_manifest {
+                return Err(WalletError::History);
+            }
+            Ok(())
+        };
+        check_manifest()?;
+        PinnedFile {
+            path: self.helper.clone(),
+            sha256_hex: hex::encode(self.history_helper),
+        }
+        .worker()
+        .map_err(|_| WalletError::Artifact)?;
+        let replay = VerifiedReplay::replay_until(
+            &self.genesis,
+            &self.helper,
+            &self.engine,
+            &self.history,
+            height,
+            deadline,
+        )
+        .map_err(|_| WalletError::History)?;
+        let checkpoint = crate::native_network::HistoryCheckpoint::authenticate(
+            &self.genesis,
+            &replay,
+            &self.helper,
+            &self.engine,
+            &self.history,
+            deadline,
+        )?;
+        check_manifest()?;
+        Ok(checkpoint)
     }
 
     fn environment_for(&self, genesis: Arc<ApplicationGenesis>) -> SetupEnvironment<'_> {
