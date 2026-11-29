@@ -532,6 +532,16 @@ fn verify_installed_tor_refusal(
             .transport,
         ServiceTransport::TorRequired
     );
+    assert!(matches!(
+        installation.review_managed_start(
+            setup,
+            &created.wallet,
+            &created.session,
+            &created.network,
+            &created.account,
+        ),
+        Err(cec_wallet::WalletError::ServiceTransportRequired)
+    ));
     let checks = Cell::new(0);
     assert!(matches!(
         installation.start_managed(
@@ -561,8 +571,9 @@ fn verify_installed_tor_refusal(
         &json!({
             "schema": "cec-wallet-gui-s18-installed-tor-refusal-v1",
             "stale_current_refused": true,
-        "saved_tor_required": true,
+            "saved_tor_required": true,
             "typed_start_transport_refusal": true,
+            "native_review_transport_refusal": true,
             "first_current_policy_check_refused": true,
             "actor_started": false,
             "tor_connections": 0,
