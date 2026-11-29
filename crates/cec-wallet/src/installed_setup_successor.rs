@@ -1,0 +1,266 @@
+//! Authenticated successor to the isolated installed owner's first service term.
+
+use super::*;
+
+const TERM_TAG: &[u8] = b"CEC-ISOLATED-MANAGED-TERM-SUCCESSOR\x01";
+const TERM_SCHEMA: &str = "cec-isolated-linux-managed-term-successor-v1";
+pub(super) const PIN_TAG: &[u8] = b"CEC-ISOLATED-MANAGED-SUCCESSOR-HEADER-PIN\x01";
+const PROPOSAL_FILE: &str = "managed-successor-01.json";
+
+/// Terms displayed by the native Start dialog. These values do not confer
+/// authority and carry no path, key or provider capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManagedSuccessorView {
+    pub proposal_sha256: Id,
+    pub not_before: u64,
+    pub valid_until: u64,
+    pub settled_candidate: Id,
+    pub settled_height: u64,
+}
+
+/// Single-use native review, bound to the selected live session and route.
+pub struct ManagedStartReview {
+    pub(super) session: Session,
+    pub(super) selection: Id,
+    pub(super) account: Id,
+    pub(super) route_revision: u64,
+    pub(super) term: Option<TermSuccessor>,
+}
+
+impl ManagedStartReview {
+    pub fn successor(&self) -> Option<&ManagedSuccessorView> {
+        self.term.as_ref().map(|term| &term.view)
+    }
+}
+
+/// Native review by the independent, stopped peer. It carries the same
+/// authenticated term but cannot Start the installed wallet.
+pub struct ManagedPeerTermReview {
+    pub(super) session: Session,
+    pub(super) term: TermSuccessor,
+}
+impl ManagedPeerTermReview {
+    pub fn successor(&self) -> &ManagedSuccessorView {
+        &self.term.view
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Proposal {
+    schema: String,
+    version: u64,
+    installation_sha256: String,
+    predecessor_admission_sha256: String,
+    owner_q: String,
+    original_q_sha256: String,
+    owner_p: String,
+    original_p_sha256: String,
+    funding_original_id: String,
+    funding_request_sha256: String,
+    funding_recipient_package_sha256: String,
+    funding_observation_sha256: String,
+    funding_audit_sha256: String,
+    settled_candidate: String,
+    settled_height: u64,
+    settled_index: u32,
+    settled_fee: u64,
+    successor_hash: String,
+    not_before: u64,
+    valid_until: u64,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct TermSuccessor {
+    pub(super) view: ManagedSuccessorView,
+    pub(super) predecessor_admission_sha256: Id,
+    pub(super) owner_q: Id,
+    pub(super) original_q_sha256: Id,
+    pub(super) owner_p: Id,
+    pub(super) original_p_sha256: Id,
+    funding_recipient_package_sha256: Id,
+    settled_index: u32,
+    settled_fee: u64,
+    pub(super) successor_height: u64,
+    pub(super) successor_hash: Id,
+}
+
+impl TermSuccessor {
+    pub(super) fn load(
+        install: &InstalledSetup,
+        selected: &SelectedOwner,
+        admission: &OwnerAdmission,
+    ) -> Result<Self> {
+        let term = Self::read(install)?;
+        if term.predecessor_admission_sha256 != admission.admission_sha256
+            || term.owner_q != selected.public_owner()?
+            || term.original_q_sha256 != digest(&selected.original()?.0)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        // Rebuild the exact original public receiving envelope in the owning
+        // session. Expiry does not make this retained policy a new offer.
+        let path = selected.directory().join("receive-bundle");
+        let bundle = selected.read(&path, cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64)?;
+        let share = crate::native_share::encode_complete_receiving(&bundle)
+            .map_err(|_| WalletError::Artifact)?;
+        if digest(&share) != term.funding_recipient_package_sha256 {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(term)
+    }
+
+    pub(super) fn read(install: &InstalledSetup) -> Result<Self> {
+        let predecessor = install
+            .managed
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let path = install.run.join("admission");
+        let proposal_path = path.join(PROPOSAL_FILE);
+        match fs::symlink_metadata(&proposal_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            Err(_) => return Err(WalletError::Io),
+            Ok(_) => {}
+        }
+        let bytes = setup::read(&proposal_path, 8192)?;
+        let signature: [u8; 64] = setup::read(&path.join("managed-successor-01.sig"), 64)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        let proposal_sha256 = digest(&bytes);
+        let mut message = TERM_TAG.to_vec();
+        message.extend(proposal_sha256);
+        install
+            .signer
+            .verify_strict(&message, &Signature::from_bytes(&signature))
+            .map_err(|_| WalletError::Network)?;
+        let proposal: Proposal =
+            serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
+        if proposal.schema != TERM_SCHEMA
+            || proposal.version != 1
+            || id(&proposal.installation_sha256)? != install.selection
+            || id(&proposal.owner_p)? != install.binding.owners[0].owner_key
+            || proposal.owner_p == proposal.owner_q
+            || proposal.settled_height <= HISTORY_HEIGHT
+            || proposal.not_before < predecessor.funded_until
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        // Authenticate the original provider policies before applying a new
+        // action term. This reads their established public proof only. The
+        // actual service connection still checks current authority and writer.
+        let funding = cec_core::pndr_s28_grant::verify_local_endpoint_files(
+            &install.run.join("q/c.sock"),
+            install.binding.capacity,
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+        if funding.origin != install.clock_seconds
+            || proposal.valid_until > funding.max_funded_until
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        managed_deadline(proposal.valid_until, proposal.not_before)?;
+
+        // The issuer binds these exact stopped-owner evidence identities to
+        // the signed ordinary-chain effect. The installed wallet never opens
+        // that independent owner's protected custody or runtime.
+        let original: [u8; 16] = hex::decode(&proposal.funding_original_id)
+            .map_err(|_| WalletError::Artifact)?
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        if original == [0; 16] || hex::encode(original) != proposal.funding_original_id {
+            return Err(WalletError::Artifact);
+        }
+        for evidence in [
+            &proposal.funding_request_sha256,
+            &proposal.funding_observation_sha256,
+            &proposal.funding_audit_sha256,
+        ] {
+            id(evidence)?;
+        }
+
+        Ok(Self {
+            view: ManagedSuccessorView {
+                proposal_sha256,
+                not_before: proposal.not_before,
+                valid_until: proposal.valid_until,
+                settled_candidate: id(&proposal.settled_candidate)?,
+                settled_height: proposal.settled_height,
+            },
+            predecessor_admission_sha256: id(&proposal.predecessor_admission_sha256)?,
+            owner_q: id(&proposal.owner_q)?,
+            original_q_sha256: id(&proposal.original_q_sha256)?,
+            owner_p: id(&proposal.owner_p)?,
+            original_p_sha256: id(&proposal.original_p_sha256)?,
+            funding_recipient_package_sha256: id(&proposal.funding_recipient_package_sha256)?,
+            settled_index: proposal.settled_index,
+            settled_fee: proposal.settled_fee,
+            successor_height: proposal
+                .settled_height
+                .checked_add(1)
+                .ok_or(WalletError::Limit)?,
+            successor_hash: id(&proposal.successor_hash)?,
+        })
+    }
+
+    pub(super) fn check_current(&self, install: &InstalledSetup) -> Result<()> {
+        let raw = setup::read(&install.run.join("admission").join(PROPOSAL_FILE), 8192)?;
+        if digest(&raw) != self.view.proposal_sha256 {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        managed_deadline(self.view.valid_until, self.view.not_before)?;
+        Ok(())
+    }
+
+    /// Verify the selected H10 ancestor and the claimed confirmed transaction
+    /// against the same signed ledger replay, through its exact signed H+1.
+    /// Start must subsequently authenticate its fresh tip above that H+1.
+    pub(super) fn check_settlement(
+        &self,
+        install: &InstalledSetup,
+        genesis: &ApplicationGenesis,
+        history: &Path,
+        deadline: Instant,
+    ) -> Result<()> {
+        let replay = VerifiedReplay::replay_until(
+            genesis,
+            &install.helper,
+            &install.engine,
+            history,
+            self.successor_height,
+            deadline,
+        )
+        .map_err(|_| WalletError::History)?;
+        if replay.ledger().height() != self.successor_height
+            || replay
+                .blocks()
+                .iter()
+                .find(|block| block.height == HISTORY_HEIGHT)
+                .map(|block| block.block_hash)
+                != Some(install.history_tip)
+            || replay.blocks().last().map(|block| block.block_hash) != Some(self.successor_hash)
+        {
+            return Err(WalletError::History);
+        }
+        if !replay
+            .ledger()
+            .committed_payments()
+            .iter()
+            .any(|committed| {
+                let payment = committed.payment();
+                committed.height() == self.view.settled_height
+                    && committed.index() == self.settled_index
+                    && payment.tx_id() == &self.view.settled_candidate
+                    && payment.fee() == self.settled_fee
+                    && payment.nam_candidate().is_some_and(|candidate| {
+                        matches!(&candidate.body.kind, cec_nam::operation::Kind::Transfer)
+                    })
+            })
+        {
+            return Err(WalletError::History);
+        }
+        Ok(())
+    }
+}

@@ -36,6 +36,12 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use zeroize::Zeroizing;
+
+#[path = "installed_setup_successor.rs"]
+mod successor;
+use successor::TermSuccessor;
+pub use successor::{ManagedPeerTermReview, ManagedStartReview, ManagedSuccessorView};
 
 const ORIGINAL_HEIGHT: u64 = 1;
 const HISTORY_HEIGHT: u64 = 10;
@@ -75,6 +81,15 @@ struct CurrentPin {
     signature_hex: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiverDiscovery {
+    schema: String,
+    evidence_sha256: String,
+    worker: PinnedFile,
+    signature_hex: String,
+}
+
 pub struct InstalledSetup {
     installation: PathBuf,
     owner: PathBuf,
@@ -111,6 +126,16 @@ struct OwnerAdmission {
     genesis: Arc<ApplicationGenesis>,
     history: PathBuf,
     runtime: Option<OwnerRuntimeConfig>,
+    admission_sha256: Id,
+    runtime_sha256: Option<Id>,
+}
+
+struct AuthenticatedAdmission {
+    authorization: Vec<u8>,
+    history: PathBuf,
+    runtime: Option<Zeroizing<Vec<u8>>>,
+    admission_sha256: Id,
+    runtime_sha256: Option<Id>,
 }
 
 fn digest(bytes: &[u8]) -> Id {
@@ -520,6 +545,10 @@ impl InstalledSetup {
         session: &Session,
     ) -> Result<InstalledProtection<'_>> {
         let selected = self.selected(wallet, session)?;
+        // The original protection authority remains on its original term.
+        if let Some(live) = &self.managed {
+            managed_deadline(live.funded_until, self.clock_seconds)?;
+        }
         let admission = self.owner_admission(selected)?;
         let settings = match admission.runtime {
             Some(runtime) => runtime.services,
@@ -534,6 +563,46 @@ impl InstalledSetup {
     }
 
     fn owner_admission(&self, selected: &SelectedOwner) -> Result<OwnerAdmission> {
+        let evidence =
+            self.authenticate_admission(selected.public_owner()?, digest(&selected.original()?.0))?;
+        let runtime = evidence
+            .runtime
+            .map(|bytes| {
+                let config: OwnerRuntimeConfig =
+                    serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
+                self.check_managed_config(selected, &config, &evidence.authorization)?;
+                Ok::<_, WalletError>(config)
+            })
+            .transpose()?;
+        Ok(OwnerAdmission {
+            genesis: Arc::new(self.admission_genesis(&evidence.authorization)?),
+            history: evidence.history,
+            runtime,
+            admission_sha256: evidence.admission_sha256,
+            runtime_sha256: evidence.runtime_sha256,
+        })
+    }
+
+    fn admission_genesis(&self, authorization: &[u8]) -> Result<ApplicationGenesis> {
+        let profile = NamProfileFiles::load(&self.run.join("public-retained/profile"))
+            .map_err(|_| WalletError::Artifact)?;
+        ApplicationGenesis::load_dpos_s06_local(
+            &self.helper,
+            &self.engine,
+            self.genesis.engine_sha256(),
+            self.genesis.ledger().context().config,
+            profile.artifacts(),
+            profile.trust(),
+            authorization,
+        )
+        .map_err(|_| WalletError::History)
+    }
+
+    fn authenticate_admission(
+        &self,
+        owner: Id,
+        original_sha256: Id,
+    ) -> Result<AuthenticatedAdmission> {
         let admission = self.run.join("admission");
         if self.supports_managed() {
             private_tmpfs(&admission)?;
@@ -552,8 +621,6 @@ impl InstalledSetup {
             .as_slice()
             .try_into()
             .map_err(|_| WalletError::Artifact)?;
-        let owner = selected.public_owner()?;
-        let original = selected.original()?;
         let mut message = if self.supports_managed() {
             MANAGED_ADMISSION_TAG
         } else {
@@ -562,10 +629,11 @@ impl InstalledSetup {
         .to_vec();
         message.extend(self.selection);
         message.extend(owner);
-        message.extend(digest(&original.0));
+        message.extend(original_sha256);
         message.extend(digest(&raw));
-        if let Some(runtime) = &runtime {
-            message.extend(digest(runtime));
+        let runtime_sha256 = runtime.as_ref().map(|bytes| digest(bytes));
+        if let Some(runtime_sha256) = runtime_sha256 {
+            message.extend(runtime_sha256);
         }
         self.signer
             .verify_strict(&message, &Signature::from_bytes(&signature))
@@ -591,31 +659,64 @@ impl InstalledSetup {
         if permit != expected || retained["binding"] != permit["pndr_binding"] {
             return Err(WalletError::Network);
         }
-        let runtime = runtime
-            .map(|bytes| {
-                let config: OwnerRuntimeConfig =
-                    serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
-                self.check_managed_config(selected, &config, &authorization)?;
-                Ok::<_, WalletError>(config)
-            })
-            .transpose()?;
-        let profile = NamProfileFiles::load(&self.run.join("public-retained/profile"))
-            .map_err(|_| WalletError::Artifact)?;
-        let genesis = ApplicationGenesis::load_dpos_s06_local(
-            &self.helper,
-            &self.engine,
-            self.genesis.engine_sha256(),
-            self.genesis.ledger().context().config,
-            profile.artifacts(),
-            profile.trust(),
-            &authorization,
-        )
-        .map_err(|_| WalletError::History)?;
-        Ok(OwnerAdmission {
-            genesis: Arc::new(genesis),
+        Ok(AuthenticatedAdmission {
+            authorization,
             history,
             runtime,
+            admission_sha256: digest(&message),
+            runtime_sha256,
         })
+    }
+
+    fn attach_receiver_discovery(
+        &self,
+        selected: &SelectedOwner,
+        runtime_sha256: Id,
+        config: &mut OwnerRuntimeConfig,
+    ) -> Result<()> {
+        let admission = self.run.join("admission");
+        let selection = admission.join("receiver-discovery-v1.json");
+        match fs::symlink_metadata(&selection) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(WalletError::Io),
+            Ok(_) => {}
+        }
+        let bytes = setup::read(&selection, 8192)?;
+        let selected_discovery: ReceiverDiscovery =
+            serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
+        if selected_discovery.schema != "cec-gui-s18-receiver-discovery-v1" {
+            return Err(WalletError::Artifact);
+        }
+        let evidence = setup::read(&admission.join("receiver-endpoint-evidence-v1"), MAX_PUBLIC)?;
+        let evidence_sha256 = id(&selected_discovery.evidence_sha256)?;
+        if digest(&evidence) != evidence_sha256 {
+            return Err(WalletError::Artifact);
+        }
+        let path = selected_discovery
+            .worker
+            .path
+            .to_str()
+            .ok_or(WalletError::Artifact)?;
+        let mut message = b"CEC-GUI-S18-RECEIVER-DISCOVERY\x01".to_vec();
+        message.extend(self.selection);
+        message.extend(selected.public_owner()?);
+        message.extend(digest(&selected.original()?.0));
+        message.extend(runtime_sha256);
+        message.extend(evidence_sha256);
+        message.extend(id(&selected_discovery.worker.sha256_hex)?);
+        message.extend(digest(path.as_bytes()));
+        let signature: [u8; 64] = hex::decode(&selected_discovery.signature_hex)
+            .map_err(|_| WalletError::Artifact)?
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        self.signer
+            .verify_strict(&message, &Signature::from_bytes(&signature))
+            .map_err(|_| WalletError::Network)?;
+        config.set_gui_s18_receiver_discovery(
+            selected_discovery.worker,
+            evidence.to_vec(),
+            evidence_sha256,
+        )
     }
 
     fn checkpoint_service_settings(&self, selected: &SelectedOwner) -> Result<ServiceSettings> {
@@ -803,8 +904,103 @@ impl InstalledSetup {
         {
             return Err(WalletError::Network);
         }
-        managed_deadline(live.funded_until, self.clock_seconds)?;
         Ok(())
+    }
+
+    /// Prepare exactly the term the trusted native host must review. No wallet
+    /// writer, chain guard, provider connection or signature is opened here.
+    pub fn review_managed_start(
+        &self,
+        setup: &NativeSetup,
+        wallet: &NativeWallet,
+        session: &Session,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+    ) -> Result<ManagedStartReview> {
+        let live = self.managed.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        let context = AccountContext::from_setup(&self.environment());
+        setup.check_installed_managed_start(wallet, session, self.selection, context)?;
+        let (_, account, _, _) = network.receiving_binding(wallet, session, account)?;
+        let selected = self.selected(wallet, session)?;
+        let route_revision = selected.direct_service_route_revision()?;
+        if !wallet.runtime_is_finished() {
+            return Err(WalletError::Busy);
+        }
+        let term = match managed_deadline(live.funded_until, self.clock_seconds) {
+            Ok(_) => None,
+            Err(WalletError::RecoveryGuarded) => Some(TermSuccessor::load(
+                self,
+                selected,
+                &self.owner_admission(selected)?,
+            )?),
+            Err(error) => return Err(error),
+        };
+        Ok(ManagedStartReview {
+            session: session.clone(),
+            selection: self.selection,
+            account,
+            route_revision,
+            term,
+        })
+    }
+
+    /// Scoped review for the peer's own receiving-policy successor. The
+    /// stopped peer authenticates its custody and the installed admission's
+    /// public evidence. It cannot read or operate the installed wallet.
+    pub fn review_managed_peer_term(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+    ) -> Result<ManagedPeerTermReview> {
+        let live = self.managed.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        let term = TermSuccessor::read(self)?;
+        self.check_peer_binding(wallet, session, &term)?;
+        let predecessor = self.authenticate_admission(term.owner_q, term.original_q_sha256)?;
+        if predecessor.admission_sha256 != term.predecessor_admission_sha256 {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let deadline = managed_deadline(term.view.valid_until, term.view.not_before)?;
+        term.check_settlement(
+            self,
+            &self.admission_genesis(&predecessor.authorization)?,
+            &live.live_history,
+            (Instant::now() + Duration::from_secs(120)).min(deadline),
+        )?;
+        self.check_peer_binding(wallet, session, &term)?;
+        Ok(ManagedPeerTermReview {
+            session: session.clone(),
+            term,
+        })
+    }
+
+    pub(crate) fn check_managed_peer_term(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        review: &ManagedPeerTermReview,
+    ) -> Result<()> {
+        wallet
+            .authority
+            .check_session(&review.session)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        self.check_peer_binding(wallet, session, &review.term)
+    }
+
+    fn check_peer_binding(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        term: &TermSuccessor,
+    ) -> Result<()> {
+        let selected = wallet.selected(session)?;
+        if !wallet.runtime_is_finished()
+            || selected.directory() != self.binding.owners[0].owner_root
+            || selected.public_owner()? != term.owner_p
+            || digest(&selected.original()?.0) != term.original_p_sha256
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        term.check_current(self)
     }
 
     /// Start only the authenticated installed original after deliberate host
@@ -818,30 +1014,111 @@ impl InstalledSetup {
         account: &AccountRoute,
         current: impl Fn() -> bool,
     ) -> Result<InstalledManaged> {
+        self.start_managed_inner(setup, wallet, session, network, account, None, current)
+    }
+
+    /// Consume the exact native review after the current owner confirms it.
+    /// The original-only Start never accepts an operational successor.
+    pub fn start_managed_reviewed(
+        &self,
+        setup: &NativeSetup,
+        wallet: &mut NativeWallet,
+        session: &Session,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+        review: ManagedStartReview,
+        current: impl Fn() -> bool,
+    ) -> Result<InstalledManaged> {
+        self.start_managed_inner(
+            setup,
+            wallet,
+            session,
+            network,
+            account,
+            Some(review),
+            current,
+        )
+    }
+
+    fn start_managed_inner(
+        &self,
+        setup: &NativeSetup,
+        wallet: &mut NativeWallet,
+        session: &Session,
+        network: &NativeNetwork,
+        account: &AccountRoute,
+        review: Option<ManagedStartReview>,
+        current: impl Fn() -> bool,
+    ) -> Result<InstalledManaged> {
         let live = self.managed.as_ref().ok_or(WalletError::RecoveryGuarded)?;
         let context = AccountContext::from_setup(&self.environment());
+        let term = review.as_ref().and_then(|review| review.term.as_ref());
+        let check_term = || {
+            if !current() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            if let Some(term) = term {
+                term.check_current(self)?;
+            } else {
+                managed_deadline(live.funded_until, self.clock_seconds)?;
+            }
+            Ok(())
+        };
         let check = |wallet: &NativeWallet| -> Result<()> {
             if !current() || account.context() != context {
                 return Err(WalletError::RecoveryGuarded);
             }
             setup.check_installed_managed_start(wallet, session, self.selection, context)?;
-            network.receiving_binding(wallet, session, account)?;
-            self.selected(wallet, session)?
+            let (_, account, _, _) = network.receiving_binding(wallet, session, account)?;
+            let route_revision = self
+                .selected(wallet, session)?
                 .direct_service_route_revision()?;
-            Ok(())
+            if let Some(review) = &review {
+                wallet
+                    .authority
+                    .check_session(&review.session)
+                    .map_err(|_| WalletError::RecoveryGuarded)?;
+                if self.selection != review.selection
+                    || account != review.account
+                    || route_revision != review.route_revision
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
+            check_term()
         };
         check(wallet)?;
         if !wallet.runtime_is_finished() {
             return Err(WalletError::Busy);
         }
         let selected = self.selected(wallet, session)?;
-        let deadline = managed_deadline(live.funded_until, self.clock_seconds)?;
         let admission = self.owner_admission(selected)?;
-        let config = admission.runtime.ok_or(WalletError::RecoveryGuarded)?;
+        let deadline = if let Some(term) = term {
+            if &TermSuccessor::load(self, selected, &admission)? != term {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            managed_deadline(term.view.valid_until, term.view.not_before)?
+        } else {
+            managed_deadline(live.funded_until, self.clock_seconds)?
+        };
         let trust_deadline = (Instant::now() + Duration::from_secs(120)).min(deadline);
+        if let Some(term) = term {
+            term.check_settlement(self, &admission.genesis, &live.live_history, trust_deadline)?;
+        }
+        let mut config = admission.runtime.ok_or(WalletError::RecoveryGuarded)?;
+        if let Some(term) = term {
+            config.services.required_until = term.view.valid_until;
+        }
+        self.attach_receiver_discovery(
+            selected,
+            admission
+                .runtime_sha256
+                .ok_or(WalletError::RecoveryGuarded)?,
+            &mut config,
+        )?;
         let guard = selected.directory().join("native-chain-guard");
         let state = selected.directory().join("runtime-client");
-        let pin = self.current_pin(&guard)?;
+        let pin = self.current_pin(&guard, term)?;
         let socket = config.socket.clone();
         check(wallet)?;
         wallet
@@ -859,7 +1136,12 @@ impl InstalledSetup {
                 }
                 Err(_) => return Err(WalletError::Io),
             }
-            wallet.start(session, config, deadline)?;
+            if let Some(term) = term {
+                wallet
+                    .start_with_s18_successor(session, config, deadline, &term.view, check_term)?;
+            } else {
+                wallet.start(session, config, deadline)?;
+            }
             check(wallet)?;
             let client = wallet.runtime_client(session, &socket, &state)?;
             wallet.admit_installed_managed_client(session, &client)?;
@@ -881,25 +1163,40 @@ impl InstalledSetup {
         })
     }
 
-    fn current_pin(&self, guard: &Path) -> Result<NativeTrustInput> {
+    fn current_pin(&self, guard: &Path, term: Option<&TermSuccessor>) -> Result<NativeTrustInput> {
         let live = self.managed.as_ref().ok_or(WalletError::RecoveryGuarded)?;
         let admission = self.run.join("admission");
-        let raw = setup::read(&admission.join("current-pin.json"), 8192)?;
+        let name = if term.is_some() {
+            "successor-01-current-pin.json"
+        } else {
+            "current-pin.json"
+        };
+        let raw = setup::read(&admission.join(name), 8192)?;
         let current: CurrentPin =
             serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
         let bytes = cec_api::decode(&current.pin_b64, 4096).map_err(|_| WalletError::Artifact)?;
         let signature = hex::decode(&current.signature_hex).map_err(|_| WalletError::Artifact)?;
         let signature: [u8; 64] = signature.try_into().map_err(|_| WalletError::Artifact)?;
         let sha = digest(&bytes);
-        let mut message = MANAGED_HEADER_PIN_TAG.to_vec();
+        let mut message = if term.is_some() {
+            successor::PIN_TAG
+        } else {
+            MANAGED_HEADER_PIN_TAG
+        }
+        .to_vec();
         message.extend(self.selection);
+        if let Some(term) = term {
+            message.extend(term.view.proposal_sha256);
+        }
         message.extend(sha);
         self.signer
             .verify_strict(&message, &Signature::from_bytes(&signature))
             .map_err(|_| WalletError::History)?;
         let mode = match fs::symlink_metadata(guard) {
             Ok(_) => GuardMode::Open,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => GuardMode::Create,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && term.is_none() => {
+                GuardMode::Create
+            }
             Err(_) => return Err(WalletError::Io),
         };
         NativeTrustInput::new(
@@ -912,7 +1209,14 @@ impl InstalledSetup {
             guard.into(),
             mode,
         )
-        .map(|input| input.with_required_ancestor(HISTORY_HEIGHT, self.history_tip))
+        .map(|input| {
+            let input = input.with_required_ancestor(HISTORY_HEIGHT, self.history_tip);
+            if let Some(term) = term {
+                input.with_additional_required_ancestor(term.successor_height, term.successor_hash)
+            } else {
+                input
+            }
+        })
         .map_err(|_| WalletError::History)
     }
 }
