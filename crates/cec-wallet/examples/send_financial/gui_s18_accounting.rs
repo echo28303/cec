@@ -206,7 +206,7 @@ pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, reques
     let path = root().join("public-retained/installation.json");
     let installation_digest = sha(&path);
     let install = InstalledSetup::load(&path, installation_digest).unwrap();
-    let (setup, mut created, request) =
+    let (mut setup, mut created, request) =
         open_installed_audit_owner(env, &install, installation_digest);
     let (create_command, backend) = setup.created_route_ids().unwrap();
     let progress = setup.progress().unwrap();
