@@ -1225,6 +1225,18 @@ pub struct MethodDescription {
     pub expected_generation: u64,
     pub scope: HardwareScope,
 }
+
+/// Native result for a hosted method change with a distinct admission boundary.
+#[derive(Debug, thiserror::Error)]
+pub enum MethodChangeError {
+    #[error("LOCAL_METHOD_REVIEW_EXPIRED")]
+    Expired,
+    #[error(transparent)]
+    Refused(#[from] WalletError),
+    #[error("LOCAL_METHOD_RESULT_GUARDED: {0}")]
+    Guarded(WalletError),
+}
+
 impl NativeWallet {
     pub fn method_display(
         &self,
@@ -1374,12 +1386,16 @@ impl NativeWallet {
             .authority
             .preview_local(session, LocalAction::MethodChange, &id)
             .map_err(refused)?;
+        let deadline = self
+            .authority
+            .pending_sensitive_deadline(session, &approval)
+            .map_err(refused)?;
         self.method = Some(StagedMethod {
             id,
             mutation,
             generation: self.configuration_generation,
             change,
-            deadline: Instant::now() + Duration::from_secs(120),
+            deadline,
             attempted: false,
         });
         Ok(MethodPreview {
@@ -1392,6 +1408,11 @@ impl NativeWallet {
     }
     pub fn cancel_method(&mut self, session: &Session, preview: &MethodPreview) -> Result<()> {
         self.authority.check_session(session).map_err(refused)?;
+        self.discard_unattempted_method(preview)
+    }
+    /// Drop only this trusted native preview, including on CURRENT revocation.
+    /// Retiring prospective bytes needs no authority to mutate custody.
+    pub(crate) fn discard_unattempted_method(&mut self, preview: &MethodPreview) -> Result<()> {
         if self
             .method
             .as_ref()
@@ -1440,52 +1461,79 @@ impl NativeWallet {
         preview: &MethodPreview,
         current: Credential<'_>,
     ) -> Result<()> {
-        self.change_method_current_with_admission(session, preview, current, || Ok(()))
+        self.apply_staged_method(session, preview, current, || Ok(()))
+            .map_err(|error| match error {
+                MethodChangeError::Expired => WalletError::RecoveryGuarded,
+                MethodChangeError::Refused(error) | MethodChangeError::Guarded(error) => error,
+            })
     }
-    /// The trusted host may check its presentation after fresh CURRENT
-    /// authentication and immediately before admitting the exact native action.
+    /// Order the hosted operation after CURRENT and exact grant checks. Any
+    /// failure before admission retires this preview and wipes its staged input.
     pub(crate) fn change_method_current_with_admission(
         &mut self,
         session: &Session,
         preview: &MethodPreview,
         current: Credential<'_>,
         admit: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), MethodChangeError> {
+        self.apply_staged_method(session, preview, current, admit)
+            .inspect_err(|_| {
+                let _ = self.discard_unattempted_method(preview);
+            })
+    }
+    fn apply_staged_method(
+        &mut self,
+        session: &Session,
+        preview: &MethodPreview,
+        current: Credential<'_>,
+        admit: impl FnOnce() -> Result<()>,
+    ) -> std::result::Result<(), MethodChangeError> {
         self.authority.check_session(session).map_err(refused)?;
         let stage = self
             .method
             .as_ref()
-            .filter(|m| m.id == preview.id && !m.attempted && m.deadline > Instant::now())
+            .filter(|m| m.id == preview.id && !m.attempted)
             .ok_or(WalletError::RecoveryGuarded)?;
+        if stage.deadline <= Instant::now() {
+            return Err(MethodChangeError::Expired);
+        }
         let mut setup =
             ProtectedSetup::open(&self.directory, self.vault_id, borrow_credential(&current))?;
         if setup.generation() != stage.generation || setup.is_protected()? != self.protected {
-            return Err(WalletError::JournalRollback);
+            return Err(WalletError::JournalRollback.into());
         }
-        admit()?;
+        let grant_error = |_| {
+            if stage.deadline <= Instant::now() {
+                MethodChangeError::Expired
+            } else {
+                WalletError::RecoveryGuarded.into()
+            }
+        };
         let grant = self
             .authority
             .approve_sensitive_authenticated(session, &preview.approval)
-            .map_err(refused)?;
+            .map_err(grant_error)?;
         self.authority
             .consume_local(&grant, LocalAction::MethodChange, &stage.id)
-            .map_err(refused)?;
+            .map_err(grant_error)?;
         let stage = self.method.as_mut().unwrap();
+        let change = stage.change.borrowed()?;
+        admit()?;
         stage.attempted = true;
-        setup.change_method(
-            stage.mutation,
-            stage.generation,
-            current,
-            stage.change.borrowed()?,
-        )?;
+        if let Err(error) = setup.change_method(stage.mutation, stage.generation, current, change) {
+            if setup.configuration_check().is_ok_and(|current| current()) {
+                return Err(MethodChangeError::Refused(error));
+            }
+            return Err(MethodChangeError::Guarded(error));
+        }
         let generation = setup.generation();
-        let protected = setup.is_protected()?;
+        let protected = setup.is_protected().map_err(MethodChangeError::Guarded)?;
         drop(setup);
         self.configuration_generation = generation;
         self.protected = protected;
         self.authority
             .configuration_changed(configuration(generation), protected);
-        self.lock()?;
+        self.lock().map_err(MethodChangeError::Guarded)?;
         Ok(())
     }
     /// In-process reconciliation consumes no second mutation authorization and
@@ -1778,6 +1826,92 @@ mod tests {
         drop(wallet);
         std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn hosted_password_review_expiry_and_candidate_failure_are_distinct() {
+        use crate::installed_setup::INSTALLED_PASSWORD_SLOT as SLOT;
+
+        let root = root();
+        let id = random().unwrap();
+        let current = || Credential::Password {
+            slot: SLOT,
+            password: b"initial",
+        };
+        drop(
+            ProtectedSetup::create(
+                &root,
+                id,
+                Protection::Password {
+                    slot: SLOT,
+                    password: b"initial",
+                },
+                random().unwrap(),
+                random().unwrap(),
+                "hosted method admission",
+            )
+            .unwrap(),
+        );
+        let vault = root.join("vault-v1");
+        let before = std::fs::read(vault.join("CURRENT")).unwrap();
+        let (mut wallet, session) = NativeWallet::open_methods(&root, id, current()).unwrap();
+        let preview = |wallet: &mut NativeWallet| {
+            wallet
+                .preview_method(
+                    &session,
+                    random().unwrap(),
+                    MethodChange::ReplacePassword {
+                        slot: SLOT,
+                        password: b"replacement",
+                    },
+                )
+                .unwrap()
+        };
+
+        let expired = preview(&mut wallet);
+        wallet.method.as_mut().unwrap().deadline = Instant::now();
+        assert!(matches!(
+            wallet.change_method_current_with_admission(&session, &expired, current(), || {
+                panic!("expired method was admitted")
+            }),
+            Err(MethodChangeError::Expired)
+        ));
+        assert!(wallet.method.is_none());
+        assert!(wallet.interaction_status().active);
+        assert!(!vault.join("CANDIDATE").exists());
+        assert!(std::fs::read(vault.join("CURRENT")).unwrap() == before);
+
+        let declined = preview(&mut wallet);
+        assert!(matches!(
+            wallet.change_method_current_with_admission(&session, &declined, current(), || {
+                Err(WalletError::RecoveryGuarded)
+            }),
+            Err(MethodChangeError::Refused(WalletError::RecoveryGuarded))
+        ));
+        assert!(wallet.method.is_none());
+        assert!(wallet.interaction_status().active);
+        assert!(!vault.join("CANDIDATE").exists());
+        assert!(std::fs::read(vault.join("CURRENT")).unwrap() == before);
+
+        let attempted = preview(&mut wallet);
+        let mut admitted = false;
+        assert!(matches!(
+            wallet.change_method_current_with_admission(&session, &attempted, current(), || {
+                admitted = true;
+                crate::local_vault::fail_next_candidate_open();
+                Ok(())
+            }),
+            Err(MethodChangeError::Refused(WalletError::Io))
+        ));
+        assert!(admitted);
+        assert!(wallet.method_attempted_for_test(&session, &attempted).unwrap());
+        assert!(!vault.join("CANDIDATE").exists());
+        assert!(std::fs::read(vault.join("CURRENT")).unwrap() == before);
+        wallet.lock().unwrap();
+        assert!(wallet.method.is_none());
+        assert!(NativeWallet::open_methods(&root, id, current()).is_ok());
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn native_password_alternative_exact_replacement_and_lifecycle() {
         let root = root();

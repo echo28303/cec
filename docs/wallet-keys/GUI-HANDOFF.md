@@ -1624,7 +1624,12 @@ fresh native original ID. `preview_created_password_change` stages that exact
 slot replacement. Use `method_display` for native review and `cancel_method`
 on cancellation. After express consent, `change_created_password` checks that
 same installed owner and review and reauthenticates CURRENT through
-`NativeWallet::change_method` at admission.
+the native method owner. The desktop admission callback runs after the exact
+one-use grant is consumed. An expired or otherwise refused prospective review
+discards the staged password. Once admitted, the desktop retires the owner
+even if it can no longer publish the reply. A failure with the authenticated
+predecessor still selected and no pending candidate has no replacement effect.
+An unverified selection or retained candidate needs guarded reconciliation.
 
 The vault verifies the candidate with the proposed password and selects it
 durably before the change returns success. The old wallet and setup sessions

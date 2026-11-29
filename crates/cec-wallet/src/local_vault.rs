@@ -739,6 +739,10 @@ pub(crate) fn current_read_lease(dir: &Path) -> crate::Result<File> {
     Ok(file)
 }
 fn write_candidate(dir: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_BEFORE_CANDIDATE.with(|flag| flag.replace(false)) {
+        return Err(Error::Io);
+    }
     let mut file = io(OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -2528,6 +2532,14 @@ impl Vault {
 
 #[cfg(test)]
 thread_local! { static INTERRUPT: std::cell::Cell<bool> = const {std::cell::Cell::new(false)}; }
+#[cfg(test)]
+thread_local! { static FAIL_BEFORE_CANDIDATE: std::cell::Cell<bool> = const {std::cell::Cell::new(false)}; }
+
+/// Inject a candidate-open failure without creating a file on the calling test thread.
+#[cfg(test)]
+pub(crate) fn fail_next_candidate_open() {
+    FAIL_BEFORE_CANDIDATE.with(|flag| flag.set(true));
+}
 
 /// Interrupt the calling test thread after durable candidate persistence and
 /// before verification/selection. Production builds contain no fault switch.

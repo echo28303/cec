@@ -20,7 +20,7 @@ use crate::{Result, WalletError, pndr_owner_setup as setup};
 #[cfg(feature = "pndr-local-network-candidate")]
 use crate::{
     installed_setup::INSTALLED_PASSWORD_SLOT,
-    native_session::{LocalProtection, MethodKind, MethodPreview},
+    native_session::{LocalProtection, MethodChangeError, MethodKind, MethodPreview},
     protected_setup::MethodChange,
 };
 use cec_core::Id;
@@ -1255,13 +1255,18 @@ impl NativeSetup {
         preview: &MethodPreview,
         current: &[u8],
         admit: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
-        self.check_created_password_change(wallet, session)?;
-        let description = wallet.method_display(session, preview)?;
-        require(
-            description.kind == MethodKind::ReplacePassword
-                && description.slot == Some(INSTALLED_PASSWORD_SLOT),
-        )?;
+    ) -> std::result::Result<(), MethodChangeError> {
+        let eligible = self.check_created_password_change(wallet, session).and_then(|()| {
+            let description = wallet.method_display(session, preview)?;
+            require(
+                description.kind == MethodKind::ReplacePassword
+                    && description.slot == Some(INSTALLED_PASSWORD_SLOT),
+            )
+        });
+        if let Err(error) = eligible {
+            let _ = wallet.discard_unattempted_method(preview);
+            return Err(error.into());
+        }
         wallet.change_method_current_with_admission(
             session,
             preview,
