@@ -125,7 +125,7 @@ fn protect_peer(env: &SetupEnvironment<'_>, workers: &Workers, authorization: &V
         )
         .unwrap()
     });
-    let mut owner = open_retained_owner(env);
+    let mut owner = open_retained_role_inner(env, Role::Payer, configuration, true);
     let settings = owner
         .wallet
         .fixture_service_settings(

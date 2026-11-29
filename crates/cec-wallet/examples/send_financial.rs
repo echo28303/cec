@@ -1719,6 +1719,15 @@ fn open_retained_role_with_configuration(
     role: Role,
     configuration: impl FnOnce(AccountContext) -> NetworkConfiguration,
 ) -> Owner {
+    open_retained_role_inner(env, role, configuration, false)
+}
+
+fn open_retained_role_inner(
+    env: &SetupEnvironment<'_>,
+    role: Role,
+    configuration: impl FnOnce(AccountContext) -> NetworkConfiguration,
+    acquire_setup: bool,
+) -> Owner {
     use cec_wallet::protected_setup::ProtectedSetup;
     let selection: Value = serde_json::from_slice(
         &fs::read(root().join(format!("owner-{}.json", role.name()))).unwrap(),
@@ -1736,7 +1745,11 @@ fn open_retained_role_with_configuration(
         directory: directory.join("account"),
         transport: TransportMode::Off,
     };
-    let custody = ProtectedSetup::open(&directory, vault, credential()).unwrap();
+    let mut custody = ProtectedSetup::open(&directory, vault, credential()).unwrap();
+    let mut setup = NativeSetup::open(&root().join(format!("setup-{}", role.name()))).unwrap();
+    if acquire_setup {
+        setup.acquire_custody(&mut custody, credential()).unwrap();
+    }
     let account = AccountRoute::authenticate(&custody, &binding).unwrap();
     drop(custody);
     let (mut wallet, session) = NativeWallet::begin_open(&directory, vault)
@@ -1753,7 +1766,7 @@ fn open_retained_role_with_configuration(
     .unwrap();
     network.attach_native(&wallet, &session).unwrap();
     let owner = Owner {
-        setup: NativeSetup::open(&root().join(format!("setup-{}", role.name()))).unwrap(),
+        setup,
         wallet,
         session,
         account,
