@@ -49,6 +49,7 @@ const MAX_PUBLIC: usize = 262_144;
 const ADMISSION_TAG: &[u8] = b"CEC-ISOLATED-SETUP-ADMISSION\x01";
 const MANAGED_ADMISSION_TAG: &[u8] = b"CEC-ISOLATED-MANAGED-ADMISSION\x01";
 const MANAGED_HEADER_PIN_TAG: &[u8] = b"CEC-ISOLATED-MANAGED-HEADER-PIN\x01";
+const RECEIVER_DISCOVERY_FILE: &str = "receiver-discovery-v1.json";
 const SCHEMA: &str = "cec-isolated-linux-setup-installation-v1";
 const MANAGED_SCHEMA: &str = "cec-isolated-linux-managed-installation-v1";
 
@@ -672,16 +673,26 @@ impl InstalledSetup {
         &self,
         selected: &SelectedOwner,
         runtime_sha256: Id,
+        expected_sha256: Option<Id>,
         config: &mut OwnerRuntimeConfig,
     ) -> Result<()> {
         let admission = self.run.join("admission");
-        let selection = admission.join("receiver-discovery-v1.json");
+        let selection = admission.join(RECEIVER_DISCOVERY_FILE);
         match fs::symlink_metadata(&selection) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return if expected_sha256.is_none() {
+                    Ok(())
+                } else {
+                    Err(WalletError::RecoveryGuarded)
+                };
+            }
             Err(_) => return Err(WalletError::Io),
             Ok(_) => {}
         }
         let bytes = setup::read(&selection, 8192)?;
+        if expected_sha256.is_some_and(|expected| digest(&bytes) != expected) {
+            return Err(WalletError::RecoveryGuarded);
+        }
         let selected_discovery: ReceiverDiscovery =
             serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
         if selected_discovery.schema != "cec-gui-s18-receiver-discovery-v1" {
@@ -1059,6 +1070,7 @@ impl InstalledSetup {
             }
             if let Some(term) = term {
                 term.check_current(self)?;
+                term.check_discovery_selection(self)?;
             } else {
                 managed_deadline(live.funded_until, self.clock_seconds)?;
             }
@@ -1114,6 +1126,7 @@ impl InstalledSetup {
             admission
                 .runtime_sha256
                 .ok_or(WalletError::RecoveryGuarded)?,
+            term.map(|term| term.receiver_discovery_sha256),
             &mut config,
         )?;
         let guard = selected.directory().join("native-chain-guard");

@@ -6,6 +6,7 @@ const TERM_TAG: &[u8] = b"CEC-ISOLATED-MANAGED-TERM-SUCCESSOR\x01";
 const TERM_SCHEMA: &str = "cec-isolated-linux-managed-term-successor-v1";
 pub(super) const PIN_TAG: &[u8] = b"CEC-ISOLATED-MANAGED-SUCCESSOR-HEADER-PIN\x01";
 const PROPOSAL_FILE: &str = "managed-successor-01.json";
+const SIGNATURE_FILE: &str = "managed-successor-01.sig";
 
 /// Terms displayed by the native Start dialog. These values do not confer
 /// authority and carry no path, key or provider capability.
@@ -61,6 +62,7 @@ struct Proposal {
     funding_recipient_package_sha256: String,
     funding_observation_sha256: String,
     funding_audit_sha256: String,
+    receiver_discovery_sha256: String,
     settled_candidate: String,
     settled_height: u64,
     settled_index: u32,
@@ -73,6 +75,8 @@ struct Proposal {
 #[derive(PartialEq, Eq)]
 pub(super) struct TermSuccessor {
     pub(super) view: ManagedSuccessorView,
+    signature_sha256: Id,
+    pub(super) receiver_discovery_sha256: Id,
     pub(super) predecessor_admission_sha256: Id,
     pub(super) owner_q: Id,
     pub(super) original_q_sha256: Id,
@@ -107,6 +111,7 @@ impl TermSuccessor {
         if digest(&share) != term.funding_recipient_package_sha256 {
             return Err(WalletError::RecoveryGuarded);
         }
+        term.check_discovery_selection(install)?;
         Ok(term)
     }
 
@@ -125,7 +130,7 @@ impl TermSuccessor {
             Ok(_) => {}
         }
         let bytes = setup::read(&proposal_path, 8192)?;
-        let signature: [u8; 64] = setup::read(&path.join("managed-successor-01.sig"), 64)?
+        let signature: [u8; 64] = setup::read(&path.join(SIGNATURE_FILE), 64)?
             .as_slice()
             .try_into()
             .map_err(|_| WalletError::Artifact)?;
@@ -189,6 +194,8 @@ impl TermSuccessor {
                 settled_candidate: id(&proposal.settled_candidate)?,
                 settled_height: proposal.settled_height,
             },
+            signature_sha256: digest(&signature),
+            receiver_discovery_sha256: id(&proposal.receiver_discovery_sha256)?,
             predecessor_admission_sha256: id(&proposal.predecessor_admission_sha256)?,
             owner_q: id(&proposal.owner_q)?,
             original_q_sha256: id(&proposal.original_q_sha256)?,
@@ -206,11 +213,23 @@ impl TermSuccessor {
     }
 
     pub(super) fn check_current(&self, install: &InstalledSetup) -> Result<()> {
-        let raw = setup::read(&install.run.join("admission").join(PROPOSAL_FILE), 8192)?;
-        if digest(&raw) != self.view.proposal_sha256 {
+        let admission = install.run.join("admission");
+        let raw = setup::read(&admission.join(PROPOSAL_FILE), 8192)?;
+        let signature = setup::read(&admission.join(SIGNATURE_FILE), 64)?;
+        if digest(&raw) != self.view.proposal_sha256 || digest(&signature) != self.signature_sha256
+        {
             return Err(WalletError::RecoveryGuarded);
         }
         managed_deadline(self.view.valid_until, self.view.not_before)?;
+        Ok(())
+    }
+
+    pub(super) fn check_discovery_selection(&self, install: &InstalledSetup) -> Result<()> {
+        let selection = install.run.join("admission").join(RECEIVER_DISCOVERY_FILE);
+        let raw = setup::read(&selection, 8192)?;
+        if digest(&raw) != self.receiver_discovery_sha256 {
+            return Err(WalletError::RecoveryGuarded);
+        }
         Ok(())
     }
 
