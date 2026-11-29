@@ -542,6 +542,9 @@ impl Plan {
                 .as_ref()
                 .ok_or("LAB_NAM_S10_SELECTION")?
                 .validate(&policy)?;
+            let installed_setup_issuer = self.dpos_s06_binding.as_ref().is_some_and(|value| {
+                value["schema_version"] == cec_core::pndr_dpos_s06_binding::GUI_S18_R1_BINDING_SCHEMA
+            });
             if self.validator_count != 4
                 || self.pndr_local_authorization != Some(true)
                 || self.nam_admission_key_hex.is_none()
@@ -563,9 +566,17 @@ impl Plan {
                 .iter()
                 .all(|name| self.nam_owners.contains_key(*name))
                 || binding.owners.iter().any(|owner| {
-                    self.nam_owners
-                        .get(&owner.owner)
-                        .is_none_or(|key| id(key).ok() != Some(owner.owner_key))
+                    if installed_setup_issuer && owner.owner == "bob" {
+                        // The independently selected installer issuer names
+                        // the unopened q role. It owns no genesis notes.
+                        self.nam_owners
+                            .values()
+                            .any(|key| id(key).ok() == Some(owner.owner_key))
+                    } else {
+                        self.nam_owners
+                            .get(&owner.owner)
+                            .is_none_or(|key| id(key).ok() != Some(owner.owner_key))
+                    }
                 })
             {
                 return Err("LAB_NAM_S10_SELECTION".into());
