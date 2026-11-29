@@ -999,6 +999,92 @@ impl NativeWallet {
         self.runtime = Some(handle);
         Ok(())
     }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn start_with_s18_successor(
+        &mut self,
+        session: &Session,
+        config: OwnerRuntimeConfig,
+        deadline: Instant,
+        review: &crate::installed_setup::ManagedSuccessorView,
+        current: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        if self.recovered
+            || self.recovery_only
+            || self.runtime.is_some()
+            || self.shared_writer.is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let selected = self.selected_for_managed_start(session)?;
+        let route = selected.direct_service_route_revision()?;
+        let admit = || {
+            current()?;
+            self.authority
+                .check_session(session)
+                .map_err(|_| WalletError::RecoveryGuarded)?;
+            if Instant::now() >= deadline || selected.direct_service_route_revision()? != route {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            Ok(())
+        };
+        admit()?;
+        let handle = selected
+            .start_managed_with_s18_successor(
+                config,
+                deadline,
+                self.authority.clone(),
+                review.not_before,
+                review.valid_until,
+                &admit,
+            )
+            .map_err(managed_start_error)?;
+        if admit().is_err() {
+            let _ = handle.stop();
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.runtime = Some(handle);
+        Ok(())
+    }
+
+    /// Publish the exact selected, stopped S18 peer's own parent-linked
+    /// receiving successor. The caller supplies current native owner consent.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn renew_managed_peer_receiving(
+        &self,
+        session: &Session,
+        install: &crate::installed_setup::InstalledSetup,
+        review: crate::installed_setup::ManagedPeerTermReview,
+        current: impl Fn() -> bool,
+    ) -> Result<Vec<u8>> {
+        if self.recovered || self.recovery_only || self.runtime.is_some() || !current() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let admit = || {
+            if !current() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            install.check_managed_peer_term(self, session, &review)
+        };
+        admit()?;
+        let selected = self.selected(session)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| WalletError::RecoveryGuarded)?
+            .as_secs();
+        let package = setup::retain_s18_peer_receiving_successor(
+            selected,
+            &install.environment().genesis,
+            review.successor(),
+            now,
+            &admit,
+        )?;
+        admit()?;
+        self.authority
+            .publish_session(session, || package)
+            .map_err(|_| WalletError::RecoveryGuarded)
+    }
+
     fn start_selected(
         &mut self,
         session: &Session,

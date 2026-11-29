@@ -3585,6 +3585,35 @@ impl SelectedOwner {
             config, self, deadline, authority, ready,
         )
     }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn start_managed_with_s18_successor(
+        &self,
+        config: crate::pndr_owner_runtime::OwnerRuntimeConfig,
+        deadline: Instant,
+        authority: std::sync::Arc<crate::interactive_authority::InteractiveAuthority>,
+        not_before: u64,
+        valid_until: u64,
+        admit: impl Fn() -> Result<()>,
+    ) -> crate::pndr_owner_runtime::Result<crate::pndr_owner_runtime::OwnerRuntimeHandle> {
+        use crate::pndr_owner_runtime::{Error, OwnerRuntimeHandle};
+
+        if self.restored.is_some() {
+            return Err(Error::Configuration);
+        }
+        self.check_saved_recovery()
+            .map_err(|_| Error::PrivateState)?;
+        OwnerRuntimeHandle::start_protected_s18_contact(
+            config,
+            self,
+            deadline,
+            authority,
+            not_before,
+            valid_until,
+            admit,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn start(
         self,

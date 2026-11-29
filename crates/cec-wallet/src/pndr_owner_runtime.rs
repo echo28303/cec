@@ -19,6 +19,7 @@ use crate::{
     wallet_store::pndr_workflow_store::{
         ContactTransferRecoveryRequest, OwnerProofRecoveryRequest,
     },
+    wallet_v2::WalletV2,
 };
 use cec_abci::genesis::ApplicationGenesis;
 use cec_core::Id;
@@ -101,6 +102,8 @@ pub(crate) type SelectedBitcoinRuntime = std::convert::Infallible;
 
 /// Optional in-process scheduling only; no serialized financial authority.
 pub(crate) type NativeReadyHook = Arc<dyn Fn() -> cec_api::Result<()> + Send + Sync>;
+type OwnedContactStartup<'a> =
+    &'a dyn Fn(&mut WalletV2, &ApplicationGenesis, &PndrOwnerServices) -> crate::Result<()>;
 pub(crate) type NativeResponseHook =
     Arc<dyn Fn(&cec_api::Response) -> cec_api::Result<()> + Send + Sync>;
 
@@ -2797,7 +2800,9 @@ impl OwnerRuntimeHandle {
         authority: Arc<crate::interactive_authority::InteractiveAuthority>,
         assurance: Option<crate::pndr_owner_services::EnrolledProtectionAssurance>,
     ) -> Result<Self> {
-        Self::start_protected_selected(config, selected, deadline, authority, None, None, assurance)
+        Self::start_protected_selected(
+            config, selected, deadline, authority, None, None, assurance, None,
+        )
     }
 
     #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -2808,7 +2813,16 @@ impl OwnerRuntimeHandle {
         authority: Arc<crate::interactive_authority::InteractiveAuthority>,
         ready: NativeReadyHook,
     ) -> Result<Self> {
-        Self::start_protected_selected(config, selected, deadline, authority, Some(ready), None, None)
+        Self::start_protected_selected(
+            config,
+            selected,
+            deadline,
+            authority,
+            Some(ready),
+            None,
+            None,
+            None,
+        )
     }
 
     #[cfg(all(
@@ -2835,7 +2849,57 @@ impl OwnerRuntimeHandle {
         {
             return Err(Error::Configuration);
         }
-        Self::start_protected_selected(config, selected, deadline, authority, ready, Some(bitcoin), None)
+        Self::start_protected_selected(
+            config,
+            selected,
+            deadline,
+            authority,
+            ready,
+            Some(bitcoin),
+            None,
+            None,
+        )
+    }
+
+    #[cfg(all(
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate",
+        target_os = "linux"
+    ))]
+    pub(crate) fn start_protected_s18_contact(
+        config: OwnerRuntimeConfig,
+        selected: &crate::protected_setup::SelectedOwner,
+        deadline: Instant,
+        authority: Arc<crate::interactive_authority::InteractiveAuthority>,
+        not_before: u64,
+        valid_until: u64,
+        admit: impl Fn() -> crate::Result<()>,
+    ) -> Result<Self> {
+        if valid_until != config.services.required_until {
+            return Err(Error::Configuration);
+        }
+        let rotate =
+            |wallet: &mut WalletV2, genesis: &ApplicationGenesis, services: &PndrOwnerServices| {
+                crate::pndr_owner_setup::retain_s18_change_successor(
+                    selected,
+                    wallet,
+                    genesis,
+                    not_before,
+                    valid_until,
+                    services.trusted_now()?,
+                    &admit,
+                )
+            };
+        Self::start_protected_selected(
+            config,
+            selected,
+            deadline,
+            authority,
+            None,
+            None,
+            None,
+            Some(&rotate),
+        )
     }
 
     #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -2847,6 +2911,7 @@ impl OwnerRuntimeHandle {
         ready: Option<NativeReadyHook>,
         bitcoin: Option<SelectedBitcoinRuntime>,
         assurance: Option<crate::pndr_owner_services::EnrolledProtectionAssurance>,
+        contact_startup: Option<OwnedContactStartup<'_>>,
     ) -> Result<Self> {
         if !authority.has_configuration_check() || !selected.recovered_start_admitted() {
             return Err(Error::Configuration);
@@ -2864,6 +2929,7 @@ impl OwnerRuntimeHandle {
             Some(authority),
             bitcoin,
             assurance,
+            contact_startup,
         )
     }
     pub fn start_file(configuration: &Path) -> Result<Self> {
@@ -3044,6 +3110,7 @@ impl OwnerRuntimeHandle {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -3060,8 +3127,10 @@ impl OwnerRuntimeHandle {
         authority: Option<Arc<crate::interactive_authority::InteractiveAuthority>>,
         bitcoin: Option<SelectedBitcoinRuntime>,
         assurance: Option<crate::pndr_owner_services::EnrolledProtectionAssurance>,
+        contact_startup: Option<OwnedContactStartup<'_>>,
     ) -> Result<Self> {
-        if protected.is_some() != authority.is_some() || (bitcoin.is_some() && protected.is_none()) {
+        if protected.is_some() != authority.is_some() || (bitcoin.is_some() && protected.is_none())
+        {
             return Err(Error::Configuration);
         }
         if let Some(selected) = protected {
@@ -3646,6 +3715,13 @@ impl OwnerRuntimeHandle {
                     Error::Wallet
                 },
             )?;
+        }
+        if let Some(select_contact) = contact_startup {
+            select_contact(&mut wallet, &genesis, &services).map_err(|error| {
+                startup_configuration_diagnostic("S18_CONTACT_SUCCESSOR", error);
+                Error::Wallet
+            })?;
+            wallet.refresh_view(&mut view).map_err(|_| Error::Wallet)?;
         }
         drop(setup_lease);
         #[cfg(feature = "pndr-local-network-candidate")]

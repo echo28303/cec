@@ -35,6 +35,32 @@ pub(crate) struct CheckedReceivingPolicy {
 }
 
 impl CheckedReceivingPolicy {
+    #[cfg(all(
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate",
+        target_os = "linux"
+    ))]
+    pub(crate) fn s18_successor_body(&self, issued_at: u64, until: u64) -> Result<Vec<u8>> {
+        if self.bundle_generation != 1
+            || self.parent != [0; 32]
+            || issued_at < self.until
+            || until
+                .checked_sub(issued_at)
+                .is_none_or(|length| length == 0 || length > MAX_LIFETIME)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        const GENERATION_OFFSET: usize = 9 + 2 + 32 + 4 * 32;
+        const TERM_END: usize = GENERATION_OFFSET + 8 + 32 + 8 + 8;
+        let mut body = self.bundle[..GENERATION_OFFSET].to_vec();
+        body.extend(2u64.to_be_bytes());
+        body.extend(self.bundle_id);
+        body.extend(issued_at.to_be_bytes());
+        body.extend(until.to_be_bytes());
+        body.extend(&self.bundle[TERM_END..BUNDLE_BODY_LEN]);
+        Ok(body)
+    }
+
     pub(crate) fn root(&self) -> Id {
         self.root
     }
@@ -691,6 +717,91 @@ impl AuthenticatedContactHistory {
     }
 }
 impl WalletV2 {
+    /// Select one same-owner successor under the existing protected writer.
+    /// The signed predecessor remains byte-exact in the full contact history.
+    #[cfg(all(
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate",
+        target_os = "linux"
+    ))]
+    pub(crate) fn pndr_retain_s18_owned_contact_successor(
+        &mut self,
+        worker: &PinnedContactWorker,
+        root: Id,
+        context: &Context,
+        original: &[u8],
+        issued_at: u64,
+        until: u64,
+        trusted_now: u64,
+        issuer: impl FnOnce() -> Result<cec_crypto::pndr_contacts::ContactIssuer>,
+        admit: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        if context.role() != 2 || trusted_now < issued_at || trusted_now >= until {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let prior = CheckedReceivingPolicy::verify_archival_original(original, root, context)?;
+        if prior.destination() != self.nam_owner()?.bytes() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let body = prior.s18_successor_body(issued_at, until)?;
+        let retained = self
+            .store
+            .pndr_contact(&root)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if retained.context != base_context(context)
+            || retained.conflict.is_some()
+            || retained.highwater > trusted_now
+            || retained
+                .history
+                .first()
+                .is_none_or(|first| first.as_slice() != original)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        match retained.history.as_slice() {
+            [_] => {}
+            [_, successor] if successor.get(..BUNDLE_BODY_LEN) == Some(body.as_slice()) => {
+                let checked = CheckedReceivingPolicy::verify_inner(
+                    successor,
+                    root,
+                    context,
+                    trusted_now,
+                    false,
+                    true,
+                )?;
+                if checked.parent() != prior.bundle_id() {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                return admit();
+            }
+            _ => return Err(WalletError::RecoveryGuarded),
+        }
+        self.store.check_native_writable()?;
+        let selection = self
+            .store
+            .joint_head()?
+            .selection_hash()
+            .map_err(|_| WalletError::History)?;
+        admit()?;
+        let signer = issuer()?;
+        if signer.public_key().contact_exchange_bytes() != root {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        admit()?;
+        let mut successor = body;
+        let signature = signer
+            .sign_bundle(&successor)
+            .map_err(|_| WalletError::Crypto)?;
+        successor.extend(signature);
+        let history = vec![original.to_vec(), successor];
+        let (data, policy) =
+            self.pndr_prepare_contact_history(worker, root, context, &history, trusted_now, None)?;
+        policy.contact_valid_at(trusted_now)?;
+        self.store.check_joint_selection(selection)?;
+        admit()?;
+        self.store.pndr_save_contact(&data)
+    }
+
     /// Select the already enrolled local change policy while original
     /// protection owns the protected writer. This creates no payee consent.
     #[cfg(all(

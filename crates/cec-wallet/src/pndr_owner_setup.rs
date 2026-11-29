@@ -1511,6 +1511,230 @@ pub(crate) fn contact_issuers(original: &Original, plain: &[u8]) -> Result<[Cont
     Ok([read_issuer(at)?, read_issuer(at + 64)?])
 }
 
+#[cfg(all(
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+#[derive(Clone, Copy)]
+enum S18ContactRole {
+    InstalledChange,
+    PeerReceiving,
+}
+
+#[cfg(all(
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+struct S18OwnedContact<'a> {
+    selected: &'a crate::protected_setup::SelectedOwner,
+    original: Original,
+    context: Context,
+    root: Id,
+    bundle: Zeroizing<Vec<u8>>,
+    archive: ArchiveWorkerPin,
+    contact: cec_core::pndr_dpos_s06_binding::Worker,
+    role: S18ContactRole,
+}
+
+#[cfg(all(
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+impl<'a> S18OwnedContact<'a> {
+    fn open(
+        selected: &'a crate::protected_setup::SelectedOwner,
+        genesis: &ApplicationGenesis,
+        role: S18ContactRole,
+    ) -> Result<Self> {
+        use cec_core::pndr_dpos_s06_binding as route;
+
+        let ledger = genesis.ledger();
+        let descriptor = ledger.descriptor();
+        let permit = descriptor
+            .local_pndr_authorization()
+            .filter(|permit| {
+                descriptor.dpos_s06_local()
+                    && descriptor.network_admission_allowed()
+                    && permit.manifest()["schema_version"] == route::GUI_S18_AUTHORIZATION_SCHEMA
+                    && permit.manifest()["pndr_binding"]["schema_version"]
+                        == route::GUI_S18_R1_BINDING_SCHEMA
+            })
+            .ok_or(WalletError::Network)?;
+        let binding =
+            route::verify(&permit.manifest()["pndr_binding"]).map_err(|_| WalletError::Network)?;
+        let (owner_index, delivery_role, record, contact_offset) = match role {
+            S18ContactRole::InstalledChange => (1, 2, "change-bundle", 192),
+            S18ContactRole::PeerReceiving => (0, 1, "receive-bundle", 128),
+        };
+        let owner = &binding.owners[owner_index];
+        if selected.directory() != owner.owner_root || selected.public_owner()? != owner.owner_key {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let context = ledger.context();
+        let context = Context::new(
+            context.network,
+            context.config,
+            context.profile,
+            ledger.genesis_hash(),
+            Purpose::Delivery,
+            delivery_role,
+            1,
+        )
+        .map_err(|_| WalletError::Network)?;
+        let root: Id = selected.secrets()[contact_offset..contact_offset + 32]
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        let bundle = selected.read(
+            &selected.directory().join(record),
+            cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64,
+        )?;
+        let archive = &binding.workers["archive"];
+        Ok(Self {
+            selected,
+            original: selected.original()?,
+            context,
+            root,
+            bundle,
+            archive: ArchiveWorkerPin {
+                path: archive.path.clone(),
+                sha256: archive.sha256,
+            },
+            contact: binding.workers["contact"].clone(),
+            role,
+        })
+    }
+
+    fn issuer(&self) -> Result<ContactIssuer> {
+        let archive = self.selected.worker(&self.archive)?;
+        let directory = self.selected.directory();
+        let authority = archive.open_owner_record(
+            &self.original,
+            &directory.join("recovery-backend"),
+            &self
+                .selected
+                .read(&directory.join("owner-authorities"), 65536)?,
+            directory,
+        )?;
+        let [receiving, change] = contact_issuers(&self.original, &authority)?;
+        let issuer = match self.role {
+            S18ContactRole::InstalledChange => change,
+            S18ContactRole::PeerReceiving => receiving,
+        };
+        if issuer.public_key().contact_exchange_bytes() != self.root {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(issuer)
+    }
+}
+
+/// Extend only q's own change policy in the existing protected actor writer.
+#[cfg(all(
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+pub(crate) fn retain_s18_change_successor(
+    selected: &crate::protected_setup::SelectedOwner,
+    wallet: &mut crate::wallet_v2::WalletV2,
+    genesis: &ApplicationGenesis,
+    not_before: u64,
+    valid_until: u64,
+    trusted_now: u64,
+    admit: impl Fn() -> Result<()>,
+) -> Result<()> {
+    let contact = S18OwnedContact::open(selected, genesis, S18ContactRole::InstalledChange)?;
+    selected.check_store(&mut wallet.store)?;
+    let worker = crate::pndr_send_contact::PinnedContactWorker::pin(
+        &contact.contact.path,
+        contact.contact.sha256,
+    )?;
+    wallet.pndr_retain_s18_owned_contact_successor(
+        &worker,
+        contact.root,
+        &contact.context,
+        &contact.bundle,
+        not_before,
+        valid_until,
+        trusted_now,
+        || contact.issuer(),
+        admit,
+    )
+}
+
+/// Issue the independently authenticated p owner's new receiving policy
+/// under its stopped setup lease. It needs no financial writer or actor.
+#[cfg(all(
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+pub(crate) fn retain_s18_peer_receiving_successor(
+    selected: &crate::protected_setup::SelectedOwner,
+    genesis: &ApplicationGenesis,
+    review: &crate::installed_setup::ManagedSuccessorView,
+    trusted_now: u64,
+    admit: impl Fn() -> Result<()>,
+) -> Result<Vec<u8>> {
+    use crate::pndr_send_contact::CheckedReceivingPolicy;
+    use crate::receiving_package::{ReceivingPackage, encode_history};
+    use cec_crypto::pndr_contacts::BUNDLE_BODY_LEN;
+
+    const TAG: &[u8] = b"CEC-GUI-S18-PEER-RECEIVE-SUCCESSOR\x01";
+    const MAX: usize = TAG.len() + 32 + BUNDLE_BODY_LEN + 64;
+    let _lease = selected.setup_lease()?;
+    let contact = S18OwnedContact::open(selected, genesis, S18ContactRole::PeerReceiving)?;
+    let prior = CheckedReceivingPolicy::verify_archival_original(
+        &contact.bundle,
+        contact.root,
+        &contact.context,
+    )?;
+    let owner = selected.public_owner()?;
+    if prior.destination() != owner
+        || trusted_now < review.not_before
+        || trusted_now >= review.valid_until
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let body = prior.s18_successor_body(review.not_before, review.valid_until)?;
+    let mut header = TAG.to_vec();
+    header.extend(review.proposal_sha256);
+    let path = selected.directory().join("s18-peer-receiving-successor");
+    let package = |record: &[u8]| {
+        let signed = record
+            .strip_prefix(header.as_slice())
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if signed.get(..BUNDLE_BODY_LEN) != Some(body.as_slice()) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let package = encode_history(&[contact.bundle.to_vec(), signed.to_vec()])?;
+        ReceivingPackage::verify(
+            &package,
+            ContactPublicKey::parse(contact.root).map_err(|_| WalletError::Artifact)?,
+            &contact.context,
+            owner,
+            trusted_now,
+        )?;
+        Ok(package)
+    };
+    admit()?;
+    if selected.has_record(&path)? {
+        return package(&selected.read(&path, MAX)?);
+    }
+    let issuer = contact.issuer()?;
+    admit()?;
+    let signature = issuer.sign_bundle(&body).map_err(|_| WalletError::Crypto)?;
+    let mut record = header.clone();
+    record.extend(&body);
+    record.extend(signature);
+    let output = package(&record)?;
+    admit()?;
+    selected.retain(&path, &record, MAX)?;
+    Ok(output)
+}
+
 /// Only the funded-completion transition calls this. A signed receiving bundle
 /// binds the actual provider arrangement, original spending address and recovery
 /// locator. It is not returned by create_wallet before protection succeeds.

@@ -102,6 +102,45 @@ fn guarded(result: Result<CheckedReceivingPolicy>) {
     );
 }
 
+#[cfg(all(
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+#[test]
+fn s18_contact_successor_keeps_original_keys_provider_and_destination() {
+    let issuer = good(ContactIssuer::generate());
+    let root = issuer.public_key().contact_exchange_bytes();
+    let context = context();
+    let original = signed(&issuer, &unsigned_body(&issuer));
+    let prior = good(CheckedReceivingPolicy::verify_archival_original(
+        &original, root, &context,
+    ));
+    assert!(prior.s18_successor_body(199, 300).is_err());
+    assert!(prior.s18_successor_body(200, 200).is_err());
+    let body = good(prior.s18_successor_body(200, 300));
+    assert_eq!(&body[..GENERATION], &original[..GENERATION]);
+    assert_eq!(
+        &body[NOTE_VERSION..],
+        &original[NOTE_VERSION..BUNDLE_BODY_LEN]
+    );
+    let successor = signed(&issuer, &body);
+    let package = good(crate::receiving_package::encode_history(&[
+        original.to_vec(),
+        successor.to_vec(),
+    ]));
+    let selected = good(crate::receiving_package::ReceivingPackage::verify(
+        &package,
+        issuer.public_key(),
+        &context,
+        destination(),
+        250,
+    ));
+    assert_eq!(selected.generation(), 2);
+    assert_eq!(selected.delivery_generation(), 1);
+    assert_eq!(selected.parent(), prior.bundle_id());
+}
+
 #[test]
 fn genuine_original_signed_contact_and_valid_at_boundaries() {
     let issuer = good(ContactIssuer::generate());
