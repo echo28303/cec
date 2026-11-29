@@ -17,7 +17,7 @@ rustls = { version = "=0.23.45", default-features = false, features = ["aws_lc_r
 httpdate = "=1.0.3"
 
 [dev-dependencies]
-rcgen = "=0.13.2"
+rcgen = "=0.14.10"
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
 
 [features]
