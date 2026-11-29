@@ -45,6 +45,7 @@ pub struct NativeTrustInput {
     pub(crate) guard: PathBuf,
     pub(crate) mode: GuardMode,
     ancestor: Option<(u64, Id)>,
+    additional_ancestor: Option<(u64, Id)>,
 }
 impl NativeTrustInput {
     #[allow(clippy::too_many_arguments)]
@@ -75,10 +76,17 @@ impl NativeTrustInput {
             guard,
             mode,
             ancestor: None,
+            additional_ancestor: None,
         })
     }
     pub(crate) fn with_required_ancestor(mut self, height: u64, hash: Id) -> Self {
         self.ancestor = Some((height, hash));
+        self
+    }
+    /// The operation's independently signed cut is additional replay input.
+    /// The original ancestor still owns the durable path binding.
+    pub(crate) fn with_additional_required_ancestor(mut self, height: u64, hash: Id) -> Self {
+        self.additional_ancestor = Some((height, hash));
         self
     }
     fn pin(&self) -> Result<IndependentHeaderPin> {
@@ -244,15 +252,20 @@ impl NativeChainTrust {
         } else {
             profile
         };
-        let trust = match input.ancestor {
-            Some(ancestor) => GuardedClientTrust::bootstrap_with_ancestor(
+        let trust = match (input.ancestor, input.additional_ancestor) {
+            (Some(original), Some(additional)) => GuardedClientTrust::bootstrap_with_ancestors(
+                profile, &genesis, &input.helper, &input.engine, &input.blocks, pin, &mut clock,
+                deadline, &input.guard, input.mode, [original, additional],
+            )?,
+            (Some(ancestor), None) => GuardedClientTrust::bootstrap_with_ancestor(
                 profile, &genesis, &input.helper, &input.engine, &input.blocks, pin, &mut clock,
                 deadline, &input.guard, input.mode, ancestor,
             )?,
-            None => GuardedClientTrust::bootstrap(
+            (None, None) => GuardedClientTrust::bootstrap(
                 profile, &genesis, &input.helper, &input.engine, &input.blocks, pin, &mut clock,
                 deadline, &input.guard, input.mode,
             )?,
+            (None, Some(_)) => return Err(NativeTrustError::Provisioning),
         };
         Ok(Arc::new(Self {
             genesis,
@@ -690,7 +703,10 @@ impl NativeChainTrust {
     }
     pub(crate) fn rebootstrap(&self, input: &NativeTrustInput, deadline: Instant) -> Result<()> {
         let pin = input.pin()?;
-        if input.helper != self.helper || input.guard != self.guard {
+        if input.helper != self.helper
+            || input.guard != self.guard
+            || input.additional_ancestor.is_some()
+        {
             return Err(NativeTrustError::Provisioning);
         }
         let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;

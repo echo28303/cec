@@ -241,7 +241,7 @@ pub fn guarded_observe(
         deadline,
         guard_path,
         mode,
-        None,
+        &[],
     )
     .map(|(_, report)| report)
 }
@@ -268,7 +268,7 @@ impl GuardedClientTrust {
         mode: GuardMode,
     ) -> Result<Self> {
         open_guarded(
-            profile, genesis, helper, engine, blocks, pin, clock, deadline, guard_path, mode, None,
+            profile, genesis, helper, engine, blocks, pin, clock, deadline, guard_path, mode, &[],
         )
         .map(|(trust, _)| trust)
     }
@@ -299,7 +299,29 @@ impl GuardedClientTrust {
             deadline,
             guard_path,
             mode,
-            Some(ancestor),
+            &[ancestor],
+        )
+        .map(|(trust, _)| trust)
+    }
+
+    /// Both independently selected ancestors must be in ascending order and
+    /// below the same verified current pin before committing any guard facts.
+    pub fn bootstrap_with_ancestors(
+        profile: ClientTrustProfile,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        pin: IndependentHeaderPin,
+        clock: &mut impl ClientClock,
+        deadline: Instant,
+        guard_path: &Path,
+        mode: GuardMode,
+        ancestors: [(u64, Id); 2],
+    ) -> Result<Self> {
+        open_guarded(
+            profile, genesis, helper, engine, blocks, pin, clock, deadline, guard_path, mode,
+            &ancestors,
         )
         .map(|(trust, _)| trust)
     }
@@ -527,7 +549,7 @@ fn open_guarded(
     deadline: Instant,
     guard_path: &Path,
     mode: GuardMode,
-    ancestor: Option<(u64, Id)>,
+    ancestors: &[(u64, Id)],
 ) -> Result<(GuardedClientTrust, CurrentObservation)> {
     let identity = ChainIdentity::from_genesis_for(genesis, profile)?;
     if mode == GuardMode::Create {
@@ -550,7 +572,7 @@ fn open_guarded(
                 &mut monitored,
                 deadline,
             )?;
-            require_ancestor(&trust.replay, trust.anchor, ancestor)?;
+            require_ancestors(&trust.replay, trust.anchor, ancestors)?;
             let report = trust.observe(&mut monitored)?;
             let record = Record::from_trust(&trust, 1, report.evaluated_at)?;
             Ok((trust, report, record))
@@ -624,7 +646,7 @@ fn open_guarded(
             Ok(value) => value,
             Err(_) => return Err(ClientGuardError::Uncertain.into()),
         };
-        require_ancestor(&replay, anchor, ancestor)?;
+        require_ancestors(&replay, anchor, ancestors)?;
         if exact.enforce(&identity, &replay, anchor).is_err()
             || retained
                 .as_ref()
@@ -658,8 +680,8 @@ fn open_guarded(
         }
         // With no actual stage, exact recovery is a normal fresh verification
         // attempt. Its failures retain valid clock progress like normal open.
-        let result = if ancestor.is_some() {
-            // An independently selected ancestor must be verified before
+        let result = if !ancestors.is_empty() {
+            // Every independently selected ancestor must be verified before
             // advancing any durable fact, including the clock floor. Once
             // proved, preserve valid clock progress even on freshness refusal.
             if pin.identity != identity {
@@ -668,7 +690,7 @@ fn open_guarded(
             let before = monitored.now()?;
             let (replay, anchor) =
                 ClientTrust::verify_pin(profile, genesis, helper, engine, blocks, &pin, deadline)?;
-            require_ancestor(&replay, anchor, ancestor)?;
+            require_ancestors(&replay, anchor, ancestors)?;
             ClientTrust::finish_bootstrap(
                 profile,
                 identity.clone(),
@@ -707,18 +729,21 @@ fn open_guarded(
     finish(files, next, trust, report, &mut monitored)
 }
 
-fn require_ancestor(
+fn require_ancestors(
     replay: &VerifiedReplay,
     anchor: Anchor,
-    ancestor: Option<(u64, Id)>,
+    ancestors: &[(u64, Id)],
 ) -> Result<()> {
-    if let Some((height, hash)) = ancestor
-        && (height == 0
+    let mut previous = 0;
+    for &(height, hash) in ancestors {
+        if height <= previous
             || height >= anchor.height
             || hash == [0; 32]
-            || replay.checkpoint(height)?.0 != hash)
-    {
-        return Err(ClientTrustError::Pin);
+            || replay.checkpoint(height)?.0 != hash
+        {
+            return Err(ClientTrustError::Pin);
+        }
+        previous = height;
     }
     Ok(())
 }

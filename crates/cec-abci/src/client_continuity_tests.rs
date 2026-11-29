@@ -537,6 +537,44 @@ fn genuine_guarded_required_ancestor_refuses_without_writing() {
     assert!(refused.same_facts(&accepted));
     assert_eq!(refused.revision, accepted.revision + 1);
     assert_eq!(refused.time_floor, t(expired, 0));
+
+    let h8 = id("cbb63e8ea6c0be70e838532565a7932627b40331657bb5e16ecddeee187b0363");
+    j.write_pin(8, h8);
+    let bootstrap_both = |ancestors, now| {
+        GuardedClientTrust::bootstrap_with_ancestors(
+            ClientTrustProfile::S07,
+            &genesis,
+            &j.helper,
+            &j.engine,
+            &j.blocks,
+            IndependentHeaderPin::load(&j.pin).unwrap(),
+            &mut Clock::new([t(now, 0); 4]),
+            Instant::now() + Duration::from_secs(120),
+            &guard,
+            GuardMode::Open,
+            ancestors,
+        )
+    };
+    for wrong in [[(2, h2), (3, [0x55; 32])], [(3, h3), (2, h2)]] {
+        assert!(matches!(
+            bootstrap_both(wrong, expired),
+            Err(ClientTrustError::Pin)
+        ));
+        assert_eq!(j.selected(&guard), refused);
+    }
+    let both = [(2, h2), (3, h3)];
+    drop(bootstrap_both(both, expired).unwrap());
+    let advanced = j.selected(&guard);
+    assert_eq!(advanced.anchor_hash, h8);
+    let expired = advanced.anchor_time.seconds + TRUST_SECONDS + 1;
+    assert!(matches!(
+        bootstrap_both(both, expired),
+        Err(ClientTrustError::Expired)
+    ));
+    let refused = j.selected(&guard);
+    assert!(refused.same_facts(&advanced));
+    assert_eq!(refused.revision, advanced.revision + 1);
+    assert_eq!(refused.time_floor, t(expired, 0));
     fs::remove_dir_all(&j.work).unwrap();
 }
 
