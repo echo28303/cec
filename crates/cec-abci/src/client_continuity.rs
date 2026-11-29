@@ -658,24 +658,34 @@ fn open_guarded(
         }
         // With no actual stage, exact recovery is a normal fresh verification
         // attempt. Its failures retain valid clock progress like normal open.
-        let result = ClientTrust::bootstrap_profile(
-            profile,
-            genesis,
-            helper,
-            engine,
-            blocks,
-            pin,
-            &mut monitored,
-            deadline,
-        );
+        let result = if ancestor.is_some() {
+            // An independently selected ancestor must be verified before
+            // advancing any durable fact, including the clock floor. Once
+            // proved, preserve valid clock progress even on freshness refusal.
+            if pin.identity != identity {
+                return Err(ClientTrustError::Context);
+            }
+            let before = monitored.now()?;
+            let (replay, anchor) =
+                ClientTrust::verify_pin(profile, genesis, helper, engine, blocks, &pin, deadline)?;
+            require_ancestor(&replay, anchor, ancestor)?;
+            ClientTrust::finish_bootstrap(profile, identity, replay, anchor, before, &mut monitored)
+        } else {
+            ClientTrust::bootstrap_profile(
+                profile,
+                genesis,
+                helper,
+                engine,
+                blocks,
+                pin,
+                &mut monitored,
+                deadline,
+            )
+        };
         let trust = match result {
             Ok(value) => value,
-            // This selection has no authority to advance even the durable
-            // clock floor until the verified prefix includes its ancestor.
-            Err(error) if ancestor.is_some() => return Err(error),
             Err(error) => return refuse(&mut files, &mut selected, monitored.high, error),
         };
-        require_ancestor(&trust.replay, trust.anchor, ancestor)?;
         if let Err(error) = selected.enforce(&identity, &trust.replay, trust.anchor) {
             return refuse(&mut files, &mut selected, monitored.high, error);
         }

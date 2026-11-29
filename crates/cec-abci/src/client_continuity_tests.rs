@@ -521,7 +521,22 @@ fn genuine_guarded_required_ancestor_refuses_without_writing() {
     ));
     assert_eq!(j.selected(&guard), before);
     drop(bootstrap(GuardMode::Open, h2, 208).unwrap());
-    assert_eq!(j.selected(&guard).revision, before.revision + 1);
+    let accepted = j.selected(&guard);
+    assert_eq!(accepted.revision, before.revision + 1);
+    let expired = accepted.anchor_time.seconds + TRUST_SECONDS + 1;
+    assert!(matches!(
+        bootstrap(GuardMode::Open, [0x55; 32], expired),
+        Err(ClientTrustError::Pin)
+    ));
+    assert_eq!(j.selected(&guard), accepted);
+    assert!(matches!(
+        bootstrap(GuardMode::Open, h2, expired),
+        Err(ClientTrustError::Expired)
+    ));
+    let refused = j.selected(&guard);
+    assert!(refused.same_facts(&accepted));
+    assert_eq!(refused.revision, accepted.revision + 1);
+    assert_eq!(refused.time_floor, t(expired, 0));
     fs::remove_dir_all(&j.work).unwrap();
 }
 
