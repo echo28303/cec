@@ -2803,6 +2803,39 @@ impl PndrOwnerServices {
     ) -> std::result::Result<UnixTransport, cec_abci::pndr_publication::Error> {
         let endpoint = self.config.endpoint_root.join("c.sock");
         #[cfg(feature = "pndr-local-network-candidate")]
+        if self
+            .genesis
+            .ledger()
+            .descriptor()
+            .local_pndr_authorization()
+            .is_some_and(|permit| {
+                permit.manifest()["schema_version"]
+                    == cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
+            })
+            && matches!(
+                self.config.endpoint_root.file_name().and_then(|part| part.to_str()),
+                Some("p" | "q")
+            )
+        {
+            use cec_abci::pndr_publication::Error;
+            if self.protected.is_none()
+                || self.receiver_evidence.is_some()
+                || self.config.current_local_plan.is_none()
+                || self.config.replacement_bootstrap.is_some()
+            {
+                return Err(Error::Guarded);
+            }
+            let original = self.original().map_err(|_| Error::Guarded)?;
+            return UnixTransport::new_gui_s18_for_capacity_with_archive_codec(
+                &endpoint,
+                capacity,
+                self.config.archive_codec,
+                &self.genesis,
+                &self.config.owner_root,
+                &original.0,
+            );
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
         if self.genesis.ledger().descriptor().dpos_s02_candidate() {
             if self.protected.is_none() || self.receiver_evidence.is_some() {
                 return Err(cec_abci::pndr_publication::Error::Guarded);

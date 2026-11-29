@@ -747,6 +747,60 @@ impl UnixTransport {
         transport.deadline_mode = DeadlineMode::CheckedPublication;
         Ok(transport)
     }
+    /// Use the inherited publication deadline for the authenticated S18 local
+    /// owner and its exact endpoint. Writer and archive authority stay with
+    /// the checked publication owner.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn new_gui_s18_for_capacity_with_archive_codec(
+        endpoint: &Path,
+        capacity: Capacity,
+        archive_codec: ArchiveCodec,
+        genesis: &crate::genesis::ApplicationGenesis,
+        owner_root: &Path,
+        original: &[u8; 160],
+    ) -> Result<Self> {
+        use cec_core::pndr_dpos_s06_binding as s06;
+        let ledger = genesis.ledger();
+        let descriptor = ledger.descriptor();
+        let permit = descriptor.local_pndr_authorization().ok_or(Error::Guarded)?;
+        let manifest = permit.manifest();
+        let raw = &manifest["pndr_binding"];
+        let context = ledger.context();
+        if !descriptor.dpos_s06_local()
+            || !descriptor.network_admission_allowed()
+            || capacity != Capacity::DposI5LocalV1
+            || archive_codec != ArchiveCodec::DposI5LocalV1
+            || manifest["schema_version"] != s06::GUI_S18_AUTHORIZATION_SCHEMA
+            || raw["schema_version"] != s06::GUI_S18_R1_BINDING_SCHEMA
+            || original[..32] != context.network
+            || original[32..64] != context.config
+            || original[64..96] != context.profile
+            || original[96..128] != ledger.genesis_hash()
+            || original[128..] == [0; 32]
+        {
+            return Err(Error::Guarded);
+        }
+        let binding = s06::verify(raw).map_err(|_| Error::Guarded)?;
+        if binding.capacity != capacity.identity()
+            || !binding.owners.iter().any(|owner| {
+                owner_root.as_os_str() == owner.owner_root.as_os_str()
+                    && endpoint.as_os_str() == owner.endpoint_root.join("c.sock").as_os_str()
+                    && matches!(
+                        owner.endpoint_root.file_name().and_then(|part| part.to_str()),
+                        Some("p" | "q")
+                    )
+            })
+        {
+            return Err(Error::Guarded);
+        }
+        let mut transport =
+            Self::new_for_capacity_with_archive_codec(endpoint, capacity, archive_codec)?;
+        if transport.in_process.is_some() {
+            return Err(Error::Guarded);
+        }
+        transport.deadline_mode = DeadlineMode::CheckedPublication;
+        Ok(transport)
+    }
     fn request(&self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
         self.request_with_mode(op, body, self.deadline_mode)
     }
