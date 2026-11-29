@@ -893,6 +893,13 @@ pub(crate) struct EnrolledProtectionAssurance {
     pub(crate) service_kit: Id,
 }
 
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) struct GuiS18ReceiverDiscovery {
+    pub(crate) worker: WorkerPin,
+    pub(crate) evidence: Arc<[u8]>,
+    pub(crate) evidence_digest: Id,
+}
+
 pub(crate) struct PndrOwnerServices {
     pub(crate) config: OwnerServiceConfig,
     pub(crate) genesis: Arc<ApplicationGenesis>,
@@ -904,6 +911,8 @@ pub(crate) struct PndrOwnerServices {
     enrolled_protection_assurance: Option<EnrolledProtectionAssurance>,
     reader_adoption: Option<cec_core::pndr_swaps_s08_extension::VerifiedReaderAdoption>,
     receiver_evidence: Option<crate::receiver_endpoint::Evidence>,
+    #[cfg(feature = "pndr-local-network-candidate")]
+    gui_s18_receiver_discovery: Option<(WorkerPin, crate::receiver_endpoint::Evidence)>,
 }
 
 /// Constructed from real provider inventory and the selected sender archive.
@@ -4329,6 +4338,8 @@ impl PndrOwnerServices {
             enrolled_protection_assurance: None,
             protected,
             reader_adoption: None,
+            #[cfg(feature = "pndr-local-network-candidate")]
+            gui_s18_receiver_discovery: None,
         };
         let original = services.original()?;
         let own_receiving = services.read_record(&services.config.receive_enrollment, 16384)?;
@@ -8443,6 +8454,64 @@ impl PndrOwnerServices {
         Ok(selected)
     }
 
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn gui_s18_receiver_scope(&self) -> bool {
+        use cec_core::pndr_dpos_s06_binding as s06;
+        let root = Path::new(s06::GUI_S18_R1_ROOT);
+        let endpoint = root.join("q");
+        let owner = s06::financial_owner_root(root, "q");
+        let descriptor = self.genesis.ledger().descriptor();
+        descriptor.dpos_s06_local()
+            && descriptor.network_admission_allowed()
+            && descriptor.local_pndr_authorization().is_some_and(|permit| {
+                permit.manifest()["schema_version"] == s06::GUI_S18_AUTHORIZATION_SCHEMA
+                    && permit.manifest()["pndr_binding"]["schema_version"]
+                        == s06::GUI_S18_R1_BINDING_SCHEMA
+            })
+            && self.config.owner_root == owner
+            && self.config.original == owner.join("original")
+            && self.config.endpoint_root == endpoint
+            && self.config.discovery_original == endpoint.join("own-receive-original")
+            && self.config.receive_enrollment == endpoint.join("own-receive-enrollment")
+            && self.config.replacement_bootstrap.is_none()
+            && self.config.archive_codec == ArchiveCodec::DposI5LocalV1
+            && self.receiver_evidence.is_none()
+            && self.record_key().is_some()
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn with_gui_s18_receiver_discovery(
+        mut self,
+        discovery: &GuiS18ReceiverDiscovery,
+    ) -> Result<Self> {
+        use cec_core::pndr_s28_grant as grant;
+        if !self.gui_s18_receiver_scope()
+            || !self.current_nam_own_receive()?
+            || self.config.current_discovery_worker.is_none()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let enrollment = self.original_enrollment()?;
+        let kit = self.read_record(
+            &self.config.endpoint_root.join("original-recovery-kit"),
+            16384,
+        )?;
+        let expected = grant::ReceiverEndpointExpectations {
+            original: self.original()?.0,
+            original_kit_digest: Sha256::digest(kit.as_slice()).into(),
+            enrollment_digest: Sha256::digest(enrollment.as_slice()).into(),
+            evidence_digest: discovery.evidence_digest,
+        };
+        let evidence = crate::receiver_endpoint::Evidence {
+            bytes: discovery.evidence.clone(),
+            expected,
+        };
+        evidence.verify()?;
+        discovery.worker.open()?;
+        self.gui_s18_receiver_discovery = Some((discovery.worker.clone(), evidence));
+        Ok(self)
+    }
+
     fn discover_catalog(
         &self,
         deadline: Option<Instant>,
@@ -8458,6 +8527,21 @@ impl PndrOwnerServices {
             };
         }
         check_discovery_deadline(deadline)?;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let installed_receiver = if self.gui_s18_receiver_scope() {
+            Some(
+                self.gui_s18_receiver_discovery
+                    .as_ref()
+                    .ok_or(WalletError::RecoveryGuarded)?,
+            )
+        } else {
+            None
+        };
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        let installed_receiver: Option<&(WorkerPin, crate::receiver_endpoint::Evidence)> = None;
+        let receiver_evidence = installed_receiver
+            .map(|(_, evidence)| evidence)
+            .or(self.receiver_evidence.as_ref());
         let root = stage!("WORKSPACE", self.private_workspace("catalog-discovery"))?;
         struct CiphertextTransport(PathBuf);
         impl Drop for CiphertextTransport {
@@ -8565,7 +8649,7 @@ impl PndrOwnerServices {
                     path.to_str().ok_or(WalletError::Request)?.as_bytes(),
                 )?;
             }
-            if let Some(evidence) = &self.receiver_evidence {
+            if let Some(evidence) = receiver_evidence {
                 evidence.verify()?;
                 request.extend(b"PNDRW09DR1");
                 blob(&mut request, &evidence.expectations_bytes())?;
@@ -8608,7 +8692,10 @@ impl PndrOwnerServices {
         } else {
             None
         };
-        let worker = execution.as_ref().unwrap_or(worker);
+        let worker = installed_receiver
+            .map(|(worker, _)| worker)
+            .or(execution.as_ref())
+            .unwrap_or(worker);
         stage!(
             "PROVIDER",
             invoke_provider(worker, &request_path, provider_root, deadline)

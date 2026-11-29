@@ -985,10 +985,30 @@ pub struct OwnerRuntimeConfig {
     /// Only the native replay target; the configured signed history establishes
     /// finality independently. Omit when history is advanced by another caller.
     pub history_target: Option<u64>,
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[serde(skip)]
+    pub(crate) gui_s18_receiver_discovery: Option<crate::pndr_owner_services::GuiS18ReceiverDiscovery>,
 }
 
 #[cfg(feature = "pndr-local-network-candidate")]
 impl OwnerRuntimeConfig {
+    /// Only the installed owner admission can select this read-only adjunct.
+    pub(crate) fn set_gui_s18_receiver_discovery(
+        &mut self,
+        worker: PinnedFile,
+        evidence: Vec<u8>,
+        evidence_digest: Id,
+    ) -> crate::Result<()> {
+        let worker = worker.worker().map_err(|_| crate::WalletError::Artifact)?;
+        self.gui_s18_receiver_discovery =
+            Some(crate::pndr_owner_services::GuiS18ReceiverDiscovery {
+                worker,
+                evidence: evidence.into(),
+                evidence_digest,
+            });
+        Ok(())
+    }
+
     pub(crate) fn is_gui_s09_swap_owner(&self) -> bool {
         self.owner_root.as_os_str()
             == Path::new(cec_core::pndr_swaps_s09_binding::GUI_S09_ROOT)
@@ -2576,6 +2596,17 @@ fn compose_after_genesis(
         None => services,
     };
     let services = services.with_enrolled_protection_assurance(assurance);
+    #[cfg(feature = "pndr-local-network-candidate")]
+    let services = if let Some(discovery) = &config.gui_s18_receiver_discovery {
+        services
+            .with_gui_s18_receiver_discovery(discovery)
+            .map_err(|error| {
+                startup_configuration_diagnostic("INSTALLED_RECEIVER_EVIDENCE", error);
+                Error::Configuration
+            })?
+    } else {
+        services
+    };
     let services = Arc::new(match supplemental_auditor {
         Some(auditor) => services
             .with_supplemental_archive_verifier(auditor)
