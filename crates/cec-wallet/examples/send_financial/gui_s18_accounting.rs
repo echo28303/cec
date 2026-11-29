@@ -1,6 +1,14 @@
-//! Independent signed public accounting for the two installed-wallet transfers.
+//! Independent signed public accounting and stopped installed-wallet evidence.
 use super::*;
 use cec_nam::operation::AdmissionPolicy;
+use cec_wallet::{
+    installed_setup::{INSTALLED_PASSWORD_SLOT, InstalledSetup},
+    native_setup::{BackupAdvice, CreatedWallet, Stage},
+    pndr_api::Command as ContactCommand,
+    runtime_client::OriginalDeliveryEvidence,
+    runtime_ipc::TypedRuntimeCommand,
+};
+use zeroize::Zeroizing;
 
 pub(super) fn audit(env: &SetupEnvironment<'_>, incoming_tx_hex: &str, outgoing_tx_hex: &str) {
     let started = Instant::now();
@@ -134,26 +142,11 @@ pub(super) fn audit(env: &SetupEnvironment<'_>, incoming_tx_hex: &str, outgoing_
     );
 }
 
-pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, request_sha256: &str) {
-    use cec_wallet::{
-        installed_setup::{INSTALLED_PASSWORD_SLOT, InstalledSetup},
-        native_setup::{BackupAdvice, Stage},
-        pndr_api::Command as ContactCommand,
-        runtime_client::OriginalDeliveryEvidence,
-        runtime_ipc::TypedRuntimeCommand,
-    };
-    use zeroize::Zeroizing;
-
-    let started = Instant::now();
-    let original_bytes: [u8; 16] = hex::decode(original).unwrap().try_into().unwrap();
-    assert_eq!(hex::encode(original_bytes), original);
-    assert_eq!(
-        hex::encode(cec_api::id(request_sha256).unwrap()),
-        request_sha256
-    );
-    let path = root().join("public-retained/installation.json");
-    let installation_digest = sha(&path);
-    let install = InstalledSetup::load(&path, installation_digest).unwrap();
+fn open_installed_audit_owner(
+    env: &SetupEnvironment<'_>,
+    install: &InstalledSetup,
+    installation_digest: Id,
+) -> (NativeSetup, CreatedWallet, CreateWallet) {
     assert!(install.supports_managed());
     let context = AccountContext::from_setup(env);
     assert!(AccountContext::from_setup(&install.environment()) == context);
@@ -179,7 +172,7 @@ pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, reques
         directory: source.join("account"),
         transport: TransportMode::Off,
     };
-    let mut created = setup
+    let created = setup
         .attach_created_wallet(
             opening,
             credential(),
@@ -198,6 +191,25 @@ pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, reques
     assert!(progress.initial_allocated && !progress.paused && !progress.pending_original);
     assert_eq!(progress.stage, Stage::Receiving);
     assert_eq!(progress.backup, BackupAdvice::Postponed);
+    assert!(created.wallet.runtime_is_finished());
+    (setup, created, request)
+}
+
+pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, request_sha256: &str) {
+    let started = Instant::now();
+    let original_bytes: [u8; 16] = hex::decode(original).unwrap().try_into().unwrap();
+    assert_eq!(hex::encode(original_bytes), original);
+    assert_eq!(
+        hex::encode(cec_api::id(request_sha256).unwrap()),
+        request_sha256
+    );
+    let path = root().join("public-retained/installation.json");
+    let installation_digest = sha(&path);
+    let install = InstalledSetup::load(&path, installation_digest).unwrap();
+    let (setup, mut created, request) =
+        open_installed_audit_owner(env, &install, installation_digest);
+    let (create_command, backend) = setup.created_route_ids().unwrap();
+    let progress = setup.progress().unwrap();
     setup
         .refresh_copies(&created.wallet, &created.session, &mut created.copies)
         .unwrap();
@@ -395,6 +407,106 @@ pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, reques
     verify_installed_tor_refusal(&install, &setup, &mut created);
     assert!(created.wallet.close().unwrap().is_none());
     save("s18-installed-accounting.json", &evidence);
+}
+
+pub(super) fn installed_predispatch_audit(
+    env: &SetupEnvironment<'_>,
+    original: &str,
+    request_sha256: &str,
+) {
+    use cec_wallet::{
+        pndr_api::Response as ContactResponse,
+        runtime_ipc::ResponseStatus,
+        s03_financial_fixture::S03GuardedIntentState,
+    };
+
+    let original_bytes: [u8; 16] = hex::decode(original).unwrap().try_into().unwrap();
+    assert_eq!(hex::encode(original_bytes), original);
+    let request_digest = cec_api::id(request_sha256).unwrap();
+    assert_eq!(hex::encode(request_digest), request_sha256);
+
+    let path = root().join("public-retained/installation.json");
+    let installation_digest = sha(&path);
+    let install = InstalledSetup::load(&path, installation_digest).unwrap();
+    let source = install.owner_directory();
+    for name in ["network-view-v1", "saved-copy-records-v1"] {
+        assert!(fs::symlink_metadata(source.join(name)).unwrap().is_file());
+        let candidate = source.join(format!("{name}-candidate"));
+        assert!(matches!(
+            fs::symlink_metadata(candidate), Err(err) if err.kind() == std::io::ErrorKind::NotFound
+        ));
+    }
+    let (_setup, created, request) = open_installed_audit_owner(env, &install, installation_digest);
+    assert!(created.recovered_draft.is_none());
+    let state = request.directory.join("runtime-client");
+    assert!(fs::symlink_metadata(state.join("context.json")).unwrap().is_file());
+    let client = Arc::new(
+        created
+            .wallet
+            .runtime_client(&created.session, &request.directory.join("actor.sock"), &state)
+            .unwrap(),
+    );
+    let route = created
+        .network
+        .open_original_with_client(
+            &created.wallet, &created.session, &created.account, &client, original,
+        )
+        .unwrap();
+    assert_eq!(route.local_request_id(), original);
+    assert_eq!(route.request_sha256_hex(), request_sha256);
+    let retained = route.load_original().unwrap();
+    assert!(matches!(retained.command(), TypedRuntimeCommand::ContactPayment {
+        operation: ContactCommand::Confirm { command_id, .. },
+    } if command_id == original));
+    assert_eq!(
+        route.delivery_evidence().unwrap(),
+        OriginalDeliveryEvidence::AttemptReceipt
+    );
+    let receipt = route.recorded_response_with_client(&client).unwrap().unwrap();
+    assert!(receipt.status == ResponseStatus::Accepted);
+    assert_eq!(receipt.command_id.as_deref(), Some(original));
+    let Some(ContactResponse::Operation { operation }) = receipt.contact_payment.as_ref() else {
+        panic!("expected the retained native acceptance for this exact original");
+    };
+    assert_eq!(operation.command_id.as_deref(), Some(original));
+    assert_eq!(
+        operation.original_request_sha256_hex.as_deref(),
+        Some(request_sha256)
+    );
+
+    let disposition = created
+        .wallet
+        .fixture_guarded_original_disposition(
+            &created.session,
+            Fixture::GuiS18,
+            Role::Recipient,
+            original_bytes,
+        )
+        .unwrap();
+    assert!(disposition.workflow_present);
+    let exact = disposition.installed_preproof.unwrap();
+    assert_eq!(exact.request_sha256, request_digest);
+    assert_eq!(exact.reserved_inputs, 1);
+    let native = disposition.retained.unwrap();
+    assert!(native.send_request_present && matches!(native.intent, S03GuardedIntentState::Prepared));
+    assert!(!native.proof_dispatched && !native.outbox_present && !native.receipt_present);
+    assert!(!native.potential_external_exposure);
+    assert_eq!(client.financial_dispatch_counts(), (0, 0));
+    let evidence = json!({
+        "schema": "cec-wallet-gui-s18-installed-predispatch-v1",
+        "installation_sha256": hex::encode(installation_digest),
+        "original": original,
+        "request_sha256": request_sha256,
+        "retained_reply_status": receipt.status,
+        "retained_public_height": disposition.retained_public_height,
+        "reserved_inputs": exact.reserved_inputs,
+        "native_disposition": native,
+        "auditor_financial_dispatch_counts": [0, 0],
+    });
+    drop(route);
+    drop(client);
+    assert!(created.wallet.close().unwrap().is_none());
+    save("s18-installed-predispatch-audit.json", &evidence);
 }
 
 fn verify_installed_tor_refusal(

@@ -298,6 +298,13 @@ pub struct S03GuardedOriginalDisposition {
     pub retained_public_height: u64,
     pub workflow_present: bool,
     pub retained: Option<S03GuardedNativeDisposition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_preproof: Option<GuiS18GuardedPreproof>,
+}
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct GuiS18GuardedPreproof {
+    pub request_sha256: Id,
+    pub reserved_inputs: usize,
 }
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct S03GuardedNativeDisposition {
@@ -1137,14 +1144,18 @@ impl NativeWallet {
             result.inspect_err(|error| eprintln!("S03 guarded read {stage}: {error:?}"))
         }
         let selected = self.selected(session)?;
-        require(
-            selected.directory()
-                == fixture
-                    .root()
-                    .join("custody")
-                    .join(role.name())
-                    .join("account"),
-        )?;
+        let installed_q = fixture == Fixture::GuiS18 && role == Role::Recipient;
+        let expected = if installed_q {
+            require(self.runtime_is_finished())?;
+            cec_core::pndr_dpos_s06_binding::financial_owner_root(fixture.root(), role.name())
+        } else {
+            fixture
+                .root()
+                .join("custody")
+                .join(role.name())
+                .join("account")
+        };
+        require(selected.directory() == expected)?;
         require(original != [0; 16])?;
         let _lease = selected.setup_lease()?;
         let mut store = checked("guarded open", selected.open_guarded_financial_store())?;
@@ -1159,6 +1170,7 @@ impl NativeWallet {
                 retained_public_height,
                 workflow_present: false,
                 retained: None,
+                installed_preproof: None,
             });
         };
         checked("operation identity", require(operation.command == original))?;
@@ -1191,6 +1203,38 @@ impl NativeWallet {
             Some(outbox) => store.receipt(&outbox.tx)?.is_some(),
             None => false,
         };
+        let installed_preproof = if installed_q
+            && matches!(intent, S03GuardedIntentState::Prepared)
+            && !proof_dispatched
+            && outbox.is_none()
+        {
+            require(
+                request.is_some()
+                    && matches!(
+                        operation.intent,
+                        crate::wallet_store::pndr_workflow_store::WorkflowIntent::Payment(_)
+                    ),
+            )?;
+            let prepared = store.intent_data(&native)?;
+            let locked: Vec<_> = store
+                .inspection_locks()?
+                .into_iter()
+                .filter_map(|(nullifier, lock)| (lock.original == native).then_some(nullifier))
+                .collect();
+            require(
+                locked.len() == prepared.inputs.len()
+                    && prepared.inputs.iter().all(|input| locked.contains(input)),
+            )?;
+            let request_sha256 = crate::native_session_operation_review::original_request_sha256(
+                &operation.fee_original()?,
+            )?;
+            Some(GuiS18GuardedPreproof {
+                request_sha256,
+                reserved_inputs: locked.len(),
+            })
+        } else {
+            None
+        };
         require(matches!(
             store.check_native_writable(),
             Err(WalletError::PersistenceUncertain)
@@ -1207,6 +1251,7 @@ impl NativeWallet {
                 potential_external_exposure: outbox.is_some(),
                 receipt_present,
             }),
+            installed_preproof,
         })
     }
     #[doc(hidden)]

@@ -578,7 +578,10 @@ fn main() {
         });
         assert_eq!(funded_seconds, kind.gui_payment_funded_seconds().unwrap());
         let uses_peer_password = !(kind == Fixture::GuiS18
-            && matches!(phase.get(1).map(String::as_str), Some("gui-s18-audit" | "gui-s18-installed-audit")));
+            && matches!(
+                phase.get(1).map(String::as_str),
+                Some("gui-s18-audit" | "gui-s18-installed-audit" | "gui-s18-installed-predispatch-audit")
+            ));
         if uses_peer_password {
             let path = root().join("password");
             if phase == ["--phase", "identity"] {

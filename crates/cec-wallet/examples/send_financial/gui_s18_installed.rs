@@ -55,6 +55,11 @@ pub(super) fn run(
         {
             accounting::installed_audit(env, original, digest);
         }
+        [flag, name, original, digest]
+            if flag == "--phase" && name == "gui-s18-installed-predispatch-audit" =>
+        {
+            accounting::installed_predispatch_audit(env, original, digest);
+        }
         _ => panic!("expected one selected S18 peer phase"),
     }
 }
