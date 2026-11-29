@@ -2451,7 +2451,7 @@ fn protect_wallet_with_custody(
             c.network,
             c.config,
             c.profile,
-            context.genesis,
+            env.genesis.ledger().genesis_hash(),
             Purpose::Delivery,
             2,
             1,
