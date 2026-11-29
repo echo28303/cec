@@ -9073,7 +9073,14 @@ impl CurrentHistorySourceV2 {
         } else if swaps_s04 {
             "cec-swaps-s04-local-network-authorization-v1"
         } else if s06 {
-            "cec-dpos-s06-local-network-authorization-v3"
+            use cec_core::pndr_dpos_s06_binding::{
+                GUI_S18_AUTHORIZATION_SCHEMA, GUI_S18_R1_BINDING_SCHEMA,
+            };
+            if permit["pndr_binding"]["schema_version"] == GUI_S18_R1_BINDING_SCHEMA {
+                GUI_S18_AUTHORIZATION_SCHEMA
+            } else {
+                "cec-dpos-s06-local-network-authorization-v3"
+            }
         } else if nam {
             "cec-nam-local-network-authorization-v1"
         } else if s12 {
