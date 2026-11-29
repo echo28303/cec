@@ -39,6 +39,9 @@ PIN_TAG = b"CEC-ISOLATED-MANAGED-HEADER-PIN\x01"
 TERM_TAG = b"CEC-ISOLATED-MANAGED-TERM-SUCCESSOR\x01"
 TERM_PIN_TAG = b"CEC-ISOLATED-MANAGED-SUCCESSOR-HEADER-PIN\x01"
 DISCOVERY_TAG = b"CEC-GUI-S18-RECEIVER-DISCOVERY\x01"
+INITIAL_DISCOVERY_TAG = b"CEC-GUI-S18-INITIAL-RECEIVER-DISCOVERY\x01"
+INITIAL_INSTALLATION_SCHEMA = "cec-isolated-linux-managed-installation-v2"
+INITIAL_RECEIVER_ONLY_SOURCE = "6a7c7f52bfdce442999429be433cf5d40cfeab68"
 REVIEW_STAGED = "cec-wallet-gui-s18-onward-review-staged-v1"
 APPROVAL_ENABLED = "cec-wallet-gui-s18-onward-approval-enabled-v1"
 S02_BUILD = "d9e155c6e6c0df5a689eef1f8dd0d537351fb1c2c8e9075abfb5f3accf0c5a99"
@@ -126,6 +129,28 @@ def build_roles(store, rows, directory, names, *, fixture=False):
     return found
 
 
+def retain_provider_role(store, selection, selected_sha256):
+    retained, build, old_store = select_build(selection, selected_sha256, retained=True)
+    role = build["provenance"]["frozen_roles"]["coordinator"]
+    expected = retained["workers"]["coordinator"]
+    original = retained["source"]["head"]
+    for path, value in role["inputs"].items():
+        prior = subprocess.check_output(["git", "show", f"{original}:{path}"], cwd=SOURCE)
+        need(hashlib.sha256(prior).hexdigest() == value, "S18_EXACT_HISTORIC_PROVIDER_COMPILER_INPUT")
+    changes = sorted(path for path, value in role["inputs"].items() if digest(SOURCE / path) != value)
+    reviewed_receiver_paths = [f"experiments/pndr-mailbox/src/bin/s17_coordinator/{name}"
+                               for name in ("delivery.rs", "mod.rs")]
+    need(old_store.root == store.root and expected == retained["workers"]["provider"]
+         and role["binary_sha256"] == expected["sha256_hex"]
+         and changes == reviewed_receiver_paths
+         and git("merge-base", INITIAL_RECEIVER_ONLY_SOURCE, "HEAD") == INITIAL_RECEIVER_ONLY_SOURCE
+         and not git("diff", "--name-only", INITIAL_RECEIVER_ONLY_SOURCE, "HEAD", "--", *changes),
+         "S18_RETAINED_DAEMON_WITH_ONLY_SCOPED_DISCOVERY_SOURCE_SUCCESSOR")
+    return {**role, "retained_daemon_source": retained["source"], "retained_build": retained["artifact_build"],
+            "retained_selection_sha256": selected_sha256, "discovery_only_source": INITIAL_RECEIVER_ONLY_SOURCE,
+            "discovery_only_inputs": changes}
+
+
 def seal(args):
     store = Store(CEC / ".local/artifact-store", create=False)
     _, previous = store.select(S02_BUILD)
@@ -149,12 +174,19 @@ def seal(args):
         "cec-node": "node", "cec-wallet": "wallet", "cec-lab": "generator",
         "pndr-archive-verifier": "verifier",
     })
-    helpers = {}
-    for program, role in (("s17-archive-owner", "archive"), ("s17-coordinator", "coordinator")):
-        helpers.update(build_roles(
-            store, args.helpers / (program + ".compiler.jsonl"), args.helpers, {program: role},
-        ))
+    helpers = build_roles(store, args.helpers / "s17-archive-owner.compiler.jsonl", args.helpers,
+                          {"s17-archive-owner": "archive"})
+    need(bool(args.retained_provider) == bool(args.retained_provider_sha256)
+         and (not args.retained_provider or args.initial_receiver), "S18_EXACT_RETAINED_PROVIDER_ROLE_REQUEST")
+    if args.retained_provider:
+        helpers["coordinator"] = retain_provider_role(store, args.retained_provider, args.retained_provider_sha256)
+    else:
+        helpers.update(build_roles(store, args.helpers / "s17-coordinator.compiler.jsonl", args.helpers,
+                                   {"s17-coordinator": "coordinator"}))
     helpers.update(build_roles(store, args.setup_receipt, args.setup, {"send_financial": "setup"}, fixture=True))
+    if args.initial_receiver:
+        helpers.update(build_roles(store, args.initial_receiver / "s17-coordinator.compiler.jsonl", args.initial_receiver,
+                                   {"s17-coordinator": "initial_receiver"}))
     all_roles = native | helpers
     def pin(role):
         sha = all_roles[role]["binary_sha256"]
@@ -186,6 +218,11 @@ def seal(args):
         "executable": pin("setup"), "wallet": pin("wallet"), "artifact_export": str(store.root),
         "artifact_build": build, "guard_candidate": str(GUARD),
     }
+    if args.initial_receiver:
+        receiver = pin("initial_receiver")
+        need(receiver["sha256_hex"] != workers["coordinator"]["sha256_hex"]
+             and not Path(receiver["path"]).stat().st_mode & 0o222, "S18_SEPARATE_IMMUTABLE_INITIAL_RECEIVER_WORKER")
+        selection.update(installation_schema=INITIAL_INSTALLATION_SCHEMA, initial_receiver_worker=receiver)
     write_json(args.output, selection)
     print(digest(args.output), flush=True)
 
@@ -277,7 +314,7 @@ def bootstrap_selection(history, selected, issuer):
             publish(ROOT / name, seconds)
     path = public / "installation.json"
     publish(path, {
-        "schema": "cec-isolated-linux-managed-installation-v1",
+        "schema": selected.get("installation_schema", "cec-isolated-linux-managed-installation-v1"),
         "bootstrap_permit_sha256": digest(public / "pndr-local-authorization.json"),
         "history_manifest_sha256": digest(manifest), "history_tip_hash": history.checkpoint_hash(10),
         "history_helper": selected["history_helper"], "admission_public_key": issuer.hex(),
@@ -397,7 +434,7 @@ def project_provider():
              "S18_EXACT_PROJECTED_SOCKET_INODE")
 
 
-def publish_admission(history, selected, path, issuer, origin, setup, confirmation):
+def publish_admission(history, selected, path, issuer, origin, setup, confirmation, *, tick):
     admit = ROOT / "admission"
     permit = read_json(NATIVE / "pndr-local-authorization.json")
     require_setup_context = b"".join(bytes.fromhex(permit[name]) for name in
@@ -436,6 +473,9 @@ def publish_admission(history, selected, path, issuer, origin, setup, confirmati
     message = HELD_TAG + setup[:96] + hashlib.sha256(retained).digest() + hashlib.sha256(runtime).digest()
     stable_publish(admit / "runtime.json", runtime)
     stable_publish(admit / "history-trust", retained)
+    if read_json(path)["schema"] == INITIAL_INSTALLATION_SCHEMA:
+        publish_initial_discovery(selected["initial_receiver_worker"], setup, issuer, message,
+                                  hashlib.sha256(runtime).digest(), confirmation.parent, tick)
     # Setup starts by looking for this last file. All its companion bytes
     # and scoped service mounts must already be visible by that point.
     signature = admit / "signature"
@@ -481,6 +521,32 @@ def header_pin(history, issuer, installation, successor=None):
     write_json(envelope,
                {"pin_b64": base64.b64encode(raw).decode(), "signature_hex": signature.hex()}, replace=True)
     write_json(ROOT / "peer-anchor.json", height, replace=True)
+
+
+def publish_initial_discovery(observer, setup, issuer, predecessor, runtime_pin, record, tick):
+    admit = ROOT / "admission"
+    executable = Path(observer["path"])
+    need(digest(executable) == observer["sha256_hex"] and not executable.stat().st_mode & 0o222,
+         "S18_EXACT_IMMUTABLE_INITIAL_DISCOVERY_EXECUTABLE")
+    source = ROOT / "q/receiver-endpoint-evidence-v1"
+    process = isolated_child([executable, "--project-gui-s18-receiver", source], "initial-receiver-projection", record=record)
+    try:
+        wait_join(process, "initial-receiver-projection", tick)
+    finally:
+        if process.poll() is None:
+            s13_setup.shut_down(process, executable)
+    evidence = owner_file(source, 131072)
+    need(evidence.startswith(b"PNDRW09EV1"), "S18_EXACT_INITIAL_READ_ONLY_RECEIVING_PROJECTION")
+    evidence_pin = hashlib.sha256(evidence).digest()
+    worker_pin = bytes.fromhex(observer["sha256_hex"])
+    selected_path = hashlib.sha256(observer["path"].encode()).digest()
+    message = (INITIAL_DISCOVERY_TAG + setup[:96] + hashlib.sha256(predecessor).digest()
+               + runtime_pin + evidence_pin + worker_pin + selected_path)
+    stable_publish(admit / "receiver-endpoint-evidence-initial-v1", evidence)
+    stable_publish(admit / "receiver-discovery-initial-v1.json", canonical({
+        "schema": "cec-gui-s18-receiver-discovery-initial-v1", "evidence_sha256": evidence_pin.hex(),
+        "worker": observer, "signature_hex": sign(issuer, message).hex(),
+    }))
 
 
 def publish_paid_continuation(retained, record, key, setup, tick):
@@ -1008,7 +1074,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
             })
         admitted = (record / "current-admission.json" if continuation in CONTINUATIONS[3:]
                     else ROOT / "installed-admission.json")
-        publish_admission(history, selected, installation, key, origin, setup, admitted)
+        publish_admission(history, selected, installation, key, origin, setup, admitted, tick=tick)
         if continuation in CONTINUATIONS[2:]:
             prior_admission = admitted if continuation == CONTINUATIONS[2] else None
             need(retained["original_q_admission_sha256"] == admission_snapshot(ROOT, ROOT, prior_admission),
@@ -1209,6 +1275,13 @@ def select_build(selection, expected, *, retained=False):
     need(build["provenance"]["source"] == selected["source"], "S18_BUILD_SOURCE")
     for row in (selected["executable"], selected["wallet"], selected["history_helper"], *selected["workers"].values()):
         need(str(store.verify(row["sha256_hex"])) == row["path"], "S18_EXACT_EXECUTABLE_PIN")
+    receiver = selected.get("initial_receiver_worker")
+    if receiver:
+        path = store.verify(receiver["sha256_hex"])
+        need(str(path) == receiver["path"] and not path.stat().st_mode & 0o222
+             and selected["installation_schema"] == INITIAL_INSTALLATION_SCHEMA
+             and build["provenance"]["frozen_roles"]["initial_receiver"]["binary_sha256"] == receiver["sha256_hex"],
+             "S18_EXACT_INITIAL_DISCOVERY_BUILD_PIN")
     return selected, build, store
 
 
@@ -1219,6 +1292,8 @@ def launch(args):
     need(root.is_absolute() and str(root) == str(root.resolve()) and root.parent == SOURCE / ".local"
          and re.fullmatch("gui-s18-r1-[a-z0-9-]+", root.name) and not os.path.lexists(root),
          "S18_FRESH_DISK_BACKING")
+    need((root.name == "gui-s18-r1-05") == (selected.get("installation_schema") == INITIAL_INSTALLATION_SCHEMA),
+         "S18_NEW_V2_INSTALLATION_HAS_DISTINCT_RUN05_CUSTODY")
     # tmpfs is required only for protected service inputs and original wallet.
     # Node databases and the artifact stage need the disk's emergency reserve.
     memory = Path("/dev/shm") / f"cec-{root.name}"
@@ -1896,6 +1971,9 @@ def launch_namespace(root, main, memory, selected, expected, *, record=None):
     for exact in [GUARD, RESOURCE, *sorted({Path(row["path"]) for row in
                   (selected["executable"], selected["wallet"], selected["history_helper"], *selected["workers"].values())})]:
         cmd += ["--ro-bind", str(exact), str(exact)]
+    if "initial_receiver_worker" in selected:
+        worker = selected["initial_receiver_worker"]["path"]
+        cmd += ["--ro-bind", worker, worker]
     if record is not None and record.name in CONTINUATIONS[2:]:
         selection = read_json(record / "selection.json")
         peer = selection["peer_executable"]["path"]
@@ -1979,6 +2057,13 @@ def plans(args):
     for field in (selected["history_helper"], *selected["workers"].values()):
         path = Path(field["path"])
         mounts[path.name] = item(path, path, "executable", sha=field["sha256_hex"])
+    if "initial_receiver_worker" in selected:
+        observer = selected["initial_receiver_worker"]
+        path = Path(observer["path"])
+        need(read_json(install)["schema"] == INITIAL_INSTALLATION_SCHEMA
+             and path.stat().st_mode & 0o100 and not path.stat().st_mode & 0o222
+             and digest(path) == observer["sha256_hex"], "S18_FRESH_IMMUTABLE_INITIAL_DISCOVERY_MOUNT")
+        mounts["receiver_discovery_worker"] = item(path, path, "executable", sha=observer["sha256_hex"])
     permit = read_json(main / "public-retained/pndr-local-authorization.json")
     for index, node in enumerate(permit["nodes"]):
         path = Path(node["engine_config_path"])
@@ -2144,6 +2229,9 @@ def main():
     seal_parser = commands.add_parser("seal")
     for flag in ("native", "native-receipt", "helpers", "setup", "setup-receipt", "output"):
         seal_parser.add_argument("--" + flag, type=Path, required=True)
+    seal_parser.add_argument("--initial-receiver", type=Path)
+    seal_parser.add_argument("--retained-provider", type=Path)
+    seal_parser.add_argument("--retained-provider-sha256")
     for name in ("launch", "inside"):
         group = commands.add_parser(name)
         group.add_argument("selection", type=Path)
