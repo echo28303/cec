@@ -669,7 +669,14 @@ fn open_guarded(
             let (replay, anchor) =
                 ClientTrust::verify_pin(profile, genesis, helper, engine, blocks, &pin, deadline)?;
             require_ancestor(&replay, anchor, ancestor)?;
-            ClientTrust::finish_bootstrap(profile, identity, replay, anchor, before, &mut monitored)
+            ClientTrust::finish_bootstrap(
+                profile,
+                identity.clone(),
+                replay,
+                anchor,
+                before,
+                &mut monitored,
+            )
         } else {
             ClientTrust::bootstrap_profile(
                 profile,
