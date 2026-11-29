@@ -267,17 +267,8 @@ pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, reques
     let signed: Value = load("s18-signed-accounting.json");
     let payment = &signed["payments"][1];
     assert_eq!(signed["payments"][0]["candidate"], incoming["candidate"]);
-    let admitted = install
-        .existing_protection(&created.wallet, &created.session)
-        .unwrap();
-    let audit_environment = SetupEnvironment {
-        genesis: admitted.environment.genesis,
-        history_blocks: env.history_blocks,
-        ..admitted.environment
-    };
-    let stored = created
-        .wallet
-        .fixture_guarded_gui_s02_accounting(&created.session, &audit_environment, original_bytes)
+    let stored = install
+        .fixture_guarded_installed_accounting(&created.wallet, &created.session, original_bytes)
         .unwrap();
     assert_eq!(stored.fees.original_request_sha256_hex, request_sha256);
     assert_eq!(stored.fees.approved_fee, quote.fee);

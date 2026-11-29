@@ -563,6 +563,28 @@ impl InstalledSetup {
         })
     }
 
+    /// Read a settled S18 original from its stopped protected store. The
+    /// signed admission binds the audit environment after the original action
+    /// term expires. This path cannot start the actor or open a service.
+    #[doc(hidden)]
+    pub fn fixture_guarded_installed_accounting(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        original: [u8; 16],
+    ) -> Result<crate::s03_financial_fixture::GuiS02Accounting> {
+        let live = self.managed.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        if !wallet.runtime_is_finished() {
+            return Err(WalletError::Busy);
+        }
+        let admission = self.owner_admission(self.selected(wallet, session)?)?;
+        let environment = SetupEnvironment {
+            history_blocks: &live.live_history,
+            ..self.environment_for(admission.genesis)
+        };
+        wallet.fixture_guarded_gui_s02_accounting(session, &environment, original)
+    }
+
     fn owner_admission(&self, selected: &SelectedOwner) -> Result<OwnerAdmission> {
         let evidence =
             self.authenticate_admission(selected.public_owner()?, digest(&selected.original()?.0))?;
