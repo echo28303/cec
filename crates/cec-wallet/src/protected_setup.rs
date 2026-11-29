@@ -1475,6 +1475,20 @@ impl ProtectedSetup {
         let data = self.load()?;
         Ok(data.copy_records_initialized && data.network_view_initialized.is_some())
     }
+    #[cfg(all(
+        test,
+        feature = "pndr-local-network-candidate",
+        feature = "local-fault-tests"
+    ))]
+    pub(crate) fn setup_audit_selected_password(
+        &self,
+        slot: [u8; 16],
+        replacement: Option<&[u8]>,
+    ) -> Result<vault::SelectedPasswordAudit> {
+        self.vault
+            .audit_selected_password(slot, replacement)
+            .map_err(vault_error)
+    }
     pub(crate) fn configuration_check(
         &self,
     ) -> Result<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> {

@@ -1613,6 +1613,37 @@ and its bundle metadata. Local completion and policy validity remain separate
 from service availability, endpoint evidence and writer rights. A completed
 cold opening reads its exact saved original without rerunning protection.
 
+### Local password replacement for an installed Derived wallet
+
+Use the attached `NativeSetup`, `NativeWallet` and current `Session` from
+the original installed Create. `check_created_password_change` qualifies the
+completed receiving-stage owner and the original `INSTALLED_PASSWORD_SLOT`.
+The trusted host authenticates CURRENT with `authenticate_created_password`,
+collects the new password and confirmation in native dialogs, and assigns a
+fresh native original ID. `preview_created_password_change` stages that exact
+slot replacement. Use `method_display` for native review and `cancel_method`
+on cancellation. After express consent, `change_created_password` checks that
+same installed owner and review and reauthenticates CURRENT through
+`NativeWallet::change_method` at admission.
+
+The vault verifies the candidate with the proposed password and selects it
+durably before the change returns success. The old wallet and setup sessions
+are retired. A fresh ordinary opening authenticates the newly selected CURRENT
+and verifies the same installed intent, original allocation and account. The
+setup anchor binds the retained intent and underlying original, so a legitimate
+change in configuration generation does not require a new setup or allocation.
+The vault replacement leaves original recovery and copy records in their
+existing scopes. Fresh receiving and copy observations continue to use their
+own verification rules. Independent backup packages retain their own passwords
+and verification cuts.
+
+For a lost successful reply, open the same installation normally with the new
+password. A pre-selection interrupted candidate guards normal opening. The
+trusted method continuation accepts only the retained exact mutation,
+predecessor generation and original proposed bytes after current credential
+verification. The installed desktop does not expose a raw continuation action.
+Neither opening nor replacement grants an owner runtime or financial approval.
+
 ## W06–W10 S11 network view and routing
 
 Use normal `wallet-accounts-candidate,pndr-local-network-candidate` features on

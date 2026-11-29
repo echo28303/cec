@@ -1440,6 +1440,17 @@ impl NativeWallet {
         preview: &MethodPreview,
         current: Credential<'_>,
     ) -> Result<()> {
+        self.change_method_current_with_admission(session, preview, current, || Ok(()))
+    }
+    /// The trusted host may check its presentation after fresh CURRENT
+    /// authentication and immediately before admitting the exact native action.
+    pub(crate) fn change_method_current_with_admission(
+        &mut self,
+        session: &Session,
+        preview: &MethodPreview,
+        current: Credential<'_>,
+        admit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         self.authority.check_session(session).map_err(refused)?;
         let stage = self
             .method
@@ -1451,6 +1462,7 @@ impl NativeWallet {
         if setup.generation() != stage.generation || setup.is_protected()? != self.protected {
             return Err(WalletError::JournalRollback);
         }
+        admit()?;
         let grant = self
             .authority
             .approve_sensitive_authenticated(session, &preview.approval)

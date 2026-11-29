@@ -41,6 +41,45 @@ fn retained_setup(setup: &NativeSetup, custody: &ProtectedSetup) -> Result<Recor
     previous.ok_or(WalletError::RecoveryGuarded)
 }
 
+fn method_audit(cut: &str, custody: &ProtectedSetup, password: &[u8]) -> Result<Option<Value>> {
+    let mode = match env::var("CEC_S14_AUDIT_METHOD") {
+        Ok(mode) => mode,
+        Err(env::VarError::NotPresent) if cut != "method" => return Ok(None),
+        Err(error) => return Err(refused(error)),
+    };
+    require(matches!(cut, "complete" | "method" | "cold"))?;
+    let replacement = match mode.as_str() {
+        "baseline" if cut == "complete" => false,
+        "replacement" => true,
+        _ => return Err(WalletError::Request),
+    };
+    let selected = custody.setup_audit_selected_password(SLOT, replacement.then_some(password))?;
+    if replacement {
+        let base: u64 = env::var("CEC_S14_AUDIT_REPLACEMENT_BASE")
+            .map_err(refused)?
+            .parse()
+            .map_err(refused)?;
+        require(
+            selected.base_generation == base
+                && Some(selected.generation) == base.checked_add(1)
+                && selected.mutation_id != [0; 32],
+        )?;
+        match env::var("CEC_S14_AUDIT_REPLACEMENT_ID") {
+            Ok(id) => require(hex::encode(selected.mutation_id) == id)?,
+            Err(env::VarError::NotPresent) => (),
+            Err(error) => return Err(refused(error)),
+        }
+    }
+    Ok(Some(json!({
+        "generation": selected.generation,
+        "base_generation": selected.base_generation,
+        "mutation_id": hex::encode(selected.mutation_id),
+        "password_slot": hex::encode(selected.password_slot),
+        "slot_count": selected.slot_count,
+        "current_sha256": hex::encode(selected.current_sha256),
+    })))
+}
+
 fn audit() -> Result<()> {
     let selected_sha = env::var("CEC_S13_AUDIT_INSTALLATION_SHA256").map_err(refused)?;
     let selected_sha: Id = hex::decode(selected_sha)
@@ -81,7 +120,7 @@ fn audit() -> Result<()> {
     }
     require(matches!(
         cut.as_str(),
-        "root" | "allocated" | "enrolled" | "complete" | "cold"
+        "root" | "allocated" | "enrolled" | "complete" | "method" | "cold"
     ))?;
     let mut password = Zeroizing::new(Vec::new());
     std::io::stdin()
@@ -100,6 +139,7 @@ fn audit() -> Result<()> {
     let vault = setup.intent.vault;
     let custody = ProtectedSetup::open(destination, vault, current())?;
     let owner = setup.public_owner(&custody)?;
+    let method_security = method_audit(&cut, &custody, &password)?;
     let anchor = custody.onboarding_anchor()?;
     let original = setup.intent.digest()?;
     let record = if anchor == Some(original) {
@@ -136,6 +176,11 @@ fn audit() -> Result<()> {
         return files::publish_new(&output, &encode(&result)?);
     }
     let record = record.ok_or(WalletError::RecoveryGuarded)?;
+    let has_method_audit = method_security.is_some();
+    if let Some(method_security) = method_security {
+        result["method_security"] = method_security;
+        result["setup_record_sha256"] = json!(hex::encode(hash(&encode(&record)?)));
+    }
     let [(account, receipt)] = census.accounts.as_slice() else {
         return Err(WalletError::RecoveryGuarded);
     };
@@ -197,6 +242,9 @@ fn audit() -> Result<()> {
     )?;
     setup.record = Some(record);
     setup.check_context(&request, &env, owner)?;
+    if cut == "method" {
+        return files::publish_new(&output, &encode(&result)?);
+    }
     let route = AccountRoute::authenticate(&custody, &binding)?;
     drop(custody);
     let (mut wallet, session) =
@@ -227,6 +275,10 @@ fn audit() -> Result<()> {
     network.attach_native(&wallet, &session)?;
     let selected = wallet.selected(&session)?;
     installation.existing_protection(&wallet, &session)?;
+    if has_method_audit {
+        result["enrolled_identity_sha256"] = json!(hex::encode(hash(&selected.original()?.0)));
+        result["saved_recovery_binding"] = json!(hex::encode(selected.saved_recovery_binding()?));
+    }
     let details = wallet.acquire_receiving(&session, &network, &route)?;
     let clipboard = files::read(
         &path("CEC_S13_AUDIT_CLIPBOARD")?,

@@ -35,6 +35,9 @@ const MAX_PUBLIC: usize = 262_144;
 const ADMISSION_TAG: &[u8] = b"CEC-ISOLATED-SETUP-ADMISSION\x01";
 const SCHEMA: &str = "cec-isolated-linux-setup-installation-v1";
 
+/// The native password slot selected by the ordinary Linux installation.
+pub const INSTALLED_PASSWORD_SLOT: [u8; 16] = *b"CECGUI-S13-PASS!";
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Selection {

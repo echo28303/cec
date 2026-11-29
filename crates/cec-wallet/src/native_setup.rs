@@ -17,6 +17,12 @@ use crate::wallet_recovery_package::{
     portable::{MethodMaterial, random_package_id},
 };
 use crate::{Result, WalletError, pndr_owner_setup as setup};
+#[cfg(feature = "pndr-local-network-candidate")]
+use crate::{
+    installed_setup::INSTALLED_PASSWORD_SLOT,
+    native_session::{LocalProtection, MethodKind, MethodPreview},
+    protected_setup::MethodChange,
+};
 use cec_core::Id;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -50,6 +56,13 @@ fn refused<T>(_: T) -> WalletError {
 }
 fn hash(bytes: &[u8]) -> Id {
     Sha256::digest(bytes).into()
+}
+#[cfg(feature = "pndr-local-network-candidate")]
+fn installed_password(password: &[u8]) -> Credential<'_> {
+    Credential::Password {
+        slot: INSTALLED_PASSWORD_SLOT,
+        password,
+    }
 }
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let raw = serde_json::to_vec(value).map_err(refused)?;
@@ -1153,6 +1166,115 @@ impl NativeSetup {
         })
     }
 
+    /// Check the live installed Derived owner eligible for its existing local
+    /// password slot to be replaced. These checks do not start an owner runtime.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn check_created_password_change(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+    ) -> Result<()> {
+        self.advancing()?;
+        let record = self.record.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        require(
+            self.intent.purpose == Purpose::Create
+                && self.intent.installation.is_some()
+                && self.intent.protection
+                    == ProtectionChoice::Password {
+                        slot: INSTALLED_PASSWORD_SLOT,
+                    }
+                && self.intent.context == record.context
+                && record.stage == Stage::Receiving
+                && record.allocation.is_some()
+                && !record.pending
+                && wallet.directory == self.intent.destination
+                && wallet.vault_id == self.intent.vault
+                && wallet.interaction_status().protection == LocalProtection::Protected
+                && wallet.runtime_is_finished()
+                && matches!(&self.access, Some(Access::Native(authority, _))
+                    if Arc::ptr_eq(authority, &wallet.authority)),
+        )?;
+        let selected = wallet.selected(session)?;
+        require(
+            selected.directory() == self.intent.destination.join("account")
+                && record.owner == Some(selected.public_owner()?),
+        )
+    }
+
+    /// Authenticate the original CURRENT before prompting for a new password.
+    /// Admission still verifies CURRENT again at the actual method change.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn authenticate_created_password(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        current: &[u8],
+    ) -> Result<()> {
+        self.check_created_password_change(wallet, session)?;
+        let custody = ProtectedSetup::open(
+            &self.intent.destination,
+            self.intent.vault,
+            installed_password(current),
+        )?;
+        if custody.generation() != wallet.configuration_generation {
+            return Err(WalletError::JournalRollback);
+        }
+        require(custody.onboarding_anchor()? == Some(self.intent.digest()?))?;
+        self.active()
+    }
+
+    /// Stage one exact replacement of the existing installed password slot. The
+    /// mutation ID and both passwords stay with the trusted native caller.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn preview_created_password_change(
+        &self,
+        wallet: &mut NativeWallet,
+        session: &Session,
+        mutation: Id,
+        password: &[u8],
+    ) -> Result<MethodPreview> {
+        self.check_created_password_change(wallet, session)?;
+        require(mutation != [0; 32])?;
+        wallet.preview_method(
+            session,
+            mutation,
+            MethodChange::ReplacePassword {
+                slot: INSTALLED_PASSWORD_SLOT,
+                password,
+            },
+        )
+    }
+
+    /// Select only the exact installed-password review after the native caller's
+    /// deliberate consent. The selected replacement retires this setup scope.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn change_created_password(
+        &self,
+        wallet: &mut NativeWallet,
+        session: &Session,
+        preview: &MethodPreview,
+        current: &[u8],
+        admit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.check_created_password_change(wallet, session)?;
+        let description = wallet.method_display(session, preview)?;
+        require(
+            description.kind == MethodKind::ReplacePassword
+                && description.slot == Some(INSTALLED_PASSWORD_SLOT),
+        )?;
+        wallet.change_method_current_with_admission(
+            session,
+            preview,
+            installed_password(current),
+            || {
+                self.life.check()?;
+                admit()
+            },
+        )?;
+        self.life.lock();
+        Ok(())
+    }
+
     /// Acquire actual original receiving policy into the standard guarded
     /// native view. A completed kit, current signature and exact account are
     /// required before persisting the setup's receiving stage.
@@ -1901,6 +2023,176 @@ mod tests {
         assert!(setup.begin_created_wallet_opening().is_err());
         drop(custody);
         drop(setup);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn installed_password_interruption_preserves_exact_setup_and_fixed_slot() {
+        let root = directory();
+        let locator = root.join("setup");
+        let destination = root.join("custody");
+        let context = AccountContext {
+            network: [11; 32],
+            configuration: [12; 32],
+            profile: [13; 32],
+            genesis: [14; 32],
+        };
+        let installation = [16; 32];
+        let mut setup = NativeSetup::begin_password_create(
+            &locator,
+            &destination,
+            "Wallet",
+            INSTALLED_PASSWORD_SLOT,
+            context,
+            installation,
+        )
+        .unwrap();
+        let vault = setup.intent.vault;
+        let old = b"initial";
+        let replacement = b"replacement";
+        let mut custody = setup
+            .create_root(
+                Protection::Password {
+                    slot: INSTALLED_PASSWORD_SLOT,
+                    password: old,
+                },
+                installed_password(old),
+            )
+            .unwrap();
+        let allocation = setup
+            .allocate_initial(&mut custody, installed_password(old))
+            .unwrap();
+        let setup_record = setup.state().unwrap();
+        let anchor = custody.onboarding_anchor().unwrap();
+        let recovery_scope = custody.recovery_scope().unwrap();
+        let owner = setup.public_owner(&custody).unwrap();
+        let generation = custody.generation();
+        drop(custody);
+
+        let change = |password| MethodChange::ReplacePassword {
+            slot: INSTALLED_PASSWORD_SLOT,
+            password,
+        };
+        let resume = |mutation, current, new| {
+            NativeWallet::begin_open(&destination, vault)
+                .unwrap()
+                .resume_interrupted_method(
+                    mutation,
+                    generation,
+                    installed_password(current),
+                    change(new),
+                )
+        };
+        let mutation = [17; 32];
+        let current = destination.join("vault-v1/CURRENT");
+        let candidate = destination.join("vault-v1/CANDIDATE");
+        let original = fs::read(&current).unwrap();
+        assert!(resume(mutation, old, replacement).is_err());
+        assert!(!candidate.exists());
+        assert!(fs::read(&current).unwrap() == original);
+
+        let (mut wallet, session) = NativeWallet::begin_open(&destination, vault)
+            .unwrap()
+            .open_methods(installed_password(old))
+            .unwrap();
+        assert!(
+            setup
+                .check_created_password_change(&wallet, &session)
+                .is_err()
+        );
+        let (mut foreign, foreign_session) = NativeWallet::begin_open(&destination, vault)
+            .unwrap()
+            .open_methods(installed_password(old))
+            .unwrap();
+        let foreign_review = foreign
+            .preview_method(&foreign_session, [18; 32], change(replacement))
+            .unwrap();
+        let review = wallet
+            .preview_method(&session, mutation, change(replacement))
+            .unwrap();
+        assert!(
+            wallet
+                .change_method(&session, &foreign_review, installed_password(old))
+                .is_err()
+        );
+        assert!(
+            wallet
+                .change_method(&foreign_session, &review, installed_password(old))
+                .is_err()
+        );
+        assert!(matches!(
+            wallet.change_method(&session, &review, installed_password(b"wrong")),
+            Err(WalletError::Encryption)
+        ));
+        assert!(!candidate.exists());
+        assert!(fs::read(&current).unwrap() == original);
+        foreign.close().unwrap();
+
+        crate::local_vault::fail_next_selection();
+        assert!(
+            wallet
+                .change_method(&session, &review, installed_password(old))
+                .is_err()
+        );
+        assert!(!wallet.interaction_status().active);
+        wallet.close().unwrap();
+        drop(setup);
+        let pending = fs::read(&candidate).unwrap();
+        assert!(fs::read(&current).unwrap() == original);
+
+        let select = || {
+            NativeSetup::open_password_create(
+                &locator,
+                &destination,
+                INSTALLED_PASSWORD_SLOT,
+                context,
+                installation,
+            )
+            .unwrap()
+        };
+        assert!(select().open_created_root(installed_password(old)).is_err());
+        assert!(
+            select()
+                .open_created_root(installed_password(replacement))
+                .is_err()
+        );
+        assert!(resume([19; 32], old, replacement).is_err());
+        assert!(resume(mutation, old, b"different replacement").is_err());
+        assert!(resume(mutation, replacement, replacement).is_err());
+        assert!(fs::read(&candidate).unwrap() == pending);
+        fs::write(&candidate, b"damaged candidate").unwrap();
+        assert!(resume(mutation, old, replacement).is_err());
+        assert!(fs::read(&current).unwrap() == original);
+        fs::write(&candidate, &pending).unwrap();
+
+        resume(mutation, old, replacement)
+            .unwrap()
+            .0
+            .close()
+            .unwrap();
+        assert!(!candidate.exists());
+        assert!(fs::read(&current).unwrap() == pending);
+        assert!(select().open_created_root(installed_password(old)).is_err());
+        let mut reopened = select();
+        let mut custody = reopened
+            .open_created_root(installed_password(replacement))
+            .unwrap();
+        assert_eq!(custody.generation(), generation + 1);
+        assert!(custody.onboarding_anchor().unwrap() == anchor);
+        assert!(custody.recovery_scope().unwrap() == recovery_scope);
+        assert!(reopened.state().unwrap() == setup_record);
+        assert!(reopened.public_owner(&custody).unwrap() == owner);
+        assert!(
+            reopened
+                .allocate_initial(&mut custody, installed_password(replacement))
+                .unwrap()
+                == allocation
+        );
+        drop(custody);
+        drop(reopened);
+        assert!(resume(mutation, old, replacement).is_err());
+        assert!(fs::read(&current).unwrap() == pending);
         fs::remove_dir_all(root).unwrap();
     }
 

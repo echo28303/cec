@@ -275,6 +275,21 @@ pub(crate) struct Vault {
     payload: Bytes,
 }
 
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests"
+))]
+pub(crate) struct SelectedPasswordAudit {
+    pub(crate) generation: u64,
+    pub(crate) base_generation: u64,
+    pub(crate) mutation_id: [u8; 32],
+    pub(crate) password_slot: [u8; 16],
+    pub(crate) slot_count: usize,
+    pub(crate) current_sha256: [u8; 32],
+}
+
 fn random<const N: usize>() -> Result<[u8; N]> {
     let mut bytes = [0; N];
     OsRng.try_fill_bytes(&mut bytes).map_err(|_| Error::Io)?;
@@ -2052,6 +2067,41 @@ impl Vault {
             })
             .collect())
     }
+    #[cfg(all(
+        test,
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate",
+        feature = "local-fault-tests"
+    ))]
+    pub(crate) fn audit_selected_password(
+        &self,
+        slot: [u8; 16],
+        replacement: Option<&[u8]>,
+    ) -> Result<SelectedPasswordAudit> {
+        if !self.is_protected()? {
+            return Err(Error::Authentication);
+        }
+        let method_inventory = self.method_inventory()?;
+        if method_inventory.as_slice() != [(slot, 1)] {
+            return Err(Error::Authentication);
+        }
+        if let Some(password) = replacement {
+            verify_request(
+                &self.envelope,
+                &self.dek,
+                &Change::ReplacePassword { slot, password },
+            )?;
+        }
+        Ok(SelectedPasswordAudit {
+            generation: self.envelope.generation,
+            base_generation: self.envelope.base,
+            mutation_id: self.envelope.mutation,
+            password_slot: slot,
+            slot_count: method_inventory.len(),
+            current_sha256: self.selected_hash,
+        })
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         self.envelope.generation
     }
