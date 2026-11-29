@@ -847,21 +847,26 @@ impl InstalledSetup {
         wallet
             .provision_chain_trust(session, admission.genesis, &pin, trust_deadline)
             .map_err(|_| WalletError::History)?;
-        check(wallet)?;
-        match fs::symlink_metadata(&state) {
-            Ok(_) => crate::secret_store::private_dir(&state)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                crate::secret_store::create_private_dir(&state)?;
+        // Once trust is installed, this session has consumed its Start
+        // provisioning. Retire it on any later failure so normal reopen can
+        // authenticate the same custody and its durable guard again.
+        let started = (|| {
+            check(wallet)?;
+            match fs::symlink_metadata(&state) {
+                Ok(_) => crate::secret_store::private_dir(&state)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    crate::secret_store::create_private_dir(&state)?;
+                }
+                Err(_) => return Err(WalletError::Io),
             }
-            Err(_) => return Err(WalletError::Io),
-        }
-        wallet.start(session, config, deadline)?;
-        let client = match check(wallet).and_then(|()| {
+            wallet.start(session, config, deadline)?;
+            check(wallet)?;
             let client = wallet.runtime_client(session, &socket, &state)?;
             wallet.admit_installed_managed_client(session, &client)?;
             check(wallet)?;
             Ok(client)
-        }) {
+        })();
+        let client = match started {
             Ok(client) => client,
             Err(error) => {
                 wallet.lock()?;
