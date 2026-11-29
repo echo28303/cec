@@ -377,12 +377,14 @@ impl NativeWallet {
                 .map_err(refused)?;
         }
         let attempted = Instant::now();
+        // Failure to authenticate this explicit request grants no publication,
+        // including publication of earlier facts retained by the same session.
+        let custody = self.exchange_custody(session, &current)?;
         let mut originals = Vec::new();
         let mut complete = true;
         let mut limited = false;
         let mut failed = false;
         let acquisition = (|| -> Result<()> {
-            let custody = self.exchange_custody(session, &current)?;
             let installation = custody.import_destination()?;
             let records = self.exchange_records(&custody)?;
             records.limit_reads(KNOWN_ACCESS_BYTE_LIMIT as usize);

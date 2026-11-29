@@ -1482,10 +1482,12 @@ caller is [native_known_access](../../crates/cec-wallet/tests/native_known_acces
 1. Under an authenticated `Session`, call `acquire_known_access` with CURRENT,
    pinned `ExchangeCheckers` and optionally the prior opaque observation from
    this same session. This is the explicit bounded filesystem/KDF/offline-helper
-   boundary. Existing owning crypto validators may use temporary private validation
-   scratch; no retained wallet/exchange state is changed. It performs no import,
-   reconciliation, resend, Catalog inventory,
-   cleanup, provider request or financial work.
+   boundary. A failed credential check refuses the request before reading
+   records or returning any prior facts. Existing owning crypto validators
+   may use temporary private validation scratch. The read leaves retained
+   wallet and exchange state unchanged and performs no import,
+   reconciliation, resend, Catalog inventory, cleanup, provider request or
+   financial work.
 2. Call `authorize_known_access_publication` immediately before publishing the
    acquired/cached frontend facts. This explicitly samples CURRENT and lifecycle.
    A stale CURRENT refuses and invalidates cached publication. Hosts must notify
