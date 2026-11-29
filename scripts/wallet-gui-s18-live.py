@@ -55,7 +55,8 @@ PROJECTION = Path("/tmp/s18-socket-projection")
 PAID_CONTINUATION = "continuation-05"
 PAID_RESTART = "continuation-06"
 PAID_FRESH_RESTART = "continuation-07"
-PAID_RESTARTS = (PAID_RESTART, PAID_FRESH_RESTART)
+PAID_REVIEW_RESTART = "continuation-08"
+PAID_RESTARTS = (PAID_RESTART, PAID_FRESH_RESTART, PAID_REVIEW_RESTART)
 PAID_RUNS = (PAID_CONTINUATION, *PAID_RESTARTS)
 CONTINUATIONS = ("continuation-01", "continuation-02", "continuation-03", "continuation-04", *PAID_RUNS)
 ADMISSION_FILES = ("history-trust", "runtime.json", "live-authorization.json", "signature")
@@ -1662,7 +1663,9 @@ def resume_paid(args):
 def paid_restart_inputs(args, main, memory, previous, warm):
     retired_namespace(previous / "namespace.json")
     stale_retry = args.after_stale_cut
-    desktop_previous = main / PAID_CONTINUATION
+    review_retry = args.after_paused_review
+    peer_previous = main / PAID_CONTINUATION
+    desktop_previous = previous if review_retry else peer_previous
     retired_namespace(desktop_previous / "namespace.json")
     stop_path = previous / "native-stop.log"
     stopped = read_json(stop_path)
@@ -1689,10 +1692,25 @@ def paid_restart_inputs(args, main, memory, previous, warm):
     receipt = read_json(warm)
     cleanup = read_json(warm.parent / "cleanup.json")
     billing = receipt["checks"]
-    need(receipt["lane"] == "s18-warm" and receipt["result"] == "FAIL" and receipt["native_refusal"] == "stale"
+    if review_retry:
+        incoming = billing["incoming"]
+        warm_import = billing["incoming_acquisitions"]
+        need(receipt["failure_type"] == "AssertionError" and receipt.get("native_refusal") is None
+             and {"managed_start", "historical_funding_policy", "incoming", "recipient_first_use", "owner_resources_joined"} <= billing.keys()
+             and not {"onward_review_staged", "onward_approval_enabled", "approval_intent", "held_approval", "submitted_original"} & billing.keys()
+             and incoming["row"]["transaction_id"] == term["settled_candidate"]
+             and int(incoming["row"]["height"]) == term["settled_height"]
+             and incoming["row"]["status"] == "available_at_cut" and incoming["total_available_atoms"] == 50
+             and warm_import[-1]["state"] == "current" and not billing["historical_funding_policy"]["funding_copy_issued"]
+             and billing["owner_resources_joined"] == {"actor_socket_absent": True, "writer_lock_released": True},
+             "S18_EXACT_PRIOR_INSTALLED_ACQUISITION_AND_NO_ONWARD_APPROVAL")
+    else:
+        need(receipt["native_refusal"] == "stale"
+             and not {"held_approval", "incoming_acquisitions", "review", "settlement"} & billing.keys(),
+             "S18_PRIOR_PAID_DESKTOP_START_REFUSED")
+    need(receipt["lane"] == "s18-warm" and receipt["result"] == "FAIL"
          and len(receipt["processes"]) == len(receipt["closed"]) == 2
          and not cleanup["forced"] and cleanup["relay_socket_removed"]
-         and not {"held_approval", "incoming_acquisitions", "review", "settlement"} & billing.keys()
          and receipt["bindings"]["selection_sha256"] == digest(install) == selection["installation_sha256"]
          and receipt["bindings"]["namespace_sha256"] == digest(desktop_previous / "namespace.json")
          and receipt["bindings"]["renewal"]["ready_sha256"] == digest(desktop_ready)
@@ -1708,19 +1726,33 @@ def paid_restart_inputs(args, main, memory, previous, warm):
              "S18_PRIOR_PAID_DESKTOP_PROCESS_JOINED")
     installed = memory / "desktop/source/account"
     exchange = main / "exchange"
-    renew_join = desktop_previous / "peer-renewal-result.json"
+    renew_join = peer_previous / "peer-renewal-result.json"
     renewed = read_json(renew_join)
     funded = read_json(exchange / "funded.json")
     original_files = {name: digest(main / name) for name in (
         "exchange/receiving-share.bin", "exchange/funded.json", "peer-receiving.json",
         "peer-receiving-successor.json", "peer-incoming-settlement.json", "peer-incoming-original.json")}
     exchange_names = {"receiving-share.bin", "funded.json"}
-    if stale_retry:
+    if stale_retry or review_retry:
         refusal = previous / "controller.log"
-        need(refusal.read_text().splitlines()[-1].endswith("S18_FRESH_SIGNED_PAUSE_CUT")
-             and not any(os.path.lexists(path) for path in (previous / "approval-pause.json", previous / "launch-create.json",
-                                                            warm.parent.parent / "desktop-warm-08-renewed")),
-             "S18_EXACT_STALE_MIRROR_REFUSAL_BEFORE_DESKTOP")
+        if review_retry:
+            pause_path = previous / "approval-pause.json"
+            pause = read_json(pause_path)
+            native_tail = [row for row in rows[len(previous_rows):] if row["kind"] == "engine"]
+            need(refusal.read_text().splitlines()[-1].endswith("S18_PAUSED_EXACT_REVIEW_AUTHORITY")
+                 and int(time.time()) >= pause["ownership_observation_until"]
+                 and pause["status"] == "NATIVE_PAUSED" and pause["history_preserved"]
+                 and pause["signed_through"] == 244 and pause["completed_handovers"] == 48
+                 and len(native_tail) == 4 and all(row["native_signing_state_after_stop"]["height"] == pause["signed_through"]
+                                                   for row in native_tail)
+                 and not any(os.path.lexists(path) for path in (previous / "approval-resume", previous / "approval-enabled-readback.json",
+                                                                warm.parent / "onward-review-staged.json")),
+                 "S18_ORIGINAL_PAUSE_EXPIRED_WITHOUT_APPROVAL_AND_EXACT_NATIVE_TAIL")
+        else:
+            need(refusal.read_text().splitlines()[-1].endswith("S18_FRESH_SIGNED_PAUSE_CUT")
+                 and not any(os.path.lexists(path) for path in (previous / "approval-pause.json", previous / "launch-create.json",
+                                                                warm.parent.parent / "desktop-warm-08-renewed")),
+                 "S18_EXACT_STALE_MIRROR_REFUSAL_BEFORE_DESKTOP")
     else:
         exchange_names.add("stop")
         need(owner_file(exchange / "stop", 5) == b"join\n", "S18_EXACT_PRIOR_PAID_PAUSE_REQUEST")
@@ -1728,8 +1760,8 @@ def paid_restart_inputs(args, main, memory, previous, warm):
          and not any(os.path.lexists(path) for path in (installed / "actor.sock", memory / "desktop/desktop.sock",
                                                        main / "custody/p/account/actor.sock"))
          and all(not path.is_socket() for path in memory.rglob("*"))
-         and renewed == {"result": "PASS", "exit": 0, "approval_sha256": digest(desktop_previous / "peer-renewal-approved.json"),
-                       "owner_log_sha256": digest(desktop_previous / "peer-renew-peer.log"),
+         and renewed == {"result": "PASS", "exit": 0, "approval_sha256": digest(peer_previous / "peer-renewal-approved.json"),
+                       "owner_log_sha256": digest(peer_previous / "peer-renew-peer.log"),
                        "package_sha256": original_files["peer-receiving-successor.json"]}
          and funded["candidate"] == term["settled_candidate"] and funded["height"] == term["settled_height"]
          and funded["audit_sha256"] == term["funding_audit_sha256"]
@@ -1737,7 +1769,10 @@ def paid_restart_inputs(args, main, memory, previous, warm):
          and funded["peer_receiving"]["proposal_sha256"] == ready["term_proposal_sha256"]
          and original_files["exchange/receiving-share.bin"] == term["funding_recipient_package_sha256"],
          "S18_PAID_RESTART_SAME_FUNDING_AND_JOINED_PEER_POLICY")
-    report = previous / ("independent-stale-pause-cut-v1.log" if stale_retry else "independent-pause-h238-h239-v1.log")
+    if review_retry:
+        report = previous / "independent-expired-reviewed-cut-v1.log"
+    else:
+        report = previous / ("independent-stale-pause-cut-v1.log" if stale_retry else "independent-pause-h238-h239-v1.log")
     replay = read_json(report)
     cut = replay["signed_state_checkpoint"]
     latest = max(int(path.stem.split("-")[1]) for path in (main / "history").glob("commit-*.json"))
@@ -1752,7 +1787,7 @@ def paid_restart_inputs(args, main, memory, previous, warm):
          and replay["monetary_records"][0]["fee"] == term["settled_fee"], "S18_PAID_RESTART_NATIVE_SIGNED_STOPPED_CUT")
     handovers = {int(path.stem.split("-")[-1]): read_json(path)
                  for path in (main / "results").glob("handover-[0-9]*.json")}
-    expected_last_handover, expected_mirror = (48, 241) if stale_retry else (47, 239)
+    expected_last_handover, expected_mirror = (48, 244) if review_retry else ((48, 241) if stale_retry else (47, 239))
     need(set(handovers) == set(range(1, expected_last_handover + 1)) and latest == expected_mirror
          and all(row["target_epoch"] == epoch and row["target_members"] == 4
                  and row["pinned_release_success"] is True and row["current_ready"] is True
@@ -1763,8 +1798,10 @@ def paid_restart_inputs(args, main, memory, previous, warm):
         "prior_warm_sha256": args.warm_sha256, "prior_signed_height": latest, "prior_signed_hash": anchor,
         "prior_signed_replay_sha256": digest(report),
         **({"prior_restart_namespace_sha256": digest(previous / "namespace.json"),
-            "prior_restart_refusal_sha256": digest(refusal), "prior_stop_request_sha256": None} if stale_retry
+            "prior_restart_refusal_sha256": digest(refusal), "prior_stop_request_sha256": None} if stale_retry or review_retry
            else {"prior_stop_request_sha256": digest(exchange / "stop")}),
+        **({"prior_review_pause_sha256": digest(pause_path), "prior_warm_cleanup_sha256": digest(warm.parent / "cleanup.json"),
+            "prior_q_incoming_sha256": hashlib.sha256(canonical(incoming)).hexdigest()} if review_retry else {}),
         "prior_completed_handovers": len(handovers), "paid_ready": ready,
         "original_funding_files_sha256": original_files, "original_peer_renewal_sha256": digest(renew_join),
     }, processes
@@ -1776,11 +1813,16 @@ def restart_paid(args):
     maps = read_json(root / "backing.json")
     main, memory = Path(maps["main"]), Path(maps["memory"])
     need(main == root / "main" and memory == Path("/dev/shm/cec-gui-s18-r1-04"), "S18_CONTINUATION_BACKINGS")
-    previous, record = ((main / PAID_RESTART, main / PAID_FRESH_RESTART) if args.after_stale_cut
-                        else (main / PAID_CONTINUATION, main / PAID_RESTART))
+    if args.after_paused_review:
+        previous, record = main / PAID_FRESH_RESTART, main / PAID_REVIEW_RESTART
+        warm_name = "desktop-warm-09-renewed"
+    else:
+        previous, record = ((main / PAID_RESTART, main / PAID_FRESH_RESTART) if args.after_stale_cut
+                            else (main / PAID_CONTINUATION, main / PAID_RESTART))
+        warm_name = "desktop-warm-07-renewed"
     need(not os.path.lexists(record), "S18_NEXT_PAID_CONTINUATION")
     warm = args.warm.resolve(strict=True)
-    need(warm == root / "desktop-warm-07-renewed/journey.json" and digest(warm) == args.warm_sha256,
+    need(warm == root / warm_name / "journey.json" and digest(warm) == args.warm_sha256,
          "S18_EXACT_PRIOR_PAID_DESKTOP")
     prior, resumed, processes = paid_restart_inputs(args, main, memory, previous, warm)
     selected, _, _ = select_build(main / "selection.json", maps["selection_sha256"], retained=True)
@@ -2135,7 +2177,9 @@ def main():
     restart.add_argument("backing", type=Path)
     restart.add_argument("--warm", type=Path, required=True)
     restart.add_argument("--peer-image", type=Path, required=True)
-    restart.add_argument("--after-stale-cut", action="store_true")
+    paid_retry = restart.add_mutually_exclusive_group()
+    paid_retry.add_argument("--after-stale-cut", action="store_true")
+    paid_retry.add_argument("--after-paused-review", action="store_true")
     for name in ("warm-sha256", "peer-sha256", "pause-replay-sha256"):
         restart.add_argument("--" + name, required=True)
     start = commands.add_parser("start-paid-native")
