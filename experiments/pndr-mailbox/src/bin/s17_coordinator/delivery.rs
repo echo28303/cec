@@ -979,6 +979,10 @@ fn receiver_discovery_route(kit: &Path) -> Option<(PathBuf, bool)> {
     {
         return None;
     }
+    let gui_s18 = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_GUI_S18_R1_ROOT).join("q");
+    if kit.as_os_str() == gui_s18.join("own-receive-original").as_os_str() {
+        return Some((gui_s18, true));
+    }
     let receive = match kit.file_name()?.to_str()? {
         "receive-discovery" => true,
         "change-discovery" => false,
@@ -1021,6 +1025,38 @@ struct ReceiverDiscoveryEvidence<'a> {
     evidence: &'a [u8],
     own_enrollment: &'a [u8],
     discovery: &'a [u8],
+}
+
+/// Acquire the same q's read-only endpoint evidence inside the provider
+/// namespace. The native installation independently pins the projected bytes.
+pub(super) fn project_gui_s18_receiver(output: &Path) -> Result<()> {
+    use pndr_mailbox::pndr_s28_grant as grant;
+    let root = Path::new(grant::WALLET_GUI_S18_R1_ROOT).join("q");
+    l::need(output.as_os_str() == root.join("receiver-endpoint-evidence-v1").as_os_str())?;
+    let read = |leaf| l::read(&root.join(leaf), 16384);
+    let original = read("original")?;
+    let original: &[u8; 160] = original.as_slice().try_into().map_err(|_| Error::Denied)?;
+    let enrollment = read("enrollment")?;
+    let kit = read("original-recovery-kit")?;
+    let a = read("sa/config")?;
+    let b = read("sb/config")?;
+    let own = read("own-receive-enrollment")?;
+    let ra = read("ra/config")?;
+    let rb = read("rb/config")?;
+    let evidence = grant::project_dpos_receiver_endpoint_evidence(
+        original,
+        &enrollment,
+        &kit,
+        [&a, &b],
+        &own,
+        [&ra, &rb],
+    )
+    .map_err(|_| Error::Denied)?;
+    if output.try_exists().map_err(|_| Error::StorageUnavailable)? {
+        l::need(l::read(output, 128 * 1024)?.as_slice() == evidence)
+    } else {
+        l::write(output, &evidence)
+    }
 }
 
 fn current_original_request(
@@ -1082,6 +1118,16 @@ fn authenticate_receiver_original(
     let evidence = grant::parse_dpos_receiver_endpoint_evidence(receiver.evidence)
         .map_err(|_| Error::Denied)?;
     l::need(receiver.own_enrollment == evidence.own_receive_enrollment && scopes.len() == 2)?;
+    if root.as_os_str() == Path::new(grant::WALLET_GUI_S18_R1_ROOT).join("q").as_os_str() {
+        for (name, expected) in [
+            ("enrollment", evidence.enrollment),
+            ("original-recovery-kit", evidence.original_kit),
+            ("own-receive-enrollment", receiver.own_enrollment),
+            ("own-receive-original", receiver.discovery),
+        ] {
+            l::need(l::read(&root.join(name), 16384)?.as_slice() == expected)?;
+        }
+    }
     let capacity = w::Capacity::DposI5LocalV1;
     imported_original_context(
         &receiver.expected.original,
@@ -1234,6 +1280,28 @@ pub(super) fn retrieve_current_original(raw: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod original_scope_tests {
     use super::*;
+
+    #[test]
+    fn gui_s18_receiver_requires_evidence_for_exact_q_receive_scope() -> Result<()> {
+        let run = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_GUI_S18_R1_ROOT);
+        let root = run.join("q");
+        let kit = root.join("own-receive-original");
+        assert_eq!(receiver_discovery_route(&kit), Some((root.clone(), true)));
+        assert!(receiver_discovery_route(&root.join("sender-original")).is_none());
+        assert!(receiver_discovery_route(&run.join("p/own-receive-original")).is_none());
+        let mut request = b"PNDRS17D\x01\x03".to_vec();
+        path_blob(&mut request, &kit)?;
+        path_blob(&mut request, &root.join("catalog-ciphertext-test/objects"))?;
+        assert!(current_original_request(&request).is_err());
+        request.extend(b"PNDRW09DR1");
+        for bytes in [&[0; 256][..], b"evidence", b"own", b"discovery"] {
+            l::blob(&mut request, bytes)?;
+        }
+        assert!(current_original_request(&request)?.2.is_some());
+        assert!(retrieve_current_original(&request).is_err());
+        assert!(project_gui_s18_receiver(&run.join("p/receiver-endpoint-evidence-v1")).is_err());
+        Ok(())
+    }
 
     #[test]
     fn swaps_s18_own_receive_owner_scope_keeps_four_exact_original_roles() {

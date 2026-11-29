@@ -3635,6 +3635,9 @@ fn run() -> Result<()> {
     if args.len() == 3 && args[1] == "--local-exact-completion" {
         return current_local::complete_late_reservation(Path::new(&args[2]));
     }
+    if args.len() == 3 && args[1] == "--project-gui-s18-receiver" {
+        return delivery::project_gui_s18_receiver(Path::new(&args[2]));
+    }
     l::need(args.len() == 2)?;
     let raw = l::read(Path::new(&args[1]), 192 * 1024)?;
     if raw.starts_with(b"PNDRS30PLAN\x01") {
