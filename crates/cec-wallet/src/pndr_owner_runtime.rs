@@ -1954,6 +1954,7 @@ fn check_runtime_writer_context(
                 permit.manifest()["schema_version"].as_str(),
                 Some(
                     "cec-wallet-w04-w05-s01b-local-network-authorization-v1"
+                        | cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
                         | cec_core::pndr_swaps_s09_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_swaps_s18_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_dpos_b04_binding::AUTHORIZATION_SCHEMA
@@ -1983,7 +1984,19 @@ fn check_runtime_writer_context(
         {
             return Err(Error::Configuration);
         }
-        let binding = if descriptor.swaps_s18_local() {
+        let binding = if permit.manifest()["schema_version"]
+            == cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
+        {
+            let binding = &permit.manifest()["pndr_binding"];
+            if !descriptor.dpos_s06_local()
+                || !descriptor.network_admission_allowed()
+                || binding["schema_version"]
+                    != cec_core::pndr_dpos_s06_binding::GUI_S18_R1_BINDING_SCHEMA
+            {
+                return Err(Error::Configuration);
+            }
+            cec_core::pndr_dpos_s06_binding::verify(binding)
+        } else if descriptor.swaps_s18_local() {
             if permit.manifest()["schema_version"]
                 != cec_core::pndr_swaps_s18_binding::AUTHORIZATION_SCHEMA
             {
