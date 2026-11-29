@@ -240,7 +240,25 @@ pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, reques
     let [recipient] = quote.legs.as_slice() else {
         panic!("expected one approved CEC payment leg");
     };
-    let peer: Value = load("peer-receiving.json");
+    let enrolled_peer: Value = load("peer-receiving.json");
+    let peer: Value = if root().join("admission/managed-successor-01.json").is_file() {
+        let renewed: Value = load("peer-receiving-successor.json");
+        assert_eq!(renewed["contact_root"], enrolled_peer["contact_root"]);
+        assert_eq!(renewed["destination"], enrolled_peer["destination"]);
+        assert_eq!(
+            renewed["delivery_generation"],
+            enrolled_peer["delivery_generation"]
+        );
+        assert_eq!(
+            renewed["policy_commitment"],
+            enrolled_peer["policy_commitment"]
+        );
+        assert_eq!(renewed["policy_generation"], recipient.bundle_generation);
+        assert_ne!(renewed["bundle_id"], enrolled_peer["bundle_id"]);
+        renewed
+    } else {
+        enrolled_peer
+    };
     assert_eq!(recipient.payment.root_hex, peer["contact_root"]);
     assert_eq!(recipient.policy_commitment_hex, peer["policy_commitment"]);
     assert_eq!(recipient.bundle_id_hex, peer["bundle_id"]);
