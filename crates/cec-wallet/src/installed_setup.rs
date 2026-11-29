@@ -50,8 +50,13 @@ const ADMISSION_TAG: &[u8] = b"CEC-ISOLATED-SETUP-ADMISSION\x01";
 const MANAGED_ADMISSION_TAG: &[u8] = b"CEC-ISOLATED-MANAGED-ADMISSION\x01";
 const MANAGED_HEADER_PIN_TAG: &[u8] = b"CEC-ISOLATED-MANAGED-HEADER-PIN\x01";
 const RECEIVER_DISCOVERY_FILE: &str = "receiver-discovery-v1.json";
+const RECEIVER_EVIDENCE_FILE: &str = "receiver-endpoint-evidence-v1";
+const INITIAL_RECEIVER_DISCOVERY_FILE: &str = "receiver-discovery-initial-v1.json";
+const INITIAL_RECEIVER_EVIDENCE_FILE: &str = "receiver-endpoint-evidence-initial-v1";
 const SCHEMA: &str = "cec-isolated-linux-setup-installation-v1";
 const MANAGED_SCHEMA: &str = "cec-isolated-linux-managed-installation-v1";
+const MANAGED_INITIAL_RECEIVER_SCHEMA: &str = "cec-isolated-linux-managed-installation-v2";
+const MANAGED_ORIGINAL_TERM_SECONDS: u64 = 3600;
 
 /// The native password slot selected by the ordinary Linux installation.
 pub const INSTALLED_PASSWORD_SLOT: [u8; 16] = *b"CECGUI-S13-PASS!";
@@ -73,6 +78,7 @@ struct Selection {
 struct ManagedSelection {
     live_history: PathBuf,
     funded_until: u64,
+    require_initial_receiver_discovery: bool,
 }
 
 #[derive(Deserialize)]
@@ -89,6 +95,30 @@ struct ReceiverDiscovery {
     evidence_sha256: String,
     worker: PinnedFile,
     signature_hex: String,
+}
+
+enum ReceiverDiscoverySource {
+    Legacy,
+    Initial { admission_sha256: Id },
+    Successor { selection_sha256: Id },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct InitialReceiverBinding {
+    selection_sha256: Id,
+    evidence_sha256: Id,
+}
+
+impl InitialReceiverBinding {
+    fn check_current(self, admission: &Path) -> Result<()> {
+        let selection = setup::read(&admission.join(INITIAL_RECEIVER_DISCOVERY_FILE), 8192)?;
+        let evidence = setup::read(&admission.join(INITIAL_RECEIVER_EVIDENCE_FILE), MAX_PUBLIC)?;
+        if digest(&selection) != self.selection_sha256 || digest(&evidence) != self.evidence_sha256
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
 }
 
 pub struct InstalledSetup {
@@ -239,12 +269,20 @@ impl InstalledSetup {
         let managed_selection = match (is_managed, selected.schema.as_str(), selected.funded_until)
         {
             (false, SCHEMA, None) => None,
-            (true, MANAGED_SCHEMA, Some(funded_until))
-                if selected.clock_seconds != 0 && funded_until > selected.clock_seconds =>
+            (true, MANAGED_SCHEMA | MANAGED_INITIAL_RECEIVER_SCHEMA, Some(funded_until))
+                if selected.clock_seconds != 0
+                    && funded_until > selected.clock_seconds
+                    && (selected.schema == MANAGED_SCHEMA
+                        || selected
+                            .clock_seconds
+                            .checked_add(MANAGED_ORIGINAL_TERM_SECONDS)
+                            == Some(funded_until)) =>
             {
                 Some(ManagedSelection {
                     live_history: run.join("history"),
                     funded_until,
+                    require_initial_receiver_discovery: selected.schema
+                        == MANAGED_INITIAL_RECEIVER_SCHEMA,
                 })
             }
             _ => return Err(WalletError::Artifact),
@@ -695,15 +733,37 @@ impl InstalledSetup {
         &self,
         selected: &SelectedOwner,
         runtime_sha256: Id,
-        expected_sha256: Option<Id>,
-        config: &mut OwnerRuntimeConfig,
-    ) -> Result<()> {
+        source: ReceiverDiscoverySource,
+        config: Option<&mut OwnerRuntimeConfig>,
+    ) -> Result<Option<InitialReceiverBinding>> {
+        let (original_admission, expected_sha256) = match source {
+            ReceiverDiscoverySource::Legacy => (None, None),
+            ReceiverDiscoverySource::Initial { admission_sha256 } => (Some(admission_sha256), None),
+            ReceiverDiscoverySource::Successor { selection_sha256 } => {
+                (None, Some(selection_sha256))
+            }
+        };
+        let (file, evidence_file, schema, tag) = if original_admission.is_some() {
+            (
+                INITIAL_RECEIVER_DISCOVERY_FILE,
+                INITIAL_RECEIVER_EVIDENCE_FILE,
+                "cec-gui-s18-receiver-discovery-initial-v1",
+                b"CEC-GUI-S18-INITIAL-RECEIVER-DISCOVERY\x01".as_slice(),
+            )
+        } else {
+            (
+                RECEIVER_DISCOVERY_FILE,
+                RECEIVER_EVIDENCE_FILE,
+                "cec-gui-s18-receiver-discovery-v1",
+                b"CEC-GUI-S18-RECEIVER-DISCOVERY\x01".as_slice(),
+            )
+        };
         let admission = self.run.join("admission");
-        let selection = admission.join(RECEIVER_DISCOVERY_FILE);
+        let selection = admission.join(file);
         match fs::symlink_metadata(&selection) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return if expected_sha256.is_none() {
-                    Ok(())
+                return if original_admission.is_none() && expected_sha256.is_none() {
+                    Ok(None)
                 } else {
                     Err(WalletError::RecoveryGuarded)
                 };
@@ -712,15 +772,16 @@ impl InstalledSetup {
             Ok(_) => {}
         }
         let bytes = setup::read(&selection, 8192)?;
-        if expected_sha256.is_some_and(|expected| digest(&bytes) != expected) {
+        let selection_sha256 = digest(&bytes);
+        if expected_sha256.is_some_and(|expected| selection_sha256 != expected) {
             return Err(WalletError::RecoveryGuarded);
         }
         let selected_discovery: ReceiverDiscovery =
             serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
-        if selected_discovery.schema != "cec-gui-s18-receiver-discovery-v1" {
+        if selected_discovery.schema != schema {
             return Err(WalletError::Artifact);
         }
-        let evidence = setup::read(&admission.join("receiver-endpoint-evidence-v1"), MAX_PUBLIC)?;
+        let evidence = setup::read(&admission.join(evidence_file), MAX_PUBLIC)?;
         let evidence_sha256 = id(&selected_discovery.evidence_sha256)?;
         if digest(&evidence) != evidence_sha256 {
             return Err(WalletError::Artifact);
@@ -730,10 +791,12 @@ impl InstalledSetup {
             .path
             .to_str()
             .ok_or(WalletError::Artifact)?;
-        let mut message = b"CEC-GUI-S18-RECEIVER-DISCOVERY\x01".to_vec();
+        let original = selected.original()?;
+        let mut message = tag.to_vec();
         message.extend(self.selection);
         message.extend(selected.public_owner()?);
-        message.extend(digest(&selected.original()?.0));
+        message.extend(digest(&original.0));
+        message.extend(original_admission.into_iter().flatten());
         message.extend(runtime_sha256);
         message.extend(evidence_sha256);
         message.extend(id(&selected_discovery.worker.sha256_hex)?);
@@ -745,11 +808,52 @@ impl InstalledSetup {
         self.signer
             .verify_strict(&message, &Signature::from_bytes(&signature))
             .map_err(|_| WalletError::Network)?;
-        config.set_gui_s18_receiver_discovery(
-            selected_discovery.worker,
-            evidence.to_vec(),
-            evidence_sha256,
-        )
+        let initial = if original_admission.is_some() {
+            use cec_core::pndr_s28_grant::{
+                ReceiverEndpointExpectations, verify_dpos_receiver_endpoint_evidence,
+            };
+            let endpoint = self.run.join("q");
+            let kit = setup::read(&endpoint.join("original-recovery-kit"), 16384)?;
+            let enrollment = setup::read(&endpoint.join("enrollment"), 16384)?;
+            let funding = verify_dpos_receiver_endpoint_evidence(
+                &evidence,
+                &ReceiverEndpointExpectations {
+                    original: original.0,
+                    original_kit_digest: digest(&kit),
+                    enrollment_digest: digest(&enrollment),
+                    evidence_digest: evidence_sha256,
+                },
+            )
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+            let live = self.managed.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+            if funding.origin != self.clock_seconds
+                || !crate::pndr_owner_services::within_half_open_provider_term(
+                    live.funded_until,
+                    funding.max_funded_until,
+                )
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            Some(InitialReceiverBinding {
+                selection_sha256,
+                evidence_sha256,
+            })
+        } else {
+            None
+        };
+        if let Some(config) = config {
+            config.set_gui_s18_receiver_discovery(
+                selected_discovery.worker,
+                evidence.to_vec(),
+                evidence_sha256,
+            )?;
+        } else {
+            selected_discovery
+                .worker
+                .worker()
+                .map_err(|_| WalletError::Artifact)?;
+        }
+        Ok(initial)
     }
 
     fn checkpoint_service_settings(&self, selected: &SelectedOwner) -> Result<ServiceSettings> {
@@ -968,12 +1072,31 @@ impl InstalledSetup {
             )?),
             Err(error) => return Err(error),
         };
+        let initial_receiver = if term.is_none() && live.require_initial_receiver_discovery {
+            let admission = self.authenticate_admission(
+                selected.public_owner()?,
+                digest(&selected.original()?.0),
+            )?;
+            self.attach_receiver_discovery(
+                selected,
+                admission
+                    .runtime_sha256
+                    .ok_or(WalletError::RecoveryGuarded)?,
+                ReceiverDiscoverySource::Initial {
+                    admission_sha256: admission.admission_sha256,
+                },
+                None,
+            )?
+        } else {
+            None
+        };
         Ok(ManagedStartReview {
             session: session.clone(),
             selection: self.selection,
             account,
             route_revision,
             term,
+            initial_receiver,
         })
     }
 
@@ -1086,10 +1209,11 @@ impl InstalledSetup {
         let live = self.managed.as_ref().ok_or(WalletError::RecoveryGuarded)?;
         let context = AccountContext::from_setup(&self.environment());
         let term = review.as_ref().and_then(|review| review.term.as_ref());
+        let reviewed_receiver = review.as_ref().and_then(|review| review.initial_receiver);
         macro_rules! stage {
             ($name:literal, $result:expr) => {
                 $result.inspect_err(|error| {
-                    if term.is_some() {
+                    if term.is_some() || live.require_initial_receiver_discovery {
                         eprintln!(
                             concat!("INSTALLED_PAYMENTS_START stage=", $name, " class={}"),
                             error
@@ -1098,7 +1222,7 @@ impl InstalledSetup {
                 })
             };
         }
-        let check_term = || {
+        let check_term = |initial_receiver: Option<InitialReceiverBinding>| {
             if !current() {
                 return Err(WalletError::RecoveryGuarded);
             }
@@ -1107,10 +1231,13 @@ impl InstalledSetup {
                 term.check_discovery_selection(self)?;
             } else {
                 managed_deadline(live.funded_until, self.clock_seconds)?;
+                if let Some(binding) = initial_receiver {
+                    binding.check_current(&self.run.join("admission"))?;
+                }
             }
             Ok(())
         };
-        let check = |wallet: &NativeWallet| -> Result<()> {
+        let check = |wallet: &NativeWallet, initial_receiver| -> Result<()> {
             if !current() || account.context() != context {
                 return Err(WalletError::RecoveryGuarded);
             }
@@ -1131,9 +1258,9 @@ impl InstalledSetup {
                     return Err(WalletError::RecoveryGuarded);
                 }
             }
-            check_term()
+            check_term(initial_receiver)
         };
-        stage!("CURRENT_SELECTION", check(wallet))?;
+        stage!("CURRENT_SELECTION", check(wallet, reviewed_receiver))?;
         if !wallet.runtime_is_finished() {
             return Err(WalletError::Busy);
         }
@@ -1159,22 +1286,36 @@ impl InstalledSetup {
             )?;
         }
         let mut config = admission.runtime.ok_or(WalletError::RecoveryGuarded)?;
-        stage!(
+        let receiver_source = if let Some(term) = term {
+            ReceiverDiscoverySource::Successor {
+                selection_sha256: term.receiver_discovery_sha256,
+            }
+        } else if live.require_initial_receiver_discovery {
+            ReceiverDiscoverySource::Initial {
+                admission_sha256: admission.admission_sha256,
+            }
+        } else {
+            ReceiverDiscoverySource::Legacy
+        };
+        let initial_receiver = stage!(
             "RECEIVER_EVIDENCE",
             self.attach_receiver_discovery(
                 selected,
                 admission
                     .runtime_sha256
                     .ok_or(WalletError::RecoveryGuarded)?,
-                term.map(|term| term.receiver_discovery_sha256),
-                &mut config,
+                receiver_source,
+                Some(&mut config),
             )
         )?;
+        if review.is_some() && initial_receiver != reviewed_receiver {
+            return stage!("RECEIVER_EVIDENCE", Err(WalletError::RecoveryGuarded));
+        }
         let guard = selected.directory().join("native-chain-guard");
         let state = selected.directory().join("runtime-client");
         let pin = stage!("CURRENT_PIN", self.current_pin(&guard, term))?;
         let socket = config.socket.clone();
-        stage!("CURRENT_BEFORE_TRUST", check(wallet))?;
+        stage!("CURRENT_BEFORE_TRUST", check(wallet, initial_receiver))?;
         stage!(
             "GUARDED_TRUST",
             wallet.provision_chain_trust(session, admission.genesis, &pin, trust_deadline)
@@ -1184,7 +1325,7 @@ impl InstalledSetup {
         // provisioning. Retire it on any later failure so normal reopen can
         // authenticate the same custody and its durable guard again.
         let started = (|| {
-            check(wallet)?;
+            check(wallet, initial_receiver)?;
             match fs::symlink_metadata(&state) {
                 Ok(_) => crate::secret_store::private_dir(&state)?,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1195,17 +1336,17 @@ impl InstalledSetup {
             if let Some(term) = term {
                 stage!(
                     "OWNER_START",
-                    wallet.start_with_s18_successor(
-                        session, config, deadline, &term.view, check_term
-                    )
+                    wallet.start_with_s18_successor(session, config, deadline, &term.view, || {
+                        check_term(initial_receiver)
+                    })
                 )?;
             } else {
                 wallet.start(session, config, deadline)?;
             }
-            check(wallet)?;
+            check(wallet, initial_receiver)?;
             let client = wallet.runtime_client(session, &socket, &state)?;
             wallet.admit_installed_managed_client(session, &client)?;
-            check(wallet)?;
+            check(wallet, initial_receiver)?;
             Ok(client)
         })();
         let client = match started {
@@ -1295,4 +1436,38 @@ fn managed_deadline(funded_until: u64, clock: u64) -> Result<Instant> {
     Instant::now()
         .checked_add(remaining)
         .ok_or(WalletError::Limit)
+}
+
+#[cfg(test)]
+#[test]
+fn initial_receiver_review_refuses_removed_or_substituted_records() {
+    use rand_core::{OsRng, RngCore};
+
+    let mut nonce = [0u8; 16];
+    OsRng.try_fill_bytes(&mut nonce).unwrap();
+    let admission = std::env::temp_dir().join(format!("cec-s18-receiver-{}", hex::encode(nonce)));
+    crate::secret_store::create_private_dir(&admission).unwrap();
+    let selection = admission.join(INITIAL_RECEIVER_DISCOVERY_FILE);
+    let evidence = admission.join(INITIAL_RECEIVER_EVIDENCE_FILE);
+    let binding = InitialReceiverBinding {
+        selection_sha256: digest(b"selected receiver"),
+        evidence_sha256: digest(b"selected evidence"),
+    };
+    setup::write_new(&selection, b"selected receiver").unwrap();
+    setup::write_new(&evidence, b"selected evidence").unwrap();
+    assert!(binding.check_current(&admission).is_ok());
+    fs::write(&evidence, b"different evidence").unwrap();
+    assert!(matches!(
+        binding.check_current(&admission),
+        Err(WalletError::RecoveryGuarded)
+    ));
+    fs::write(&evidence, b"selected evidence").unwrap();
+    fs::write(&selection, b"different receiver").unwrap();
+    assert!(matches!(
+        binding.check_current(&admission),
+        Err(WalletError::RecoveryGuarded)
+    ));
+    fs::remove_file(&selection).unwrap();
+    assert!(binding.check_current(&admission).is_err());
+    fs::remove_dir_all(admission).unwrap();
 }

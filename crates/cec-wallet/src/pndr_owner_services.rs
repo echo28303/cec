@@ -9958,8 +9958,11 @@ fn inventory_count(decoder: &mut pndr_recovery::Decoder<'_>, _capacity: Capacity
 fn checked_s28_funding_coverage(original_origin: u64, original_required_until: u64) -> bool {
     original_origin
         .checked_add(S28Local::FUNDED_SECONDS)
-        .and_then(|until| until.checked_sub(1))
-        .is_some_and(|until| original_required_until <= until)
+        .is_some_and(|until| within_half_open_provider_term(original_required_until, until))
+}
+
+pub(crate) fn within_half_open_provider_term(required_until: u64, funded_until: u64) -> bool {
+    required_until < funded_until
 }
 
 fn checked_s28_admission_time(origin: u64, requested: u64, reported: u64, observed: u64) -> bool {

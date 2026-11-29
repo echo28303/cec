@@ -26,6 +26,7 @@ pub struct ManagedStartReview {
     pub(super) account: Id,
     pub(super) route_revision: u64,
     pub(super) term: Option<TermSuccessor>,
+    pub(super) initial_receiver: Option<InitialReceiverBinding>,
 }
 
 impl ManagedStartReview {
@@ -165,7 +166,10 @@ impl TermSuccessor {
         )
         .map_err(|_| WalletError::RecoveryGuarded)?;
         if funding.origin != install.clock_seconds
-            || proposal.valid_until > funding.max_funded_until
+            || !crate::pndr_owner_services::within_half_open_provider_term(
+                proposal.valid_until,
+                funding.max_funded_until,
+            )
         {
             return Err(WalletError::RecoveryGuarded);
         }
