@@ -199,6 +199,9 @@ impl InheritedDesktopLifecycle {
     pub fn bind_restore(&self, lifecycle: RestoreLifecycle) -> Result<()> {
         self.state.bind(Sink::Restore(lifecycle))
     }
+    pub fn bind_setup(&self, lifecycle: SetupLifecycle) -> Result<()> {
+        self.state.bind(Sink::Setup(lifecycle))
+    }
     pub(crate) fn bind_authority(&self, authority: Arc<InteractiveAuthority>) -> Result<()> {
         self.state.bind(Sink::Authority(authority))
     }

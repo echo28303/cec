@@ -567,6 +567,25 @@ impl NativeFixture {
             None,
         )
     }
+    /// S13 selects fresh signed history independently of any future wallet.
+    pub(crate) fn build_gui_s13(
+        roles: BTreeMap<String, Role>,
+        admission_public_key: Id,
+        clock_seconds: u64,
+    ) -> Self {
+        let route = cec_core::pndr_wallet_w06_s10_binding::ROUTES[0];
+        Self::build_kind_with_clock(
+            roles,
+            admission_public_key,
+            false,
+            Path::new(route.root),
+            false,
+            false,
+            None,
+            Some(clock_seconds),
+            10,
+        )
+    }
     /// Fresh S08 enrollment over the existing generic protected-owner profile.
     /// The launcher exposes a NEW private backing at the generic logical root;
     /// no historical state, signing identity, permit or clock is selected.

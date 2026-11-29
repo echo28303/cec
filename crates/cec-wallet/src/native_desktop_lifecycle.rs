@@ -16,6 +16,7 @@ use crate::{
     interactive_authority::InteractiveAuthority,
     native_restore_staging::RestoreLifecycle,
     native_session::{LifecycleEvent, NativeLifecycle, OpeningLifecycle},
+    native_setup::SetupLifecycle,
 };
 use std::sync::{
     Arc,
@@ -28,6 +29,7 @@ enum Sink {
     ObservedOpening(OpeningLifecycle, Arc<hardware_test::Observation>),
     Catalog(crate::native_catalog::CatalogLifecycle),
     Restore(RestoreLifecycle),
+    Setup(SetupLifecycle),
     #[cfg(target_os = "linux")]
     Pipe(Arc<transport::PipeSink>),
     Opening(OpeningLifecycle),
@@ -42,6 +44,10 @@ impl Sink {
             Self::ObservedOpening(v, _) => v.notify(event),
             Self::Catalog(v) => v.notify(event),
             Self::Restore(v) => v.notify(event),
+            Self::Setup(v) => {
+                v.lock();
+                Ok(true)
+            }
             #[cfg(target_os = "linux")]
             Self::Pipe(v) => {
                 v.revoke();
@@ -90,6 +96,9 @@ impl NativeDesktopLifecycle {
     /// Attach before selecting restore inputs or prompting for a factor.
     pub fn subscribe_restore(lifecycle: RestoreLifecycle) -> Result<Self> {
         Self::start(Sink::Restore(lifecycle))
+    }
+    pub fn subscribe_setup(lifecycle: SetupLifecycle) -> Result<Self> {
+        Self::start(Sink::Setup(lifecycle))
     }
     /// Trusted recovered-owner host seam. Retain this handle alongside the exact
     /// authority through restore and cold-open session handoffs. The host still

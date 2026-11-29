@@ -1440,6 +1440,7 @@ impl SoftwareRecoveryKitV1 {
         pin: &ArchiveWorkerPin,
         output: &Path,
         card: &Path,
+        current: &dyn Fn() -> Result<()>,
     ) -> Result<BoundKitCheckReport> {
         let worker = Self::protected_worker(custody, pin)?;
         let workspace = crate::protected_worker::MemoryWorkspace::new()?;
@@ -1471,6 +1472,7 @@ impl SoftwareRecoveryKitV1 {
             }
             let mut card_raw = Zeroizing::new(Vec::new());
             encode_trust(custody.trust, &mut card_raw);
+            current()?;
             retain_protected(custody, card, RecordPurpose::RecoveryCard, &card_raw, 233)?;
             return Self::check_protected(custody, pin, output, card);
         }
@@ -1505,7 +1507,9 @@ impl SoftwareRecoveryKitV1 {
         let mut card_raw = Zeroizing::new(Vec::new());
         encode_trust(custody.trust, &mut card_raw);
         use crate::protected_records::RecordPurpose;
+        current()?;
         retain_protected(custody, output, RecordPurpose::RecoveryKit, &raw, MAX_KIT)?;
+        current()?;
         retain_protected(custody, card, RecordPurpose::RecoveryCard, &card_raw, 233)?;
         // Success is semantic readback of the actual saved ciphertext/card.
         Self::check_protected(custody, pin, output, card)

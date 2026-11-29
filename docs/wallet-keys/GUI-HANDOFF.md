@@ -1584,6 +1584,35 @@ switching is W06–W10 S11, a separate owner joined in S15 above.
 The S10 report in support `reports/CEC-W06-W10/S10/SUMMARY.md` records actual
 fresh integration, reused component evidence and any incomplete acceptance.
 
+### Password Create in the ordinary Linux desktop
+
+The installer selects the exact local path, password slot, installation digest
+and authenticated `AccountContext`. `NativeSetup::begin_password_create`
+persists the inert intent with those bindings. `open_password_create` requires
+the same path, slot, installation and full tuple even before network
+initialization. `created_route_ids` supplies the
+stable command and backend IDs for the installed `CreateWallet` and
+`AccountBinding`. Only `create_root` can create custody. An attempted original
+uses `open_created_root` with current authentication and its retained marker.
+`SetupProgress::initial_allocated` reflects the original owning receipt;
+`context_pending` reflects the owning initialization record.
+
+Bind setup to the native desktop subscription before the first operation and
+register the exact `begin_created_wallet_opening` lifecycle before a wallet
+credential prompt. `attach_created_wallet` authenticates the enclosed initial
+allocation, network selection and original request, and opens the wallet,
+account route and optional-copy owners. It starts zero actors or services.
+Handle desktop revocation and renderer retirement on both lifecycles.
+
+`save_recovery` checks the selected saved kit and card before publishing their
+owning completion. `acquire_created_receiving` verifies the actual original
+account, mandatory checks and current authenticated policy before retaining
+the Receiving stage. The returned `ReceivingDetails` uses the ordinary scoped
+Receive publication. Earlier receiving observations omit the signed package
+and its bundle metadata. Local completion and policy validity remain separate
+from service availability, endpoint evidence and writer rights. A completed
+cold opening reads its exact saved original without rerunning protection.
+
 ## W06–W10 S11 network view and routing
 
 Use normal `wallet-accounts-candidate,pndr-local-network-candidate` features on

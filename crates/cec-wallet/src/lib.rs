@@ -180,6 +180,12 @@ pub(crate) mod native_session_recovered_master;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_setup;
 #[cfg(all(
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+pub mod installed_setup;
+#[cfg(all(
     target_os = "linux",
     feature = "wallet-accounts-candidate",
     feature = "pndr-local-network-candidate"
@@ -744,6 +750,14 @@ mod wallet_w06_w10_s09_preflight;
     target_os = "linux"
 ))]
 mod wallet_w06_w10_s10_fixture;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests",
+    target_os = "linux"
+))]
+mod installed_setup_fixture;
 #[cfg(all(
     test,
     feature = "wallet-accounts-candidate",

@@ -160,6 +160,31 @@ pub struct NetworkConfiguration {
 }
 impl NetworkConfiguration {
     pub fn new(installed: Vec<InstalledNetwork>, release: ReleaseDefault) -> Result<Self> {
+        let (default, kind) = match release {
+            ReleaseDefault::Production { mainnet } => (mainnet, NetworkKind::Mainnet),
+            ReleaseDefault::PublicTestnet { testnet } => (testnet, NetworkKind::Testnet),
+        };
+        Self::checked(installed, default, kind)
+    }
+
+    /// One exact independently installed isolated context. The caller
+    /// authenticates its native inputs before configuring the local view.
+    pub fn new_isolated(id: Id, label: String, context: AccountContext) -> Result<Self> {
+        Self::checked(
+            vec![InstalledNetwork {
+                id,
+                label,
+                context,
+                kind: NetworkKind::Testnet,
+                enabled: true,
+                release_qualified: true,
+            }],
+            id,
+            NetworkKind::Testnet,
+        )
+    }
+
+    fn checked(installed: Vec<InstalledNetwork>, default: Id, kind: NetworkKind) -> Result<Self> {
         require(!installed.is_empty() && installed.len() <= MAX_NETWORKS)?;
         for (i, n) in installed.iter().enumerate() {
             require(
@@ -175,10 +200,6 @@ impl NetworkConfiguration {
                     .all(|p| p.id != n.id && p.context != n.context),
             )?;
         }
-        let (default, kind) = match release {
-            ReleaseDefault::Production { mainnet } => (mainnet, NetworkKind::Mainnet),
-            ReleaseDefault::PublicTestnet { testnet } => (testnet, NetworkKind::Testnet),
-        };
         require(
             installed
                 .iter()
@@ -196,6 +217,9 @@ impl NetworkConfiguration {
             id: n.id,
             context: n.context.into(),
         }
+    }
+    pub(crate) fn default_context(&self) -> AccountContext {
+        self.default_selection().context.into()
     }
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

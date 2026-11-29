@@ -2463,15 +2463,37 @@ impl SelectedOwner {
         };
         Ok((current, route))
     }
+    #[cfg(test)]
     pub(crate) fn save_recovery(
         &self,
         enrollment: &setup::ProtectedEnrollment,
         output: &Path,
         card: &Path,
     ) -> Result<crate::pndr_recovery_kit::BoundKitCheckReport> {
+        self.save_recovery_guarded(enrollment, output, card, &|| Ok(()))
+    }
+
+    pub(crate) fn save_recovery_guarded(
+        &self,
+        enrollment: &setup::ProtectedEnrollment,
+        output: &Path,
+        card: &Path,
+        current: &dyn Fn() -> Result<()>,
+    ) -> Result<crate::pndr_recovery_kit::BoundKitCheckReport> {
         if enrollment.directory != self.directory || enrollment.trust.original != self.original.0 {
             return Err(WalletError::RecoveryGuarded);
         }
+        if output == card {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        for path in [output, card] {
+            self.records
+                .validate_path(path, 1)
+                .map_err(|_| WalletError::Permissions)?;
+        }
+        let _lease = self.setup_lease()?;
+        let exported_path = self.directory.join("saved-kit-exported");
+        let checked_path = self.directory.join("saved-kit-checked");
         let selection = SavedSelection {
             kit: output.into(),
             card: card.into(),
@@ -2483,9 +2505,23 @@ impl SelectedOwner {
         let selection_path = self.directory.join("saved-recovery-selection");
         let encoded =
             Zeroizing::new(serde_json::to_vec(&selection).map_err(|_| WalletError::Artifact)?);
-        if self.has_record(&selection_path)? {
-            self.retain(&selection_path, &encoded, 8192)?;
-            self.check_saved_recovery()?;
+        // Record the exact destination pair and owning trust before the first
+        // output can persist. The kit exporter resumes only this same pair and
+        // preserves the already committed protected kit payload.
+        let completed = self.has_record(&checked_path)?;
+        if completed && !self.has_record(&selection_path)? {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        use crate::wallet_recovery_package::files;
+        if !files::exists(output)? && files::exists(card)? {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        current()?;
+        self.retain(&selection_path, &encoded, 8192)?;
+        if completed {
+            // If a prior check committed, validate the retained files. Never
+            // recreate an absent original from a completed selection.
+            return self.with_checked_saved_recovery(|_, inputs| Ok(inputs.report));
         }
         let mut files = Vec::new();
         for source in &enrollment.files {
@@ -2509,19 +2545,13 @@ impl SelectedOwner {
                 &enrollment.worker,
                 output,
                 card,
+                current,
             )
         })?;
-        self.retain(&selection_path, &encoded, 8192)?;
-        self.retain(
-            &self.directory.join("saved-kit-exported"),
-            &enrollment.context,
-            32,
-        )?;
-        self.retain(
-            &self.directory.join("saved-kit-checked"),
-            &enrollment.context,
-            32,
-        )?;
+        current()?;
+        self.retain(&exported_path, &enrollment.context, 32)?;
+        current()?;
+        self.retain(&checked_path, &enrollment.context, 32)?;
         Ok(report)
     }
     /// Exact authenticated saved recovery source, without returning kit material.
@@ -2943,10 +2973,7 @@ impl SelectedOwner {
 
     fn with_checked_saved_recovery<T>(
         &self,
-        checked: impl FnOnce(
-            &SavedSelection,
-            &crate::pndr_recovery_kit::ProtectedKitInputs,
-        ) -> Result<T>,
+        checked: impl FnOnce(&SavedSelection, crate::pndr_recovery_kit::ProtectedKitInputs) -> Result<T>,
     ) -> Result<T> {
         let selection: SavedSelection = serde_json::from_slice(
             &self.read(&self.directory.join("saved-recovery-selection"), 8192)?,
@@ -2986,7 +3013,7 @@ impl SelectedOwner {
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        checked(&selection, &inputs)
+        checked(&selection, inputs)
     }
     /// Derive the original owner's request payer root from selected custody.
     /// This needs no financial-store lease and opens no signer or service.
@@ -3220,9 +3247,11 @@ impl SelectedOwner {
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        let state = if self.has_record(&self.directory.join("saved-recovery-selection"))? {
+        let state = if self.has_record(&self.directory.join("saved-kit-checked"))? {
             self.check_saved_recovery()?;
             setup::SetupState::ReadyToReceive
+        } else if self.has_record(&self.directory.join("saved-kit-exported"))? {
+            setup::SetupState::CheckSavedKit
         } else {
             setup::SetupState::SaveRecoveryKit
         };

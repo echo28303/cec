@@ -198,9 +198,13 @@ impl NativeWallet {
             1,
         )
         .map_err(refused)?;
+        // Protection can persist the signed candidate before its original saved
+        // kit/card passes semantic verification. Do not issue or project that
+        // candidate as receiving data until the owning read establishes Ready.
         let package = observation
             .bundle
             .as_ref()
+            .filter(|_| observation.setup_state == SetupState::ReadyToReceive)
             .map(|bytes| {
                 ReceivingPackage::authenticate_retained(
                     bytes,

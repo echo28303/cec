@@ -866,6 +866,12 @@ Create never precreates the ProtectedSetup destination to hold the locator.
 An attempted Create reopens the original custody; absence, corruption or ambiguity
 cannot fall back to another root. A custody anchor binds the intent once custody
 exists; initialized missing records refuse rather than silently recreate state.
+The ordinary desktop password Create uses the intent's existing context field
+to pin the installed network, configuration, profile and genesis before root
+creation, plus an optional installation digest authenticated by the native
+installer. Its setup ID deterministically names separate native CreateWallet
+and backend IDs. Earlier Create intents retain their encoding and acquire the
+context at initialization.
 The optional local anchor in inactive custody retains schema2 and changes no
 portable FullWallet bytes. Its interrupted update reconciles only that exact
 setup intent and original staging operation.

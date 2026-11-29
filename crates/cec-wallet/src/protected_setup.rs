@@ -1370,9 +1370,31 @@ impl ProtectedSetup {
                 if anchor != intent {
                     return Err(WalletError::RecoveryGuarded);
                 }
-                // Only the original owning initialization transition may be
-                // selected. Its validator retains root/key/allocation/context.
+                this.check_onboarding_create(allocation, namespace, label)?;
+                // Resume only an exact owning setup transition. These optional
+                // local views have their own validators for an interrupted
+                // first selection. The general initialization path refuses
+                // arbitrary pending changes to the same vault.
+                let mutation = this.vault.pending_payload_mutation().map_err(vault_error)?;
                 drop(this);
+                if mutation
+                    == Some(payload_mutation(
+                        id,
+                        allocation,
+                        b"copy-records-initialized-v1",
+                    ))
+                {
+                    return Self::open_copy_records_custody(directory, id, current);
+                }
+                if mutation
+                    == Some(payload_mutation(
+                        id,
+                        allocation,
+                        b"network-view-initialized-v1",
+                    ))
+                {
+                    return Self::open_network_view_custody(directory, id, current);
+                }
                 return Self::resume_initialization(directory, id, current);
             }
             let mutation =
@@ -1442,6 +1464,16 @@ impl ProtectedSetup {
     }
     pub fn generation(&self) -> u64 {
         self.vault.generation()
+    }
+
+    #[cfg(all(
+        test,
+        feature = "pndr-local-network-candidate",
+        feature = "local-fault-tests"
+    ))]
+    pub(crate) fn setup_audit_local_views_initialized(&self) -> Result<bool> {
+        let data = self.load()?;
+        Ok(data.copy_records_initialized && data.network_view_initialized.is_some())
     }
     pub(crate) fn configuration_check(
         &self,

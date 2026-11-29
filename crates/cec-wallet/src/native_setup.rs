@@ -1,16 +1,21 @@
 //! Small native onboarding composition. Setup records contain references and
 //! advice, never roots, passwords, live grants or financial authority. Owners
 //! still decide protection, import, saved-copy verification and currentness.
+use crate::native_network::{AccountRoute, NativeNetwork, NetworkConfiguration};
+use crate::native_receiving::{OriginalSetup, PolicyValidity, ReceivingDetails};
 use crate::native_restore_staging::{RestoreExpectations, RestoreOpening, StagedRestore};
 use crate::native_session::{
-    CopyRecords, ExchangeCheckers, ExchangeImportAction, ExchangeResult, NativeSecretSink,
-    NativeWallet, Session,
+    CopyRecords, ExchangeCheckers, ExchangeImportAction, ExchangeResult, NativeOpening,
+    NativeSecretSink, NativeWallet, Session,
 };
 use crate::paired_exchange::{ExchangeKind, PairingRequest};
 use crate::protected_records::{OVERHEAD, RecordPurpose, SelectedRecordKey};
 use crate::protected_setup::{Credential, ProtectedSetup, Protection};
 use crate::wallet_accounts::{AccountBinding, AccountContext};
-use crate::wallet_recovery_package::{OfflineChecker, files, portable::MethodMaterial};
+use crate::wallet_recovery_package::{
+    OfflineChecker, files,
+    portable::{MethodMaterial, random_package_id},
+};
 use crate::{Result, WalletError, pndr_owner_setup as setup};
 use cec_core::Id;
 use serde::{Deserialize, Serialize};
@@ -155,6 +160,8 @@ pub struct SetupIntent {
     create_label: Option<String>,
     context: Option<Context>,
     operation: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    installation: Option<Id>,
 }
 impl std::fmt::Debug for SetupIntent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -185,6 +192,7 @@ impl SetupIntent {
             create_label: Some(label.into()),
             context: None,
             operation: None,
+            installation: None,
         };
         v.validate()?;
         Ok(v)
@@ -211,6 +219,7 @@ impl SetupIntent {
             create_label: None,
             context: Some(context.into()),
             operation: Some(operation),
+            installation: None,
         };
         v.validate()?;
         Ok(v)
@@ -242,6 +251,7 @@ impl SetupIntent {
             create_label: None,
             context: Some(context.into()),
             operation: None,
+            installation: None,
         };
         v.validate()?;
         Ok(v)
@@ -252,6 +262,14 @@ impl SetupIntent {
         if let Some(c) = &self.context {
             c.validate()?;
         }
+        if let Some(installation) = self.installation {
+            require(
+                installation != [0; 32]
+                    && self.purpose == Purpose::Create
+                    && self.context.is_some()
+                    && matches!(self.protection, ProtectionChoice::Password { .. }),
+            )?;
+        }
         require(
             self.purpose == Purpose::Create
                 || matches!(self.protection, ProtectionChoice::Password { .. }),
@@ -261,7 +279,8 @@ impl SetupIntent {
                 self.allocation.is_some()
                     && self.namespace.is_some()
                     && self.label.is_some()
-                    && self.context.is_none()
+                    && self.operation.is_none()
+                    && self.context.is_some() == self.installation.is_some()
             }
             Purpose::Restore => {
                 self.context.is_some()
@@ -308,6 +327,7 @@ pub struct SetupProgress {
     pub purpose: Purpose,
     pub stage: Stage,
     pub context_pending: bool,
+    pub initial_allocated: bool,
     pub paused: bool,
     pub pending_original: bool,
     pub backup: BackupAdvice,
@@ -410,6 +430,16 @@ pub struct NativeSetup {
     unavailable: bool,
     access: Option<Access>,
 }
+
+/// Opened local owners for the original Derived account. No service or wallet
+/// runtime is started. The caller must retain the registered opening lifecycle.
+pub struct CreatedWallet {
+    pub wallet: NativeWallet,
+    pub session: Session,
+    pub network: NativeNetwork,
+    pub account: AccountRoute,
+    pub copies: CopyRecords,
+}
 impl std::fmt::Debug for NativeSetup {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("NativeSetup([REDACTED])")
@@ -422,6 +452,89 @@ pub fn fail_after_next_create() {
     FAIL_CREATE.store(true, Ordering::SeqCst);
 }
 impl NativeSetup {
+    /// Record one password Create against an independently selected context.
+    /// This is an inert intent until the caller explicitly creates the root.
+    pub fn begin_password_create(
+        locator: &Path,
+        destination: &Path,
+        label: &str,
+        slot: [u8; 16],
+        context: AccountContext,
+        installation: Id,
+    ) -> Result<Self> {
+        require(slot != [0; 16] && installation != [0; 32])?;
+        let mut intent = SetupIntent::create(
+            random_package_id()?,
+            random_package_id()?,
+            random_package_id()?,
+            random_package_id()?,
+            destination,
+            label,
+            ProtectionChoice::Password { slot },
+        )?;
+        intent.context = Some(context.into());
+        intent.installation = Some(installation);
+        ProtectedSetup::preflight_create(destination, intent.vault)?;
+        Self::begin(locator, intent)
+    }
+
+    /// Re-select only the password Create for this installation and full
+    /// operating context. Authentication of the retained root is separate.
+    pub fn open_password_create(
+        locator: &Path,
+        destination: &Path,
+        slot: [u8; 16],
+        context: AccountContext,
+        installation: Id,
+    ) -> Result<Self> {
+        let opened = Self::open(locator)?;
+        require(
+            opened.intent.purpose == Purpose::Create
+                && opened.intent.destination == destination
+                && opened.intent.protection == ProtectionChoice::Password { slot }
+                && opened.intent.context == Some(context.into())
+                && opened.intent.installation == Some(installation),
+        )?;
+        Ok(opened)
+    }
+
+    /// Stable native request/backend identities for this context-bound Create.
+    /// The installed network supplies the actual binding and operating tuple.
+    pub fn created_route_ids(&self) -> Result<([u8; 16], Id)> {
+        self.life.check()?;
+        require(self.intent.purpose == Purpose::Create && self.intent.installation.is_some())?;
+        let id = |domain: &[u8]| {
+            let mut hash = Sha256::new();
+            hash.update(domain);
+            hash.update(self.intent.id);
+            <Id>::from(hash.finalize())
+        };
+        Ok((
+            id(b"CEC-NATIVE-PASSWORD-CREATE-COMMAND-v1")[..16]
+                .try_into()
+                .map_err(refused)?,
+            id(b"CEC-NATIVE-PASSWORD-CREATE-BACKEND-v1"),
+        ))
+    }
+    fn check_created_route(
+        &self,
+        binding: &AccountBinding,
+        request: &setup::CreateWallet,
+    ) -> Result<()> {
+        let (command, backend) = self.created_route_ids()?;
+        require(
+            self.intent.context == Some(binding.context.into())
+                && request.directory == self.intent.destination.join("account")
+                && request.command_id == command
+                && request.transport == crate::pndr_recovery_kit::TransportMode::Off
+                && binding.backend.opaque_id == backend
+                && binding.backend.version == 1
+                && binding.backend.configuration == binding.context.configuration
+                && binding.backend.genesis == binding.context.genesis
+                && binding.backend.profile == binding.context.profile,
+        )
+    }
+
     pub fn begin(locator: &Path, intent: SetupIntent) -> Result<Self> {
         path_check(locator)?;
         intent.validate()?;
@@ -479,14 +592,20 @@ impl NativeSetup {
     fn attempted(&self) -> PathBuf {
         self.locator.with_extension("setup-attempted-v1")
     }
-    fn mark_attempted(&self) -> Result<()> {
-        let bytes = self.intent.digest()?;
-        if files::exists(&self.attempted())? {
-            require(files::read(&self.attempted(), 32)?.as_slice() == bytes)?;
-        } else {
-            files::publish_new(&self.attempted(), &bytes)?;
+    /// An absent marker is an inert intent only. Existing root custody or
+    /// malformed marker bytes still refuse a new attempt at the owning gate.
+    pub fn create_attempted(&self) -> Result<bool> {
+        self.life.check()?;
+        require(self.intent.purpose == Purpose::Create)?;
+        let marker = self.attempted();
+        if !files::exists(&marker)? {
+            return Ok(false);
         }
-        Ok(())
+        require(files::read(&marker, 32)?.as_slice() == self.intent.digest()?)?;
+        Ok(true)
+    }
+    fn mark_attempted(&self) -> Result<()> {
+        files::publish_new(&self.attempted(), &self.intent.digest()?)
     }
     fn record_path(&self, key: &SelectedRecordKey, revision: u32) -> PathBuf {
         key.root().join(format!(
@@ -695,6 +814,22 @@ impl NativeSetup {
         self.access = None;
         self.active()
     }
+    /// Reconcile and authenticate only the already attempted original. This
+    /// entry point holds no protection material capable of creating custody.
+    pub fn open_created_root(&mut self, current: Credential<'_>) -> Result<ProtectedSetup> {
+        self.active()?;
+        require(self.create_attempted()? && credential_matches(self.intent.protection, &current))?;
+        let custody = ProtectedSetup::open_onboarding(
+            &self.intent.destination,
+            self.intent.vault,
+            borrow(&current),
+            self.intent.digest()?,
+            self.intent.allocation.unwrap(),
+            self.intent.namespace.unwrap(),
+            self.intent.label.unwrap(),
+        )?;
+        self.acquire_created_root(custody, current)
+    }
     pub fn create_root(
         &mut self,
         protection: Protection<'_>,
@@ -702,9 +837,14 @@ impl NativeSetup {
     ) -> Result<ProtectedSetup> {
         self.advancing()?;
         require(self.intent.purpose == Purpose::Create)?;
-        require(protection_matches(self.intent.protection, &protection))?;
-        let attempted = files::exists(&self.attempted())?;
-        if !attempted {
+        require(
+            protection_matches(self.intent.protection, &protection)
+                && credential_matches(self.intent.protection, &current),
+        )?;
+        if self.create_attempted()? {
+            return self.open_created_root(current);
+        }
+        {
             require(
                 self.intent
                     .create_label
@@ -752,31 +892,24 @@ impl NativeSetup {
             }
         }
         self.mark_attempted()?;
-        let mut custody = if attempted {
-            // This is authentication of the retained original; missing/corrupt
-            // custody never falls back to create or generates a new root.
-            ProtectedSetup::open_onboarding(
-                &self.intent.destination,
-                self.intent.vault,
-                borrow(&current),
-                self.intent.digest()?,
-                self.intent.allocation.unwrap(),
-                self.intent.namespace.unwrap(),
-                self.intent.label.unwrap(),
-            )?
-        } else {
-            ProtectedSetup::create(
-                &self.intent.destination,
-                self.intent.vault,
-                protection,
-                self.intent.allocation.unwrap(),
-                self.intent.namespace.unwrap(),
-                self.intent
-                    .create_label
-                    .as_deref()
-                    .ok_or(WalletError::RecoveryGuarded)?,
-            )?
-        };
+        let custody = ProtectedSetup::create(
+            &self.intent.destination,
+            self.intent.vault,
+            protection,
+            self.intent.allocation.unwrap(),
+            self.intent.namespace.unwrap(),
+            self.intent
+                .create_label
+                .as_deref()
+                .ok_or(WalletError::RecoveryGuarded)?,
+        )?;
+        self.acquire_created_root(custody, current)
+    }
+    fn acquire_created_root(
+        &mut self,
+        mut custody: ProtectedSetup,
+        current: Credential<'_>,
+    ) -> Result<ProtectedSetup> {
         self.exact_custody(&custody)?;
         custody.check_onboarding_create(
             self.intent.allocation.unwrap(),
@@ -816,19 +949,27 @@ impl NativeSetup {
             self.intent.namespace.unwrap(),
             self.intent.label.unwrap(),
         )?;
-        let mut pending = self.state()?;
-        pending.pending = true;
-        self.update(pending)?;
+        let mut record = self.state()?;
+        if record.allocation.is_none() && !record.pending {
+            record.pending = true;
+            self.update(record.clone())?;
+        }
         let receipt = custody.allocate_initial_catalog(current)?;
         self.current = Some(custody.configuration_check()?);
         self.access = None;
         let digest = hash(&serde_json::to_vec(&receipt).map_err(refused)?);
-        let mut record = self.state()?;
-        require(record.allocation.is_none_or(|old| old == digest))?;
-        record.allocation = Some(digest);
-        record.owner = Some(custody.public_owner()?);
-        record.pending = false;
-        self.update(record)?;
+        let owner = custody.public_owner()?;
+        if let Some(original) = record.allocation {
+            require(original == digest && record.owner == Some(owner))?;
+            self.active()?;
+        } else {
+            // Refresh the revision after persisting the attempted allocation.
+            record = self.state()?;
+            record.allocation = Some(digest);
+            record.owner = Some(owner);
+            record.pending = false;
+            self.update(record)?;
+        }
         Ok(receipt)
     }
     pub fn initialize(
@@ -849,6 +990,9 @@ impl NativeSetup {
         )?;
         self.bind_context(binding, request, env, custody.public_owner()?)?;
         self.allocate_initial(custody, borrow(&current))?;
+        let mut pending = self.state()?;
+        pending.pending = true;
+        self.update(pending)?;
         let status = custody.initialize(current, binding, request, env)?;
         self.current = Some(custody.configuration_check()?);
         let mut r = self.state()?;
@@ -876,6 +1020,9 @@ impl NativeSetup {
         )?;
         let context: Context = binding.context.into();
         context.validate()?;
+        if self.intent.context.is_some() {
+            self.check_created_route(binding, request)?;
+        }
         let request_hash = hash(&setup::protected_request_bytes_for_owner(
             request,
             env,
@@ -941,6 +1088,108 @@ impl NativeSetup {
         }
         self.progress()
     }
+
+    /// The desktop registers this exact opening before acquiring a credential.
+    pub fn begin_created_wallet_opening(&self) -> Result<NativeOpening> {
+        require(self.create_attempted()? && self.intent.context.is_some())?;
+        NativeWallet::begin_open(&self.intent.destination, self.intent.vault)
+    }
+
+    /// Attach the genuinely enrolled Derived owner and the installed wallet
+    /// views. Only the optional installation-local view/copy owners initialize
+    /// on their first open. No provider, signer or operation actor is started.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attach_created_wallet(
+        &mut self,
+        opening: NativeOpening,
+        current: Credential<'_>,
+        binding: &AccountBinding,
+        request: &setup::CreateWallet,
+        env: &setup::SetupEnvironment<'_>,
+        configuration: NetworkConfiguration,
+    ) -> Result<CreatedWallet> {
+        opening.check_target(&self.intent.destination, self.intent.vault)?;
+        self.check_created_route(binding, request)?;
+        require(
+            binding.context == AccountContext::from_setup(env)
+                && binding.context == configuration.default_context(),
+        )?;
+        let mut custody = self.open_created_root(borrow(&current))?;
+        let record = self.state()?;
+        require(
+            !record.paused
+                && !record.pending
+                && record.allocation.is_some()
+                && matches!(
+                    record.stage,
+                    Stage::Enrolled | Stage::ProtectionChecked | Stage::Receiving
+                ),
+        )?;
+        self.check_context(request, env, custody.public_owner()?)?;
+        // Install the two local views before issuing the wallet's CURRENT-bound
+        // session. Their first initialization changes protected configuration.
+        self.life.check()?;
+        opening.check_target(&self.intent.destination, self.intent.vault)?;
+        drop(custody.open_copy_records(borrow(&current))?);
+        self.life.check()?;
+        opening.check_target(&self.intent.destination, self.intent.vault)?;
+        let mut network = NativeNetwork::open(&mut custody, borrow(&current), configuration)?;
+        let account = AccountRoute::authenticate(&custody, binding)?;
+        drop(custody);
+        self.life.check()?;
+        let (mut wallet, session) = opening.open(borrow(&current), binding, request, env)?;
+        let mut copies = wallet.open_copy_records(&session, current)?;
+        network.attach_native(&wallet, &session)?;
+        network.receiving_binding(&wallet, &session, &account)?;
+        self.refresh_copies(&wallet, &session, &mut copies)?;
+        self.life.publish(|| {
+            Ok(CreatedWallet {
+                wallet,
+                session,
+                network,
+                account,
+                copies,
+            })
+        })
+    }
+
+    /// Acquire actual original receiving policy into the standard guarded
+    /// native view. A completed kit, current signature and exact account are
+    /// required before persisting the setup's receiving stage.
+    pub fn acquire_created_receiving(
+        &mut self,
+        opened: &CreatedWallet,
+    ) -> Result<ReceivingDetails> {
+        let CreatedWallet {
+            wallet,
+            session,
+            network,
+            account,
+            ..
+        } = opened;
+        self.exact_native(wallet, session)?;
+        require(
+            self.intent.purpose == Purpose::Create
+                && self.intent.context == Some(account.context().into()),
+        )?;
+        let mut record = self.state()?;
+        let details = wallet.acquire_receiving(session, network, account)?;
+        let ready = details.publish(network, wallet, session, account, |view, package| {
+            view.original_setup == OriginalSetup::Completed
+                && view.original_protection_retained
+                && view.policy_validity == PolicyValidity::ValidAtObservedTime
+                && record.owner == Some(view.destination)
+                && package.is_some()
+        })?;
+        require(ready)?;
+        record.stage = Stage::Receiving;
+        self.update(record)?;
+        wallet
+            .authority
+            .publish_session(session, || self.life.publish(|| Ok(details)))
+            .map_err(refused)?
+    }
+
     pub fn protect(
         &mut self,
         wallet: &NativeWallet,
@@ -976,7 +1225,7 @@ impl NativeSetup {
         require(self.intent.purpose == Purpose::Create)?;
         let report = wallet
             .selected(session)?
-            .save_recovery(enrollment, output, card)?;
+            .save_recovery_guarded(enrollment, output, card, &|| self.active())?;
         wallet.authority.check_session(session).map_err(refused)?;
         self.active()?;
         Ok(report)
@@ -1073,7 +1322,8 @@ impl NativeSetup {
                     purpose: self.intent.purpose,
                     stage,
                     context_pending: self.intent.purpose == Purpose::Create
-                        && r.is_none_or(|r| r.context.is_none()),
+                        && matches!(stage, Stage::ContextPending | Stage::Custody),
+                    initial_allocated: r.is_some_and(|r| r.allocation.is_some()),
                     paused: r.is_some_and(|r| r.paused),
                     pending_original: r.is_some_and(|r| r.pending),
                     backup: self.backup,
@@ -1460,6 +1710,14 @@ fn context_identity(i: &cec_wallet_catalog::ImportedIdentity) -> Context {
     }
 }
 
+#[cfg(all(
+    test,
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests"
+))]
+#[path = "installed_setup_audit.rs"]
+mod installed_setup_audit;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1527,6 +1785,125 @@ mod tests {
             password: b"p",
         }
     }
+    #[test]
+    fn context_bound_password_create_reauthenticates_only_the_committed_original() {
+        let root = directory();
+        let locator = root.join("setup");
+        let destination = root.join("custody");
+        let context = AccountContext {
+            network: [11; 32],
+            configuration: [12; 32],
+            profile: [13; 32],
+            genesis: [14; 32],
+        };
+        let installation = [16; 32];
+        let select = || {
+            NativeSetup::open_password_create(
+                &locator,
+                &destination,
+                [7; 16],
+                context,
+                installation,
+            )
+        };
+        let mut setup = NativeSetup::begin_password_create(
+            &locator,
+            &destination,
+            "Wallet",
+            [7; 16],
+            context,
+            installation,
+        )
+        .unwrap();
+        let route_ids = setup.created_route_ids().unwrap();
+        let initial = setup.progress().unwrap();
+        assert!(initial.context_pending && !initial.initial_allocated);
+        assert!(!setup.create_attempted().unwrap());
+        assert!(setup.begin_created_wallet_opening().is_err());
+        assert!(setup.open_created_root(credential()).is_err());
+        assert!(!destination.exists());
+        let changed = AccountContext {
+            genesis: [15; 32],
+            ..context
+        };
+        assert!(
+            NativeSetup::open_password_create(
+                &locator,
+                &destination,
+                [7; 16],
+                changed,
+                installation
+            )
+            .is_err()
+        );
+        assert!(
+            NativeSetup::open_password_create(
+                &locator,
+                &destination,
+                [8; 16],
+                context,
+                installation
+            )
+            .is_err()
+        );
+        assert!(
+            NativeSetup::open_password_create(&locator, &destination, [7; 16], context, [17; 32])
+                .is_err()
+        );
+        assert!(
+            NativeSetup::open_password_create(
+                &locator,
+                &root.join("foreign"),
+                [7; 16],
+                context,
+                installation
+            )
+            .is_err()
+        );
+
+        // The durable root outlives the creating interaction and an unreceived
+        // acknowledgement. Restart authenticates the original before Allocate.
+        let custody = setup.create_root(protection(), credential()).unwrap();
+        let owner = setup.public_owner(&custody).unwrap();
+        drop(custody);
+        drop(setup);
+        let mut setup = select().unwrap();
+        assert!(setup.create_attempted().unwrap());
+        assert_eq!(setup.created_route_ids().unwrap(), route_ids);
+        assert!(
+            setup
+                .open_created_root(Credential::Password {
+                    slot: [7; 16],
+                    password: b"wrong",
+                })
+                .is_err()
+        );
+        let mut custody = setup.open_created_root(credential()).unwrap();
+        assert_eq!(setup.public_owner(&custody).unwrap(), owner);
+        assert!(!setup.progress().unwrap().initial_allocated);
+        let receipt = setup.allocate_initial(&mut custody, credential()).unwrap();
+        assert!(setup.progress().unwrap().initial_allocated);
+        // The same owning continuation also covers a lost first local copy
+        // selection encountered before the interactive wallet is attached.
+        crate::local_vault::fail_next_selection();
+        assert!(custody.open_copy_records(credential()).is_err());
+        drop(custody);
+        drop(setup);
+
+        let mut setup = select().unwrap();
+        let mut custody = setup.open_created_root(credential()).unwrap();
+        assert_eq!(setup.public_owner(&custody).unwrap(), owner);
+        assert!(setup.progress().unwrap().initial_allocated);
+        assert!(setup.allocate_initial(&mut custody, credential()).unwrap() == receipt);
+        assert!(custody.open_copy_records(credential()).is_ok());
+        setup.lifecycle_handle().lock();
+        assert!(setup.open_created_root(credential()).is_err());
+        assert!(setup.begin_created_wallet_opening().is_err());
+        drop(custody);
+        drop(setup);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn exact_original_pause_corruption_pure_view_and_lock() {
         let root = directory();

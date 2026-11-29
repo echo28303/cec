@@ -196,6 +196,12 @@ impl NativeOpening {
             shared: self.shared.clone(),
         }
     }
+    pub(crate) fn check_target(&self, directory: &Path, vault: Id) -> Result<()> {
+        if self.directory != directory || self.vault_id != vault {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.ensure_pending()
+    }
     #[cfg(test)]
     pub(crate) fn test_check_pending(&self) -> Result<()> {
         self.ensure_pending()
