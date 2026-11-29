@@ -1064,6 +1064,18 @@ impl InstalledSetup {
         let live = self.managed.as_ref().ok_or(WalletError::RecoveryGuarded)?;
         let context = AccountContext::from_setup(&self.environment());
         let term = review.as_ref().and_then(|review| review.term.as_ref());
+        macro_rules! stage {
+            ($name:literal, $result:expr) => {
+                $result.inspect_err(|error| {
+                    if term.is_some() {
+                        eprintln!(
+                            concat!("INSTALLED_PAYMENTS_START stage=", $name, " class={}"),
+                            error
+                        );
+                    }
+                })
+            };
+        }
         let check_term = || {
             if !current() {
                 return Err(WalletError::RecoveryGuarded);
@@ -1099,15 +1111,19 @@ impl InstalledSetup {
             }
             check_term()
         };
-        check(wallet)?;
+        stage!("CURRENT_SELECTION", check(wallet))?;
         if !wallet.runtime_is_finished() {
             return Err(WalletError::Busy);
         }
         let selected = self.selected(wallet, session)?;
-        let admission = self.owner_admission(selected)?;
+        let admission = stage!("ORIGINAL_ADMISSION", self.owner_admission(selected))?;
         let deadline = if let Some(term) = term {
-            if &TermSuccessor::load(self, selected, &admission)? != term {
-                return Err(WalletError::RecoveryGuarded);
+            let selected_term = stage!(
+                "SUCCESSOR_TERM",
+                TermSuccessor::load(self, selected, &admission)
+            )?;
+            if &selected_term != term {
+                return stage!("SUCCESSOR_TERM", Err(WalletError::RecoveryGuarded));
             }
             managed_deadline(term.view.valid_until, term.view.not_before)?
         } else {
@@ -1115,28 +1131,36 @@ impl InstalledSetup {
         };
         let trust_deadline = (Instant::now() + Duration::from_secs(120)).min(deadline);
         if let Some(term) = term {
-            term.check_settlement(self, &admission.genesis, &live.live_history, trust_deadline)?;
+            stage!(
+                "FUNDING_SETTLEMENT",
+                term.check_settlement(self, &admission.genesis, &live.live_history, trust_deadline)
+            )?;
         }
         let mut config = admission.runtime.ok_or(WalletError::RecoveryGuarded)?;
         if let Some(term) = term {
             config.services.required_until = term.view.valid_until;
         }
-        self.attach_receiver_discovery(
-            selected,
-            admission
-                .runtime_sha256
-                .ok_or(WalletError::RecoveryGuarded)?,
-            term.map(|term| term.receiver_discovery_sha256),
-            &mut config,
+        stage!(
+            "RECEIVER_EVIDENCE",
+            self.attach_receiver_discovery(
+                selected,
+                admission
+                    .runtime_sha256
+                    .ok_or(WalletError::RecoveryGuarded)?,
+                term.map(|term| term.receiver_discovery_sha256),
+                &mut config,
+            )
         )?;
         let guard = selected.directory().join("native-chain-guard");
         let state = selected.directory().join("runtime-client");
-        let pin = self.current_pin(&guard, term)?;
+        let pin = stage!("CURRENT_PIN", self.current_pin(&guard, term))?;
         let socket = config.socket.clone();
-        check(wallet)?;
-        wallet
-            .provision_chain_trust(session, admission.genesis, &pin, trust_deadline)
-            .map_err(|_| WalletError::History)?;
+        stage!("CURRENT_BEFORE_TRUST", check(wallet))?;
+        stage!(
+            "GUARDED_TRUST",
+            wallet.provision_chain_trust(session, admission.genesis, &pin, trust_deadline)
+        )
+        .map_err(|_| WalletError::History)?;
         // Once trust is installed, this session has consumed its Start
         // provisioning. Retire it on any later failure so normal reopen can
         // authenticate the same custody and its durable guard again.
@@ -1150,8 +1174,12 @@ impl InstalledSetup {
                 Err(_) => return Err(WalletError::Io),
             }
             if let Some(term) = term {
-                wallet
-                    .start_with_s18_successor(session, config, deadline, &term.view, check_term)?;
+                stage!(
+                    "OWNER_START",
+                    wallet.start_with_s18_successor(
+                        session, config, deadline, &term.view, check_term
+                    )
+                )?;
             } else {
                 wallet.start(session, config, deadline)?;
             }
