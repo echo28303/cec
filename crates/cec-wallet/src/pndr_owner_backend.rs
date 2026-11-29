@@ -356,6 +356,7 @@ pub(crate) fn check_staking_configuration(
 
 pub(crate) struct PndrOwnerBackendConfig {
     pub(crate) receive_only: bool,
+    pub(crate) s18_peer_intake: bool,
     pub(crate) receive_only_external_abort_trade: Option<Id>,
     pub(crate) crypto: Arc<NativeCrypto>,
     pub(crate) staking_config: Option<crate::cli::Config>,
@@ -10220,10 +10221,12 @@ impl Backend for PndrOwnerBackend {
             &request.command,
             TypedRuntimeCommand::ContactPayment { operation: Command::Confirm { .. } }
         );
-        if matches!(
-            request.command,
-            TypedRuntimeCommand::ContactPayment { operation: Command::Protection { .. } }
-        ) {
+        if !self.config.s18_peer_intake
+            && matches!(
+                request.command,
+                TypedRuntimeCommand::ContactPayment { operation: Command::Protection { .. } }
+            )
+        {
             return Ok(self.protection_command(request.command)
                 .unwrap_or_else(|error| RuntimeResponse::refused(code(&error))));
         }
@@ -10252,10 +10255,13 @@ impl Backend for PndrOwnerBackend {
             return Ok(RuntimeResponse::refused(ResponseCode::AuthorityGuarded));
         }
         if self.config.receive_only {
-            if !receive_only_command(
-                &request.command,
-                self.config.receive_only_external_abort_trade,
-            ) || (matches!(
+            let peer_balance_read = self.config.s18_peer_intake
+                && matches!(request.command, TypedRuntimeCommand::OrdinaryBalances);
+            if !(peer_balance_read
+                || receive_only_command(
+                    &request.command,
+                    self.config.receive_only_external_abort_trade,
+                )) || (matches!(
                 &request.command,
                 TypedRuntimeCommand::Sync
                     | TypedRuntimeCommand::ContactPayment {

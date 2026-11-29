@@ -44,6 +44,9 @@ impl ManagedPeerTermReview {
     pub fn successor(&self) -> &ManagedSuccessorView {
         &self.term.view
     }
+    pub(crate) fn deadline(&self) -> Result<Instant> {
+        managed_deadline(self.term.view.valid_until, self.term.view.not_before)
+    }
 }
 
 #[derive(Deserialize)]

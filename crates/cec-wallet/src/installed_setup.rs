@@ -1137,9 +1137,6 @@ impl InstalledSetup {
             )?;
         }
         let mut config = admission.runtime.ok_or(WalletError::RecoveryGuarded)?;
-        if let Some(term) = term {
-            config.services.required_until = term.view.valid_until;
-        }
         stage!(
             "RECEIVER_EVIDENCE",
             self.attach_receiver_discovery(

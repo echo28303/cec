@@ -1678,13 +1678,44 @@ pub(crate) fn retain_s18_peer_receiving_successor(
     trusted_now: u64,
     admit: impl Fn() -> Result<()>,
 ) -> Result<Vec<u8>> {
+    let _lease = selected.setup_lease()?;
+    s18_peer_receiving_successor(selected, genesis, review, trusted_now, Some(&admit))
+}
+
+/// The caller holds the protected setup lease. Intake may only use an
+/// already issued, authenticated contact successor belonging to this peer.
+#[cfg(all(
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+pub(crate) fn read_s18_peer_receiving_successor(
+    selected: &crate::protected_setup::SelectedOwner,
+    genesis: &ApplicationGenesis,
+    review: &crate::installed_setup::ManagedSuccessorView,
+    trusted_now: u64,
+) -> Result<()> {
+    s18_peer_receiving_successor(selected, genesis, review, trusted_now, None).map(|_| ())
+}
+
+#[cfg(all(
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+fn s18_peer_receiving_successor(
+    selected: &crate::protected_setup::SelectedOwner,
+    genesis: &ApplicationGenesis,
+    review: &crate::installed_setup::ManagedSuccessorView,
+    trusted_now: u64,
+    admit_issuance: Option<&dyn Fn() -> Result<()>>,
+) -> Result<Vec<u8>> {
     use crate::pndr_send_contact::CheckedReceivingPolicy;
     use crate::receiving_package::{ReceivingPackage, encode_history};
     use cec_crypto::pndr_contacts::BUNDLE_BODY_LEN;
 
     const TAG: &[u8] = b"CEC-GUI-S18-PEER-RECEIVE-SUCCESSOR\x01";
     const MAX: usize = TAG.len() + 32 + BUNDLE_BODY_LEN + 64;
-    let _lease = selected.setup_lease()?;
     let contact = S18OwnedContact::open(selected, genesis, S18ContactRole::PeerReceiving)?;
     let prior = CheckedReceivingPolicy::verify_archival_original(
         &contact.bundle,
@@ -1719,10 +1750,13 @@ pub(crate) fn retain_s18_peer_receiving_successor(
         )?;
         Ok(package)
     };
-    admit()?;
+    if let Some(admit) = admit_issuance {
+        admit()?;
+    }
     if selected.has_record(&path)? {
         return package(&selected.read(&path, MAX)?);
     }
+    let admit = admit_issuance.ok_or(WalletError::RecoveryGuarded)?;
     let issuer = contact.issuer()?;
     admit()?;
     let signature = issuer.sign_bundle(&body).map_err(|_| WalletError::Crypto)?;

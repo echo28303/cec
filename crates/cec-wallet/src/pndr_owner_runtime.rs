@@ -104,6 +104,15 @@ pub(crate) type SelectedBitcoinRuntime = std::convert::Infallible;
 pub(crate) type NativeReadyHook = Arc<dyn Fn() -> cec_api::Result<()> + Send + Sync>;
 type OwnedContactStartup<'a> =
     &'a dyn Fn(&mut WalletV2, &ApplicationGenesis, &PndrOwnerServices) -> crate::Result<()>;
+enum S18StartupUse<'a> {
+    Change(OwnedContactStartup<'a>),
+    PeerIntake(OwnedContactStartup<'a>),
+}
+struct S18ServiceStartup<'a> {
+    valid_until: u64,
+    admit: &'a dyn Fn() -> crate::Result<()>,
+    purpose: S18StartupUse<'a>,
+}
 pub(crate) type NativeResponseHook =
     Arc<dyn Fn(&cec_api::Response) -> cec_api::Result<()> + Send + Sync>;
 
@@ -2126,9 +2135,19 @@ pub(crate) fn fixture_stopped_s05_services(
     // Compose the same pinned recipient services used by managed Start.
     // Nothing starts the wallet runtime or consumes its release target.
     Ok(compose_after_genesis(
-        config, genesis, context, helper, Some(deadline),
-        None, None, None, Some(selected), None,
-    )?.services)
+        config,
+        genesis,
+        context,
+        helper,
+        Some(deadline),
+        None,
+        None,
+        None,
+        Some(selected),
+        None,
+        None,
+    )?
+    .services)
 }
 
 fn startup_configuration_diagnostic(stage: &'static str, error: impl std::fmt::Display) {
@@ -2233,6 +2252,7 @@ fn compose_after_genesis(
     supplemental_auditor: Option<WorkerPin>,
     protected: Option<&dyn ProtectedRuntimeCustody>,
     assurance: Option<crate::pndr_owner_services::EnrolledProtectionAssurance>,
+    reviewed_service_until: Option<u64>,
 ) -> Result<ComposedConfiguration> {
     let receive_only_external_abort_trade = config
         .receive_only_external_abort_trade_hex
@@ -2582,7 +2602,7 @@ fn compose_after_genesis(
         engine_genesis: config.engine_genesis.path.clone(),
         history_blocks: config.history_blocks.clone(),
         public_pages: config.public_pages.clone(),
-        required_until: service.required_until,
+        required_until: reviewed_service_until.unwrap_or(service.required_until),
     };
     let services = match custody {
         Some(custody) => PndrOwnerServices::new_protected(service_config, genesis.clone(), custody),
@@ -2760,6 +2780,7 @@ pub(crate) fn preflight_receiving_configuration(
         supplemental_auditor,
         None,
         None,
+        None,
     )?;
     if let Some(parent) = parent {
         let selected = crate::pndr_owner_backend::selected_abort_reply_parent(
@@ -2871,11 +2892,17 @@ impl OwnerRuntimeHandle {
         selected: &crate::protected_setup::SelectedOwner,
         deadline: Instant,
         authority: Arc<crate::interactive_authority::InteractiveAuthority>,
-        not_before: u64,
-        valid_until: u64,
+        review: &crate::installed_setup::ManagedSuccessorView,
+        peer_intake: bool,
         admit: impl Fn() -> crate::Result<()>,
     ) -> Result<Self> {
-        if valid_until != config.services.required_until {
+        use cec_core::pndr_dpos_s06_binding::{GUI_S18_R1_ROOT, financial_owner_root};
+        let role = if peer_intake { "p" } else { "q" };
+        let (not_before, valid_until) = (review.not_before, review.valid_until);
+        if selected.directory() != financial_owner_root(Path::new(GUI_S18_R1_ROOT), role) {
+            return Err(Error::Configuration);
+        }
+        if not_before < config.services.required_until || valid_until <= not_before {
             return Err(Error::Configuration);
         }
         let rotate =
@@ -2890,6 +2917,16 @@ impl OwnerRuntimeHandle {
                     &admit,
                 )
             };
+        let check_peer =
+            |_: &mut WalletV2, genesis: &ApplicationGenesis, services: &PndrOwnerServices| {
+                admit()?;
+                crate::pndr_owner_setup::read_s18_peer_receiving_successor(
+                    selected,
+                    genesis,
+                    review,
+                    services.trusted_now()?,
+                )
+            };
         Self::start_protected_selected(
             config,
             selected,
@@ -2898,7 +2935,15 @@ impl OwnerRuntimeHandle {
             None,
             None,
             None,
-            Some(&rotate),
+            Some(S18ServiceStartup {
+                valid_until,
+                admit: &admit,
+                purpose: if peer_intake {
+                    S18StartupUse::PeerIntake(&check_peer)
+                } else {
+                    S18StartupUse::Change(&rotate)
+                },
+            }),
         )
     }
 
@@ -2911,7 +2956,7 @@ impl OwnerRuntimeHandle {
         ready: Option<NativeReadyHook>,
         bitcoin: Option<SelectedBitcoinRuntime>,
         assurance: Option<crate::pndr_owner_services::EnrolledProtectionAssurance>,
-        contact_startup: Option<OwnedContactStartup<'_>>,
+        contact_startup: Option<S18ServiceStartup<'_>>,
     ) -> Result<Self> {
         if !authority.has_configuration_check() || !selected.recovered_start_admitted() {
             return Err(Error::Configuration);
@@ -3127,7 +3172,7 @@ impl OwnerRuntimeHandle {
         authority: Option<Arc<crate::interactive_authority::InteractiveAuthority>>,
         bitcoin: Option<SelectedBitcoinRuntime>,
         assurance: Option<crate::pndr_owner_services::EnrolledProtectionAssurance>,
-        contact_startup: Option<OwnedContactStartup<'_>>,
+        contact_startup: Option<S18ServiceStartup<'_>>,
     ) -> Result<Self> {
         if protected.is_some() != authority.is_some() || (bitcoin.is_some() && protected.is_none())
         {
@@ -3541,6 +3586,27 @@ impl OwnerRuntimeHandle {
         let managed_gui_swap = bitcoin.is_some()
             && genesis.ledger().descriptor().swaps_s09_local()
             && config.is_gui_s09_swap_owner();
+        // The selected custody already checked the untouched original kit term.
+        // Apply the current reviewed term only in operational service composition,
+        // after rechecking admission under the same protected setup lease.
+        let reviewed_service_until = if let Some(successor) = &contact_startup {
+            #[cfg(feature = "pndr-local-network-candidate")]
+            if !genesis
+                .ledger()
+                .descriptor()
+                .local_pndr_authorization()
+                .is_some_and(|permit| {
+                    permit.manifest()["schema_version"]
+                        == cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
+                })
+            {
+                return Err(Error::Configuration);
+            }
+            (successor.admit)().map_err(|_| Error::Configuration)?;
+            Some(successor.valid_until)
+        } else {
+            None
+        };
         let ComposedConfiguration {
             receive_only_external_abort_trade,
             contact,
@@ -3560,6 +3626,7 @@ impl OwnerRuntimeHandle {
             supplemental_auditor,
             protected,
             assurance,
+            reviewed_service_until,
         )
         .inspect_err(|error| {
             if genesis.ledger().descriptor().dpos_s02_candidate() {
@@ -3716,13 +3783,26 @@ impl OwnerRuntimeHandle {
                 },
             )?;
         }
-        if let Some(select_contact) = contact_startup {
-            select_contact(&mut wallet, &genesis, &services).map_err(|error| {
-                startup_configuration_diagnostic("S18_CONTACT_SUCCESSOR", error);
-                Error::Wallet
-            })?;
-            wallet.refresh_view(&mut view).map_err(|_| Error::Wallet)?;
-        }
+        let s18_peer_intake = if let Some(successor) = contact_startup {
+            match successor.purpose {
+                S18StartupUse::Change(rotate) => {
+                    rotate(&mut wallet, &genesis, &services).map_err(|error| {
+                        eprintln!("S18_CONTACT_STARTUP stage=ROTATE class={error}");
+                        Error::Wallet
+                    })?;
+                    wallet.refresh_view(&mut view).map_err(|_| Error::Wallet)?;
+                    false
+                }
+                S18StartupUse::PeerIntake(check) => {
+                    check(&mut wallet, &genesis, &services)
+                        .map_err(|_| Error::Configuration)?;
+                    true
+                }
+            }
+        } else {
+            false
+        };
+        let receive_only = config.receive_only || s18_peer_intake;
         drop(setup_lease);
         #[cfg(feature = "pndr-local-network-candidate")]
         if genesis.ledger().descriptor().dpos_b06_local()
@@ -3761,7 +3841,8 @@ impl OwnerRuntimeHandle {
             contact,
             services,
             PndrOwnerBackendConfig {
-                receive_only: config.receive_only,
+                receive_only,
+                s18_peer_intake,
                 receive_only_external_abort_trade,
                 crypto: genesis.crypto(),
                 staking_config,
@@ -3797,7 +3878,7 @@ impl OwnerRuntimeHandle {
             .check_chain_start()
             .map_err(|_| Error::Configuration)?;
         drop(startup_native_use);
-        let contact_recovery = if config.receive_only {
+        let contact_recovery = if receive_only {
             None
         } else {
             Some(

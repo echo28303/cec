@@ -1034,15 +1034,65 @@ impl NativeWallet {
                 config,
                 deadline,
                 self.authority.clone(),
-                review.not_before,
-                review.valid_until,
+                review,
+                false,
                 &admit,
             )
+            .inspect_err(|error| eprintln!("S18_SELECTED_START class={error}"))
             .map_err(managed_start_error)?;
         if admit().is_err() {
             let _ = handle.stop();
             return Err(WalletError::RecoveryGuarded);
         }
+        self.runtime = Some(handle);
+        Ok(())
+    }
+
+    /// Open the exact independent peer for intake during its existing renewed
+    /// receiving term. The actor and session remain restricted to observation.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn start_managed_peer_intake(
+        &mut self,
+        session: &Session,
+        install: &crate::installed_setup::InstalledSetup,
+        review: crate::installed_setup::ManagedPeerTermReview,
+        config: OwnerRuntimeConfig,
+        deadline: Instant,
+    ) -> Result<()> {
+        if self.recovered
+            || self.recovery_only
+            || self.runtime.is_some()
+            || self.shared_writer.is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let selected = self.selected_for_managed_start(session)?;
+        let route = selected.direct_service_route_revision()?;
+        let deadline = deadline.min(review.deadline()?);
+        let admit = || {
+            install.check_managed_peer_term(self, session, &review)?;
+            if Instant::now() >= deadline || selected.direct_service_route_revision()? != route {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            Ok(())
+        };
+        admit()?;
+        let handle = selected
+            .start_managed_with_s18_successor(
+                config,
+                deadline,
+                self.authority.clone(),
+                review.successor(),
+                true,
+                &admit,
+            )
+            .inspect_err(|error| eprintln!("S18_SELECTED_PEER_INTAKE class={error}"))
+            .map_err(managed_start_error)?;
+        if admit().is_err() {
+            let _ = handle.stop();
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.gui_receive_only = true;
         self.runtime = Some(handle);
         Ok(())
     }

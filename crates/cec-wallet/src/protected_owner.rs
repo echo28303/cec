@@ -3592,8 +3592,8 @@ impl SelectedOwner {
         config: crate::pndr_owner_runtime::OwnerRuntimeConfig,
         deadline: Instant,
         authority: std::sync::Arc<crate::interactive_authority::InteractiveAuthority>,
-        not_before: u64,
-        valid_until: u64,
+        review: &crate::installed_setup::ManagedSuccessorView,
+        peer_intake: bool,
         admit: impl Fn() -> Result<()>,
     ) -> crate::pndr_owner_runtime::Result<crate::pndr_owner_runtime::OwnerRuntimeHandle> {
         use crate::pndr_owner_runtime::{Error, OwnerRuntimeHandle};
@@ -3608,8 +3608,8 @@ impl SelectedOwner {
             self,
             deadline,
             authority,
-            not_before,
-            valid_until,
+            review,
+            peer_intake,
             admit,
         )
     }
