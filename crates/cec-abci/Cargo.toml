@@ -23,7 +23,7 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 prost = { version = "=0.13.5", default-features = false }
-tendermint-abci = "=0.40.4"
+tendermint-abci = "=0.41.0"
 tendermint-proto = { version = "=0.40.4", default-features = false }
 
 [[bin]]
