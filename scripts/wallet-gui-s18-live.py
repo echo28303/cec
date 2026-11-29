@@ -451,6 +451,14 @@ def included_height(history, candidate):
 def run_inside(selection, expected):
     need(os.getpid() <= 3 and SOURCE == CEC and digest(selection) == expected, "S18_OWNED_NAMESPACE")
     need(Path("/proc/net/dev").read_text().count(":") == 1, "S18_LOOPBACK_ONLY")
+    resources = s13.load("gui_s18_resource_policy", SOURCE / "scripts/cec_resource_policy.py")
+    policy = resources.load_policy()
+    envelope = resources.cpu_envelope(policy)
+    need(policy["config_sha256"] == RESOURCE_SHA, "S18_RESOURCE_POLICY_PIN")
+    write_json(ROOT / "namespace-resources.json", {
+        "config_sha256": policy["config_sha256"], "effective_cpu_threads": envelope["effective_cpu_threads"],
+        "online_logical_cpus": len(envelope["root_cpus"]),
+    })
     selected = read_json(selection)
     lab = s13.load("gui_s18_inner_lab", SOURCE / "scripts/cec-lab")
     ctl = s07.load_controller()
@@ -673,7 +681,10 @@ def launch(args):
     write_json(root / "backing.json", {"memory": str(memory), "main": str(main), "selection_sha256": args.sha256})
 
     info_read, info_write = os.pipe()
-    cmd = ["/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--clearenv", "--new-session",
+    # Retain the host cgroup namespace so resource admission can inspect every
+    # real parent quota through the read-only cgroup-v2 mount.
+    cmd = ["/usr/bin/bwrap", "--unshare-user", "--unshare-net", "--unshare-pid", "--unshare-ipc",
+           "--unshare-uts", "--die-with-parent", "--clearenv", "--new-session",
            "--info-fd", str(info_write), "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
            "--ro-bind", "/usr", "/usr", "--ro-bind", "/sys", "/sys", "--tmpfs", "/sys/firmware",
            "--tmpfs", "/sys/kernel", "--tmpfs", "/dev/shm",
