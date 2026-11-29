@@ -45,7 +45,7 @@ SERVICES = ("enrollment", "own-receive-enrollment", "writer-context", "own-recei
 SOCKETS = ("c.sock", "sa/m.sock", "sb/m.sock", "ra/m.sock", "rb/m.sock")
 TMP_DIRS = ("w", "p", "q", "r", "runtime-captures", "public-view")
 PROJECTION = Path("/tmp/s18-socket-projection")
-CONTINUATIONS = ("continuation-01", "continuation-02", "continuation-03")
+CONTINUATIONS = ("continuation-01", "continuation-02", "continuation-03", "continuation-04")
 ADMISSION_FILES = ("history-trust", "runtime.json", "live-authorization.json", "signature")
 s13 = __import__("wallet-w21-w27-s13")
 s07 = __import__("wallet-w16-w20-s07")
@@ -277,6 +277,12 @@ def clock_update(origin):
 def install_runtime(selection, permit, setup, until):
     desktop = ROOT / "desktop/source/account"
     q = ROOT / "q"
+    def installed_pin(name):
+        # The selected native account reads encrypted records through its
+        # protected owner. Bootstrap staging comes from that same owner's
+        # canonical view, so its digest must not commit the disk ciphertext.
+        raw = owner_file(ROOT / "w/q" / name, 65536)
+        return {"path": str(desktop / name), "sha256_hex": hashlib.sha256(raw).hexdigest()}
     recipients = {}
     for role in ("p", "r"):
         receive = file_pin(ROOT / f"w/{role}/receive-key.cipher")
@@ -288,12 +294,12 @@ def install_runtime(selection, permit, setup, until):
         "archive_codec": "dpos_i5_local_v1", "current_local_plan": file_pin(ROOT / "provider-setup-plan"),
         "endpoint_root": str(q), "enrollment": file_pin(q / "enrollment"),
         "receive_enrollment": file_pin(q / "own-receive-enrollment"),
-        "writer_context": file_pin(q / "writer-context"), "original": file_pin(desktop / "original"),
-        "replacement_bootstrap": None, "recovery_backend": file_pin(desktop / "recovery-backend"),
+        "writer_context": file_pin(q / "writer-context"), "original": installed_pin("original"),
+        "replacement_bootstrap": None, "recovery_backend": installed_pin("recovery-backend"),
         "clock": str(ROOT / "clock"), "recipients": recipients,
-        "sender_key_cipher": file_pin(desktop / "change-key.cipher"),
+        "sender_key_cipher": installed_pin("change-key.cipher"),
         "discovery_original": file_pin(q / "own-receive-original"),
-        "discovery_key_cipher": file_pin(desktop / "receive-key.cipher"),
+        "discovery_key_cipher": installed_pin("receive-key.cipher"),
         "required_until": until,
     }
     for field, role in (("archive_worker", "archive"), ("archive_verifier", "verifier"),
@@ -372,7 +378,7 @@ def project_provider():
              "S18_EXACT_PROJECTED_SOCKET_INODE")
 
 
-def publish_admission(history, selected, path, issuer, origin, setup):
+def publish_admission(history, selected, path, issuer, origin, setup, confirmation):
     admit = ROOT / "admission"
     permit = read_json(NATIVE / "pndr-local-authorization.json")
     require_setup_context = b"".join(bytes.fromhex(permit[name]) for name in
@@ -418,7 +424,6 @@ def publish_admission(history, selected, path, issuer, origin, setup):
         verify_signature(issuer, message, signature)
     else:
         stable_publish(signature, sign(issuer, message))
-    confirmation = ROOT / "installed-admission.json"
     facts = {
         "setup_sha256": hashlib.sha256(setup).hexdigest(), "original_sha256": setup[64:96].hex(),
         "history_sha256": hashlib.sha256(retained).hexdigest(),
@@ -550,8 +555,9 @@ def run_inside(selection, expected, retained=None, continuation=None):
         if continuation in CONTINUATIONS[1:]:
             need(retained["original_service_sha256"] == provider_snapshot(ROOT, ROOT),
                  "S18_EXACT_RETAINED_PROVIDER_BEFORE_START")
-        if continuation == CONTINUATIONS[2]:
-            need(retained["original_q_admission_sha256"] == admission_snapshot(ROOT, ROOT),
+        if continuation in CONTINUATIONS[2:]:
+            prior_admission = ROOT / "installed-admission.json" if continuation == CONTINUATIONS[2] else None
+            need(retained["original_q_admission_sha256"] == admission_snapshot(ROOT, ROOT, prior_admission),
                  "S18_EXACT_ORIGINAL_Q_SIGNED_ADMISSION")
             successor = retained["peer_executable"]
             peer = Path(successor["path"])
@@ -661,12 +667,15 @@ def run_inside(selection, expected, retained=None, continuation=None):
                 "provider_setup_inputs_sha256": retained["original_service_sha256"]["provider-setup-inputs"],
                 "selection_sha256": digest(record / "selection.json"),
             })
-        publish_admission(history, selected, installation, key, origin, setup)
-        if continuation == CONTINUATIONS[2]:
-            need(retained["original_q_admission_sha256"] == admission_snapshot(ROOT, ROOT),
+        admitted = (record / "current-admission.json" if continuation == CONTINUATIONS[3]
+                    else ROOT / "installed-admission.json")
+        publish_admission(history, selected, installation, key, origin, setup, admitted)
+        if continuation in CONTINUATIONS[2:]:
+            prior_admission = admitted if continuation == CONTINUATIONS[2] else None
+            need(retained["original_q_admission_sha256"] == admission_snapshot(ROOT, ROOT, prior_admission),
                  "S18_NO_REISSUE_OF_Q_SIGNED_ADMISSION")
         write_json(record / "managed-admission-ready.json", {
-            "installed_admission_sha256": digest(ROOT / "installed-admission.json"),
+            "installed_admission_sha256": digest(admitted),
             "continuation_sha256": digest(record / "selection.json"),
         })
         protect_request = record / "peer-protect-request.json"
@@ -706,7 +715,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
                     phase = "intake"
             if not active:
                 if protect_request.exists() and not os.path.lexists(protect_log):
-                    need(read_json(protect_request) == peer_protect_request(record, ROOT, peer)
+                    need(read_json(protect_request) == peer_protect_request(record, admitted, peer)
                          and not (ROOT / "peer-receiving.json").exists(), "S18_EXACT_PEER_PROTECT_REQUEST")
                     active, phase = peer_job("protect-peer", output=record), "protect-peer"
                 elif ((exchange / "receiving-share.bin").exists() and protect_join.exists()
@@ -857,10 +866,14 @@ def provider_snapshot(main, memory):
     return pins
 
 
-def admission_snapshot(main, memory):
+def admission_snapshot(main, memory, receipt=True):
     pins = {name: hashlib.sha256(owner_file(memory / "admission" / name, 65536)).hexdigest()
             for name in ADMISSION_FILES}
-    receipt = main / "installed-admission.json"
+    need(len(owner_file(memory / "admission/signature", 64)) == 64, "S18_EXACT_ED25519_SIGNATURE")
+    if receipt is None:
+        return pins
+    if receipt is True:
+        receipt = main / "installed-admission.json"
     pins[receipt.name] = hashlib.sha256(owner_file(receipt, 16384)).hexdigest()
     data = read_json(receipt)
     need(data["history_sha256"] == pins["history-trust"] and data["runtime_sha256"] == pins["runtime.json"]
@@ -871,11 +884,11 @@ def admission_snapshot(main, memory):
     return pins
 
 
-def peer_protect_request(record, main, peer):
+def peer_protect_request(record, admission, peer):
     return {"schema": "cec-wallet-gui-s18-peer-protect-request-v1",
             "continuation_sha256": digest(record / "selection.json"),
             "peer_executable_sha256": digest(peer),
-            "installed_admission_sha256": digest(main / "installed-admission.json")}
+            "installed_admission_sha256": digest(admission)}
 
 
 def resume(args):
@@ -884,8 +897,8 @@ def resume(args):
     maps = read_json(root / "backing.json")
     main, memory = Path(maps["main"]), Path(maps["memory"])
     need(main == root / "main" and memory == Path("/dev/shm/cec-gui-s18-r1-04"), "S18_CONTINUATION_BACKINGS")
-    count = 2 if args.after_peer_history else int(args.after_projection)
-    need((args.peer_image is not None) == (args.peer_sha256 is not None) == (count == 2),
+    count = 3 if args.after_peer_probe else 2 if args.after_peer_history else int(args.after_projection)
+    need((args.peer_image is not None) == (args.peer_sha256 is not None) == (count >= 2),
          "S18_EXPLICIT_PEER_SUCCESSOR_SELECTION")
     record = main / CONTINUATIONS[count]
     need(not os.path.lexists(record), "S18_FRESH_CONTINUATION_RECORD")
@@ -915,7 +928,7 @@ def resume(args):
         need(len(retained_rows) == count * 8 and terminal_rows[:count * 8] == retained_rows,
              "S18_RETAINED_PROCESS_HISTORY")
     need(stop["status"] == "STOPPED" and stop["history_preserved"] and stop["run_id"] == manifest["run_id"]
-         and joined["provider_exit"] == (0 if count else 1) and not joined["sockets_remaining"]
+         and joined["provider_exit"] == (1 if count in (0, 3) else 0) and not joined["sockets_remaining"]
          and joined["native_stop_sha256"] == digest(stop_input)
          and processes["run_id"] == stop["run_id"]
          and len(terminal_rows) == stop["process_records"] == (count + 1) * 8
@@ -958,8 +971,7 @@ def resume(args):
              and first["prior_warm_sha256"] == args.warm_sha256 and first["installation_sha256"] == install_pin
              and signed["replay_sha256"] == digest(previous / "authenticate-continuation.log")
              and signed["height"] > first["prior_signed_height"] and signed["successor_height"] == signed["height"] + 1
-             and signed_block.get("result", signed_block)["block_id"]["hash"].lower() == signed["successor_hash"]
-             and b"S17_MAILBOX_DRIVER PASS" in (previous / "provider.log").read_bytes(),
+             and signed_block.get("result", signed_block)["block_id"]["hash"].lower() == signed["successor_hash"],
              "S18_EXACT_CONTINUATION_AND_RETAINED_PROVIDER")
         recovery = {
             "prior_continuation_sha256": digest(previous / "selection.json"),
@@ -969,6 +981,9 @@ def resume(args):
             "original_service_sha256": provider_snapshot(main, memory),
         }
         controller_output = (previous / "controller.log").read_bytes()
+        provider_output = (previous / "provider.log").read_bytes()
+        need((b"S17_MAILBOX_DRIVER FAIL 7" in provider_output if count == 3 else
+              b"S17_MAILBOX_DRIVER PASS" in provider_output), "S18_EXPECTED_PROVIDER_TERMINAL")
         if count == 1:
             need(b"Invalid cross-device link" in controller_output, "S18_EXACT_PROJECTION_FAILURE")
         else:
@@ -978,19 +993,49 @@ def resume(args):
                  and peer_file.name == "send_financial" and peer_file.stat().st_mode & 0o100
                  and digest(peer_file) == args.peer_sha256
                  and args.peer_sha256 != selected["executable"]["sha256_hex"], "S18_EXACT_PEER_SUCCESSOR_IMAGE")
-            peer_failure = main / "peer-protect-peer.log"
+            peer_failure = (main / "peer-protect-peer.log" if count == 2 else previous / "peer-protect-peer.log")
             peer_output = owner_file(peer_failure, 8192)
-            need(b"S18_PROTECT_PEER_FAILED" in controller_output
-                 and b"gui_s18_installed.rs:142:" in peer_output and b"value: Network" in peer_output
-                 and not (main / "peer-receiving.json").exists()
-                 and not (main / "custody/p/account/history-trust").exists()
-                 and not (main / "custody/p/account/protection-context").exists(),
-                 "S18_PEER_PROVED_PREREQUISITE_FAILURE")
+            need(not (main / "peer-receiving.json").exists()
+                 and not (main / "custody/p/account/protection-context").exists(), "S18_PEER_NO_PROTECTED_PACKAGE")
             recovery.update({
-                "original_q_admission_sha256": admission_snapshot(main, memory),
                 "prior_peer_failure_sha256": hashlib.sha256(peer_output).hexdigest(),
                 "peer_executable": file_pin(peer_file),
             })
+            if count == 2:
+                need(b"S18_PROTECT_PEER_FAILED" in controller_output
+                     and b"gui_s18_installed.rs:142:" in peer_output and b"value: Network" in peer_output
+                     and not (main / "custody/p/account/history-trust").exists(), "S18_PEER_HISTORY_FAILURE")
+                recovery["original_q_admission_sha256"] = admission_snapshot(main, memory)
+            else:
+                joined_warm = args.joined_warm.resolve(strict=True)
+                warm3 = read_json(joined_warm)
+                cleanup3 = read_json(joined_warm.parent / "cleanup.json")
+                correction = previous / "admission-correction-v1/desktop-continuation.json"
+                corrected = read_json(correction)
+                current = admission_snapshot(main, memory, None)
+                checks = warm3["checks"]
+                need(joined_warm == root / "desktop-warm-03/journey.json" and digest(joined_warm) == args.joined_warm_sha256
+                     and warm3["result"] == "FAIL" and warm3["closed"] == [p["local"] for p in warm3["processes"]]
+                     and not cleanup3["forced"] and cleanup3["relay_socket_removed"]
+                     and all(name in checks for name in ("setup_complete", "managed_start", "original_recovery_files"))
+                     and warm3["bindings"]["selection_sha256"] == install_pin
+                     and warm3["bindings"]["namespace_sha256"] == digest(previous / "namespace.json")
+                     and corrected["namespace_sha256"] == digest(previous / "namespace.json")
+                     and corrected["installation_sha256"] == install_pin and corrected["original_setup_admission_sha256"] == handoff["setup-admission"]
+                     and corrected["corrected_runtime_sha256"] == current["runtime.json"]
+                     and corrected["corrected_signature_sha256"] == current["signature"]
+                     and all(first["original_q_admission_sha256"][name] == current[name]
+                             for name in ("history-trust", "live-authorization.json"))
+                     and (main / "custody/p/account/history-trust").is_file()
+                     and b"S18_PROVIDER_EXIT" in controller_output
+                     and b"gui_s18_installed.rs:153:" in peer_output and b"value: RecoveryGuarded" in peer_output
+                     and not (joined_warm.parent / "receiving-share.bin").exists()
+                     and (memory / "desktop/source/account/protection-ready").is_file()
+                     and (memory / "desktop/source/account/change-bundle").is_file(),
+                     "S18_SAME_PROTECTED_AND_JOINED_INSTALLED_OWNER")
+                recovery.update({"original_q_admission_sha256": current, "prior_correction_sha256": digest(correction),
+                                 "prior_namespace_sha256": digest(previous / "namespace.json"),
+                                 "prior_warm_sha256": args.joined_warm_sha256})
     else:
         diagnostics = root / "provider-plan-mode-diagnostic"
         need(stat.S_IMODE(metadata.st_mode) == 0o400 and not (main / "provider-setup-inputs").exists()
@@ -1046,7 +1091,7 @@ def launch_namespace(root, main, memory, selected, expected, *, record=None):
     for exact in [GUARD, RESOURCE, *sorted({Path(row["path"]) for row in
                   (selected["executable"], selected["wallet"], selected["history_helper"], *selected["workers"].values())})]:
         cmd += ["--ro-bind", str(exact), str(exact)]
-    if record is not None and record.name == CONTINUATIONS[2]:
+    if record is not None and record.name in CONTINUATIONS[2:]:
         peer = read_json(record / "selection.json")["peer_executable"]["path"]
         cmd += ["--ro-bind", peer, peer]
     cmd += ["--bind", str(main), str(ROOT)]
@@ -1144,13 +1189,15 @@ def plans(args):
         receipt = continuation / "namespace.json"
         selection = read_json(continuation / "selection.json")
         signed = read_json(continuation / "signed-resume.json")
-        admission = read_json(main / "installed-admission.json")
+        admitted = (continuation / "current-admission.json" if args.retained == CONTINUATIONS[3]
+                    else main / "installed-admission.json")
+        admission = read_json(admitted)
         ready_admission = read_json(continuation / "managed-admission-ready.json")
         need(selection["installation_sha256"] == digest(install)
              and signed["height"] > selection["prior_signed_height"]
              and admission["setup_sha256"] == selection["original_setup_admission_sha256"]
              and admission["runtime_sha256"] == digest(memory / "admission/runtime.json")
-             and ready_admission["installed_admission_sha256"] == digest(main / "installed-admission.json")
+             and ready_admission["installed_admission_sha256"] == digest(admitted)
              and ready_admission["continuation_sha256"] == digest(continuation / "selection.json")
              and len(owner_file(memory / "admission/signature", 64)) == 64,
              "S18_CONTINUATION_WITH_CURRENT_SIGNED_SUCCESSOR")
@@ -1165,7 +1212,9 @@ def plans(args):
         write_json(continuation / "desktop-continuation.json", {
             "schema": "cec-wallet-gui-s18-provider-continuation-v1", "same_original": True,
             "namespace_sha256": namespace["sha256"], "resumed_signed_anchor": signed,
-            "admission_sha256": digest(main / "installed-admission.json"),
+            "admission_sha256": digest(admitted),
+            **({"prior_correction_sha256": selection["prior_correction_sha256"]}
+               if args.retained == CONTINUATIONS[3] else {}),
             **{name: selection[name] for name in ("prior_namespace_sha256", "installation_sha256",
                 "original_setup_admission_sha256", "prior_stop_sha256", "prior_warm_sha256", "provider_plan_sha256")},
         })
@@ -1195,10 +1244,12 @@ def authorize_peer_protection(args):
     observed = read_json(receipt)
     ready = read_json(record / "managed-admission-ready.json")
     selected = read_json(record / "selection.json")
-    pin = (selected["peer_executable"] if args.continuation == CONTINUATIONS[2]
+    pin = (selected["peer_executable"] if args.continuation in CONTINUATIONS[2:]
            else read_json(main / "selection.json")["executable"])
     peer = Path(pin["path"])
-    request = peer_protect_request(record, main, peer)
+    admission = (record / "current-admission.json" if args.continuation == CONTINUATIONS[3]
+                 else main / "installed-admission.json")
+    request = peer_protect_request(record, admission, peer)
     need(ready["installed_admission_sha256"] == request["installed_admission_sha256"]
          and ready["continuation_sha256"] == request["continuation_sha256"]
          and request["peer_executable_sha256"] == pin["sha256_hex"]
@@ -1247,8 +1298,11 @@ def main():
     continuation = resumed.add_mutually_exclusive_group()
     continuation.add_argument("--after-projection", action="store_true")
     continuation.add_argument("--after-peer-history", action="store_true")
+    continuation.add_argument("--after-peer-probe", action="store_true")
     resumed.add_argument("--peer-image", type=Path)
     resumed.add_argument("--peer-sha256")
+    resumed.add_argument("--joined-warm", type=Path)
+    resumed.add_argument("--joined-warm-sha256")
     plan_parser = commands.add_parser("plans")
     plan_parser.add_argument("backing", type=Path)
     plan_parser.add_argument("--lane", choices=("create", "cold"), required=True)
