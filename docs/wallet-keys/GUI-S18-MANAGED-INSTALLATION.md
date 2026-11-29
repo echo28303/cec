@@ -12,7 +12,10 @@ Create, protected open and historical installed reads remain inert.
 
 Supply `public-retained/installation.json` at the exact native-selected run
 root and pass its SHA-256 from the trusted installer. Use schema
-`cec-isolated-linux-managed-installation-v1`. Select the independent admission
+`cec-isolated-linux-managed-installation-v2` for a new installation. It
+selects a one-hour original term and requires authenticated reduced receiver
+evidence before Start. Existing version 1 selections keep their historical
+scope. Select the independent admission
 public key, bootstrap authorization digest, signed H10 manifest digest and
 tip hash, pinned observer, funding origin `clock_seconds` and exact
 `funded_until`. The initial purpose-bound authorization uses
@@ -45,6 +48,18 @@ term. It selects the independently owned p payment route and the r
 enrollment required by the coordinator's original protection. The q
 own-receive arrangement uses the separate receive-enrollment and discovery
 bindings. Role r requires no desktop access or payment effects.
+
+For an initial version 2 installation, the issuer publishes
+`admission/receiver-endpoint-evidence-initial-v1` and
+`admission/receiver-discovery-initial-v1.json` before committing the original
+admission signature. The discovery object identifies the exact reduced
+receiver evidence and independently pinned read-worker executable. The
+detached Ed25519 signature covers the tag
+`CEC-GUI-S18-INITIAL-RECEIVER-DISCOVERY\x01`, followed by the raw installation,
+owner, original, full admission, runtime, receiver evidence, read-worker and
+UTF-8 worker path digests. The native app verifies the original enrollment,
+original recovery kit and both reader grants before displaying Start review.
+The reviewed sidecars must still hold the exact same bytes at admission.
 
 Initial Protect also authenticates the local change bundle and retains its
 history through the existing encrypted contact store. It checks the native
@@ -82,7 +97,9 @@ availability and reconciled original independently at their verified cuts.
 Retain the original installation, original admission and wallet setup
 locator. The expiry of a native action term and its signed contacts is
 separate from the provider's signed funded storage ceiling. A service
-successor consumes a new native consent and stays within that ceiling.
+successor consumes new native consent and ends at least one second before
+the provider's authenticated funding ceiling. The signed term is checked
+against the existing native provider capacity rule before review.
 It binds the original selected q and p owners, exact predecessor admission
 and settled funding to an authenticated current term. Keep the initial
 installation and funding admission discoverable for detached audits.
