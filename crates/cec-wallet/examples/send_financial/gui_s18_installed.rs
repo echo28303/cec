@@ -320,33 +320,71 @@ fn connect(
     workers: &Workers,
     mode: GuardMode,
 ) -> Arc<RuntimeClient> {
-    let height: u64 = load("peer-anchor.json");
-    trust(owner, env, height, mode);
-    let required_until = if root().join("admission/managed-successor-01.json").is_file() {
+    let renewed = if mode == GuardMode::Open
+        && root().join("admission/managed-successor-01.json").is_file()
+    {
         let renewal: Value = load("peer-receiving-successor.json");
         let install = peer_installation();
-        let review = install.review_managed_peer_term(&owner.wallet, &owner.session).unwrap();
+        let review = install
+            .review_managed_peer_term(&owner.wallet, &owner.session)
+            .unwrap();
         let term = review.successor();
         assert_eq!(renewal["proposal_sha256"], hex::encode(term.proposal_sha256));
         assert_eq!(renewal["valid_until"], term.valid_until);
-        term.valid_until
+        let original: Value = load("peer-receiving.json");
+        let contact = cec_api::id(original["contact_root"].as_str().unwrap()).unwrap();
+        let destination = cec_api::id(original["destination"].as_str().unwrap()).unwrap();
+        let bytes = hex::decode(renewal["package_hex"].as_str().unwrap()).unwrap();
+        let verified = verify_complete_receiving(
+            &bytes,
+            ContactPublicKey::parse(contact).unwrap(),
+            &payment_input_context(owner),
+            destination,
+            now(),
+        )
+        .unwrap();
+        let policy = verified.receiving();
+        let [parent, _] = policy.records() else {
+            panic!("expected the exact peer receiving successor and its original");
+        };
+        assert_eq!(
+            original["package_hex"],
+            hex::encode(encode_complete_receiving(parent).unwrap())
+        );
+        assert_eq!(original["bundle_id"], hex::encode(policy.parent()));
+        assert_eq!(original["delivery_generation"], policy.delivery_generation());
+        assert_eq!(renewal["contact_root"], hex::encode(policy.root()));
+        assert_eq!(renewal["destination"], hex::encode(policy.destination()));
+        assert_eq!(renewal["policy_generation"], policy.generation());
+        assert_eq!(renewal["delivery_generation"], policy.delivery_generation());
+        assert_eq!(renewal["bundle_id"], hex::encode(policy.bundle_id()));
+        assert_eq!(
+            renewal["policy_commitment"],
+            hex::encode(policy.policy_commitment())
+        );
+        assert_eq!(policy.issued_at(), term.not_before);
+        assert_eq!(policy.valid_until(), term.valid_until);
+        Some((install, review))
     } else {
-        funded_until()
+        None
     };
-    let config = runtime_config_for_role(owner, env, workers, required_until, None, Role::Payer);
+    let height: u64 = load("peer-anchor.json");
+    trust(owner, env, height, mode);
+    let config = runtime_config_for_role(owner, env, workers, funded_until(), None, Role::Payer);
     let actor = config.socket.clone();
     let state = owner.request.directory.join("runtime-client");
     if !state.exists() {
         mkdir(&state);
     }
-    owner
-        .wallet
-        .start(
-            &owner.session,
-            config,
-            Instant::now() + Duration::from_secs(300),
-        )
-        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(300);
+    if let Some((install, review)) = renewed {
+        owner
+            .wallet
+            .start_managed_peer_intake(&owner.session, &install, review, config, deadline)
+            .unwrap();
+    } else {
+        owner.wallet.start(&owner.session, config, deadline).unwrap();
+    }
     Arc::new(
         owner
             .wallet
