@@ -2,6 +2,7 @@
 use super::*;
 use cec_crypto::pndr_contacts::ContactPublicKey;
 use cec_wallet::{
+    installed_setup::InstalledSetup,
     native_network::{NativeOutgoingActivity, NativeOutgoingStatus},
     native_session::LifecycleEvent,
     native_share::{encode_complete_receiving, verify_complete_receiving},
@@ -46,6 +47,9 @@ pub(super) fn run(
         [flag, name, original, digest] if flag == "--phase" && name == "gui-s18-read-peer-original" => {
             read_peer_original(env, original, digest);
         }
+        [flag, name, review, approval] if flag == "--phase" && name == "gui-s18-renew-peer" => {
+            renew_peer(env, review, approval);
+        }
         [flag, name, original, digest]
             if flag == "--phase" && name == "gui-s18-installed-audit" =>
         {
@@ -53,6 +57,55 @@ pub(super) fn run(
         }
         _ => panic!("expected one selected S18 peer phase"),
     }
+}
+
+fn peer_installation() -> InstalledSetup {
+    let descriptor = root().join("public-retained/installation.json");
+    InstalledSetup::load(&descriptor, sha(&descriptor)).unwrap()
+}
+
+fn renew_peer(env: &SetupEnvironment<'_>, proposal_sha256: &str, approval_sha256: &str) {
+    let path = root().join("continuation-05/peer-renewal-approved.json");
+    let selected = fs::read(&path).unwrap();
+    assert_eq!(hex::encode(Sha256::digest(&selected)), approval_sha256);
+    let approved: Value = serde_json::from_slice(&selected).unwrap();
+    assert_eq!(approved["schema"], "cec-wallet-gui-s18-peer-renewal-approved-v1");
+    assert_eq!(approved["term_proposal_sha256"], proposal_sha256);
+    let mut owner = open_retained_owner(env);
+    let install = peer_installation();
+    let review = install.review_managed_peer_term(&owner.wallet, &owner.session).unwrap();
+    let terms = review.successor();
+    assert_eq!(hex::encode(terms.proposal_sha256), proposal_sha256);
+    assert_eq!(approved["valid_until"], terms.valid_until);
+    assert_eq!(approved["settled_candidate"], hex::encode(terms.settled_candidate));
+    let valid_until = terms.valid_until;
+    let original: Value = load("peer-receiving.json");
+    let contact = cec_api::id(original["contact_root"].as_str().unwrap()).unwrap();
+    let destination = cec_api::id(original["destination"].as_str().unwrap()).unwrap();
+    let bytes = owner.wallet.renew_managed_peer_receiving(
+        &owner.session,
+        &install,
+        review,
+        || fs::read(&path).is_ok_and(|current| current == selected),
+    ).unwrap();
+    let policy = ReceivingPackage::verify(
+        &bytes,
+        ContactPublicKey::parse(contact).unwrap(),
+        &payment_input_context(&owner),
+        destination,
+        now(),
+    ).unwrap();
+    assert!(policy.generation() > 1 && policy.records().len() == policy.generation() as usize);
+    assert_eq!(policy.delivery_generation(), original["delivery_generation"].as_u64().unwrap());
+    assert_eq!(policy.valid_until(), valid_until);
+    save("peer-receiving-successor.json", &json!({
+        "package_hex": hex::encode(encode_complete_receiving(&bytes).unwrap()),
+        "contact_root": hex::encode(policy.root()), "destination": hex::encode(policy.destination()),
+        "delivery_generation": policy.delivery_generation(), "policy_generation": policy.generation(),
+        "bundle_id": hex::encode(policy.bundle_id()), "policy_commitment": hex::encode(policy.policy_commitment()),
+        "valid_until": policy.valid_until(), "proposal_sha256": proposal_sha256,
+    }));
+    owner.wallet.close().unwrap();
 }
 
 fn read_peer_original(env: &SetupEnvironment<'_>, original: &str, request_sha256: &str) {
@@ -269,7 +322,18 @@ fn connect(
 ) -> Arc<RuntimeClient> {
     let height: u64 = load("peer-anchor.json");
     trust(owner, env, height, mode);
-    let config = runtime_config_for_role(owner, env, workers, funded_until(), None, Role::Payer);
+    let required_until = if root().join("admission/managed-successor-01.json").is_file() {
+        let renewal: Value = load("peer-receiving-successor.json");
+        let install = peer_installation();
+        let review = install.review_managed_peer_term(&owner.wallet, &owner.session).unwrap();
+        let term = review.successor();
+        assert_eq!(renewal["proposal_sha256"], hex::encode(term.proposal_sha256));
+        assert_eq!(renewal["valid_until"], term.valid_until);
+        term.valid_until
+    } else {
+        funded_until()
+    };
+    let config = runtime_config_for_role(owner, env, workers, required_until, None, Role::Payer);
     let actor = config.socket.clone();
     let state = owner.request.directory.join("runtime-client");
     if !state.exists() {

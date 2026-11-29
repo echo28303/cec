@@ -34,6 +34,9 @@ ROLES = {"p": "ordinary", "q": "ordinary", "r": "receive_only"}
 WINDOW = 3600
 HELD_TAG = b"CEC-ISOLATED-MANAGED-ADMISSION\x01"
 PIN_TAG = b"CEC-ISOLATED-MANAGED-HEADER-PIN\x01"
+TERM_TAG = b"CEC-ISOLATED-MANAGED-TERM-SUCCESSOR\x01"
+TERM_PIN_TAG = b"CEC-ISOLATED-MANAGED-SUCCESSOR-HEADER-PIN\x01"
+DISCOVERY_TAG = b"CEC-GUI-S18-RECEIVER-DISCOVERY\x01"
 S02_BUILD = "d9e155c6e6c0df5a689eef1f8dd0d537351fb1c2c8e9075abfb5f3accf0c5a99"
 GUARD = CEC.parent / "cec_subagents/dpos-source/.local/engine-guard-builds/s06-fast-v3-01/evidence/candidate-lock.json"
 RESOURCE = CEC.parent / "cec-support/config/resource-policy.json"
@@ -45,7 +48,8 @@ SERVICES = ("enrollment", "own-receive-enrollment", "writer-context", "own-recei
 SOCKETS = ("c.sock", "sa/m.sock", "sb/m.sock", "ra/m.sock", "rb/m.sock")
 TMP_DIRS = ("w", "p", "q", "r", "runtime-captures", "public-view")
 PROJECTION = Path("/tmp/s18-socket-projection")
-CONTINUATIONS = ("continuation-01", "continuation-02", "continuation-03", "continuation-04")
+PAID_CONTINUATION = "continuation-05"
+CONTINUATIONS = ("continuation-01", "continuation-02", "continuation-03", "continuation-04", PAID_CONTINUATION)
 ADMISSION_FILES = ("history-trust", "runtime.json", "live-authorization.json", "signature")
 s13 = __import__("wallet-w21-w27-s13")
 s07 = __import__("wallet-w16-w20-s07")
@@ -267,9 +271,9 @@ def bootstrap_selection(history, selected, issuer):
     return path, origin
 
 
-def clock_update(origin):
+def clock_update(origin, valid_until):
     now = int(time.time())
-    need(origin <= now < origin + WINDOW, "S18_SELECTED_ORIGINAL_TERM")
+    need(origin <= now < valid_until, "S18_SELECTED_ORIGINAL_TERM")
     with (ROOT / "clock").open("r+b", buffering=0) as clock:
         need(os.pwrite(clock.fileno(), now.to_bytes(8, "big"), 0) == 8, "S18_CLOCK_WRITE")
 
@@ -440,7 +444,7 @@ def publish_admission(history, selected, path, issuer, origin, setup, confirmati
         publish(confirmation, {**facts, "authenticated_history_height": history.last})
 
 
-def header_pin(history, issuer, installation):
+def header_pin(history, issuer, installation, successor=None):
     height = history.last
     if not history.fresh_successor(height):
         return
@@ -448,13 +452,78 @@ def header_pin(history, issuer, installation):
     raw = owner_file(NATIVE / f"independent-pin-{height}.json", 16384)
     sha = hashlib.sha256(raw).digest()
     destination = ROOT / "admission" / f"pin-{sha.hex()}.json"
-    if destination.exists():
+    envelope = ROOT / "admission/current-pin.json"
+    message = PIN_TAG + bytes.fromhex(digest(installation)) + sha
+    if successor is not None:
+        envelope = ROOT / "admission/successor-01-current-pin.json"
+        message = TERM_PIN_TAG + bytes.fromhex(digest(installation)) + successor + sha
+    if destination.exists() and envelope.exists() and read_json(envelope)["pin_b64"] == base64.b64encode(raw).decode():
         return
-    signature = sign(issuer, PIN_TAG + bytes.fromhex(digest(installation)) + sha)
-    publish(destination, raw, mode=0o400)
-    write_json(ROOT / "admission/current-pin.json",
+    signature = sign(issuer, message)
+    if not destination.exists():
+        publish(destination, raw, mode=0o400)
+    need(owner_file(destination, 16384) == raw, "S18_EXACT_IMMUTABLE_SIGNED_PIN_INPUT")
+    write_json(envelope,
                {"pin_b64": base64.b64encode(raw).decode(), "signature_hex": signature.hex()}, replace=True)
     write_json(ROOT / "peer-anchor.json", height, replace=True)
+
+
+def publish_paid_continuation(retained, record, key, setup, tick):
+    admit = ROOT / "admission"
+    observer = retained["receiver_worker"]
+    plan = retained["term_proposal"]
+    history_pin = bytes.fromhex(digest(admit / "history-trust"))
+    runtime_pin = bytes.fromhex(digest(admit / "runtime.json"))
+    predecessor = HELD_TAG + setup[:96] + history_pin + runtime_pin
+    verify_signature(key, predecessor, admit / "signature")
+    need(plan["predecessor_admission_sha256"] == hashlib.sha256(predecessor).hexdigest()
+         and digest(Path(observer["path"])) == observer["sha256_hex"], "S18_EXACT_RENEWAL_INPUT")
+    path = ROOT / "q/receiver-endpoint-evidence-v1"
+    process = isolated_child([observer["path"], "--project-gui-s18-receiver", path],
+                             "receiver-projection", record=record)
+    try:
+        wait_join(process, "receiver-projection", tick)
+    finally:
+        if process.poll() is None:
+            s13_setup.shut_down(process, Path(observer["path"]))
+    evidence = owner_file(path, 131072)
+    evidence_pin = hashlib.sha256(evidence).digest()
+    need(evidence.startswith(b"PNDRW09EV1") and evidence_pin.hex() == retained["receiver_evidence_sha256"],
+         "S18_EXACT_READ_ONLY_RECEIVING_PROJECTION")
+    worker_pin = bytes.fromhex(observer["sha256_hex"])
+    selected_path = hashlib.sha256(observer["path"].encode()).digest()
+    receiver_message = DISCOVERY_TAG + setup[:96] + runtime_pin + evidence_pin + worker_pin + selected_path
+    stable_publish(admit / "receiver-endpoint-evidence-v1", evidence)
+    discovery = canonical({
+        "schema": "cec-gui-s18-receiver-discovery-v1", "evidence_sha256": evidence_pin.hex(),
+        "worker": observer, "signature_hex": sign(key, receiver_message).hex(),
+    })
+    stable_publish(admit / "receiver-discovery-v1.json", discovery)
+    proposal = canonical({**plan, "receiver_discovery_sha256": hashlib.sha256(discovery).hexdigest()})
+    pin = hashlib.sha256(proposal).digest()
+    stable_publish(record / "term_proposal.json", proposal)
+    stable_publish(admit / "managed-successor-01.json", proposal)
+    stable_publish(admit / "managed-successor-01.sig", sign(key, TERM_TAG + pin))
+    return pin
+
+
+def publish_unchanged_funding(retained, successor, exchange):
+    term = retained["term_proposal"]
+    signed = retained["funding_signed_facts"]
+    original = read_json(ROOT / "peer-receiving.json")
+    need(successor["proposal_sha256"] == digest(ROOT / "admission/managed-successor-01.json")
+         and successor["valid_until"] == term["valid_until"] and successor["policy_generation"] > 1
+         and all(successor[name] == original[name] for name in
+                 ("contact_root", "destination", "delivery_generation", "policy_commitment"))
+         and successor["bundle_id"] != original["bundle_id"]
+         and successor["destination"] == term["owner_p"], "S18_SAME_PROTECTED_PEER_POLICY_SUCCESSION")
+    publish(ROOT / "peer-incoming-settlement.json", signed)
+    publish(exchange / "funded.json", {
+        "schema": "cec-wallet-gui-s18-funded-v1", "candidate": signed["candidate"],
+        "height": signed["height"], "output_index": signed["output_index"],
+        "principal": "50", "fee": "1", "installed_initial_atoms": "0", "onward_principal": "10", "onward_fee": "1",
+        "audit_sha256": term["funding_audit_sha256"], "peer_receiving": successor,
+    })
 
 
 def provider_plan(archive):
@@ -472,9 +541,16 @@ def isolated_child(argv, name, *, custody=None, record=ROOT):
     command = ["/usr/bin/bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--bind", str(ROOT), str(ROOT),
                "--proc", "/proc", "--dev", "/dev", "--tmpfs", str(ROOT / "issuer"), "--tmpfs", str(PROJECTION)]
     if custody != "installed":
-        command += ["--tmpfs", str(ROOT / "desktop"), "--ro-bind", "/dev/null", str(ROOT / "audit-password")]
-    if custody != "peer":
+        command += ["--perms", "0700", "--tmpfs", str(ROOT / "desktop"),
+                    "--ro-bind", "/dev/null", str(ROOT / "audit-password")]
+    if custody not in ("peer", "peer-renewal", "peer-intake"):
         command += ["--tmpfs", str(ROOT / "custody"), "--ro-bind", "/dev/null", str(ROOT / "password")]
+    if custody in ("peer-renewal", "peer-intake"):
+        command += ["--ro-bind", str(ROOT / "public-view/q"), str(ROOT / "q"),
+                    "--perms", "0700", "--tmpfs", str(ROOT / "w/q")]
+        if custody == "peer-intake":
+            route_cipher = str(ROOT / "w/q/receive-key.cipher")
+            command += ["--ro-bind", route_cipher, route_cipher]
     if custody == "installed":
         for role in ("p", "r"):
             command += ["--ro-bind", str(ROOT / f"public-view/w/{role}"), str(ROOT / f"w/{role}")]
@@ -512,6 +588,8 @@ def run_inside(selection, expected, retained=None, continuation=None):
     need(policy["config_sha256"] == RESOURCE_SHA, "S18_RESOURCE_POLICY_PIN")
     need((retained is None) == (continuation is None), "S18_EXACT_CONTINUATION_RECORD")
     record = ROOT if continuation is None else ROOT / continuation
+    paid = continuation == PAID_CONTINUATION
+    term_pin = None
     write_json(record / "namespace-resources.json", {
         "config_sha256": policy["config_sha256"], "effective_cpu_threads": envelope["effective_cpu_threads"],
         "online_logical_cpus": len(envelope["root_cpus"]),
@@ -546,6 +624,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
         plan = read_json(final_plan)
         installation = ROOT / "public-retained/installation.json"
         origin = read_json(installation)["clock_seconds"]
+        valid_until = retained["term_proposal"]["valid_until"] if paid else origin + WINDOW
         need(retained["installation_sha256"] == digest(installation)
              and retained["setup_selection_sha256"] == expected
              and retained["original_setup_handoff_sha256"] == setup_snapshot(ROOT)
@@ -562,7 +641,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
             successor = retained["peer_executable"]
             peer = Path(successor["path"])
             need(peer.is_file() and digest(peer) == successor["sha256_hex"], "S18_EXACT_PEER_SUCCESSOR_IMAGE")
-        clock_update(origin)
+        clock_update(origin, valid_until)
     runner = NATIVE / "bin/cec-lab-driver.py"
     lab = ctl.load("gui_s18_frozen_lab", runner)
     native = lab.Run(NATIVE)
@@ -586,7 +665,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
                  and history.checkpoint_hash(history.last) == retained["prior_signed_hash"],
                  "S18_CONTINUATION_ORIGINAL_NATIVE_RUN")
             while history.last < retained["prior_signed_height"] + 2:
-                clock_update(origin)
+                clock_update(origin, valid_until)
                 handover.tick()
                 height = ready(history)
                 if height is not None:
@@ -598,6 +677,14 @@ def run_inside(selection, expected, retained=None, continuation=None):
             replay = read_json(replay_log)
             need(replay["height"] == height and replay["native_tip_hex"] == history.checkpoint_hash(height)
                  and replay["state_hash_hex"] == history.checkpoint_state(height), "S18_SIGNED_CONTINUATION")
+            if paid:
+                proposal = retained["term_proposal"]
+                need(replay["operation_count"] == 1 and replay["monetary_records_complete"]
+                     and len(replay["monetary_records"]) == 1
+                     and replay["monetary_records"][0]["transaction"] == proposal["settled_candidate"]
+                     and replay["monetary_records"][0]["height"] == proposal["settled_height"]
+                     and history.checkpoint_hash(proposal["settled_height"] + 1) == proposal["successor_hash"],
+                     "S18_ONE_SIGNED_PAID_ORIGINAL_PRESERVED")
             ctl.save(lab, record / "signed-resume.json", {
                 "height": height, "hash": history.checkpoint_hash(height),
                 "successor_height": height + 1, "successor_hash": history.checkpoint_hash(height + 1),
@@ -606,17 +693,20 @@ def run_inside(selection, expected, retained=None, continuation=None):
         while not handover.tick():
             time.sleep(0.5)
         before = history.monetary_counts()
-        need(before == s07.expected_counters(0), "S18_ZERO_INITIAL_ADMISSIONS")
+        need(before == s07.expected_counters(0) or (paid and before == s07.expected_counters(1)),
+             "S18_CONTINUATION_INITIAL_ADMISSIONS")
         ctl.save(lab, record / "monetary-counters-before.json", before)
         if retained is None:
             need(not os.path.lexists(ROOT / "desktop/source"), "S18_INITIAL_INSTALLATION_EMPTY")
             installation, origin = bootstrap_selection(history, selected, issuer)
+            valid_until = origin + WINDOW
         else:
             setup = owner_file(ROOT / "w/q/setup-admission", 160)
             need(setup[:32].hex() == digest(installation)
                  and read_json(installation)["admission_public_key"] == issuer.hex(),
                  "S18_CONTINUATION_ORIGINAL_ISSUER_AND_OWNER")
-        header_pin(history, key, installation)
+        if not paid:
+            header_pin(history, key, installation)
         if retained is None:
             write_json(ROOT / "bringup.json", {
                 "schema": "cec-wallet-gui-s18-progressive-bringup-v1",
@@ -629,12 +719,13 @@ def run_inside(selection, expected, retained=None, continuation=None):
             print("S18 resumed original signed successor and retained q enrollment", flush=True)
 
         def tick():
-            clock_update(origin)
+            clock_update(origin, valid_until)
             handover.tick()
             height = ready(history)
             if height is not None:
                 history.advance(height - 1)
-                header_pin(history, key, installation)
+                if not paid or term_pin is not None:
+                    header_pin(history, key, installation, term_pin)
 
         def peer_job(name, *arguments, custody="peer", output=ROOT):
             return isolated_child([peer, selection, "--phase", f"gui-s18-{name}", *arguments],
@@ -667,13 +758,27 @@ def run_inside(selection, expected, retained=None, continuation=None):
                 "provider_setup_inputs_sha256": retained["original_service_sha256"]["provider-setup-inputs"],
                 "selection_sha256": digest(record / "selection.json"),
             })
-        admitted = (record / "current-admission.json" if continuation == CONTINUATIONS[3]
+        admitted = (record / "current-admission.json" if continuation in CONTINUATIONS[3:]
                     else ROOT / "installed-admission.json")
         publish_admission(history, selected, installation, key, origin, setup, admitted)
         if continuation in CONTINUATIONS[2:]:
             prior_admission = admitted if continuation == CONTINUATIONS[2] else None
             need(retained["original_q_admission_sha256"] == admission_snapshot(ROOT, ROOT, prior_admission),
                  "S18_NO_REISSUE_OF_Q_SIGNED_ADMISSION")
+        if paid:
+            term_pin = publish_paid_continuation(retained, record, key, setup, tick)
+            header_pin(history, key, installation, term_pin)
+            proposal = retained["term_proposal"]
+            admit = ROOT / "admission"
+            need((admit / "successor-01-current-pin.json").is_file(), "S18_FRESH_PAID_SUCCESSOR_HEADER_PIN")
+            write_json(record / "paid-renewal-ready.json", {
+                "schema": "cec-wallet-gui-s18-paid-renewal-ready-v1", "term_proposal_sha256": term_pin.hex(),
+                "term_signature_sha256": digest(admit / "managed-successor-01.sig"),
+                "receiver_discovery_sha256": digest(admit / "receiver-discovery-v1.json"),
+                "receiver_evidence_sha256": digest(admit / "receiver-endpoint-evidence-v1"),
+                **{name: proposal[name] for name in ("funding_audit_sha256", "funding_observation_sha256",
+                    "not_before", "valid_until", "settled_height", "settled_candidate", "successor_hash")},
+            })
         write_json(record / "managed-admission-ready.json", {
             "installed_admission_sha256": digest(admitted),
             "continuation_sha256": digest(record / "selection.json"),
@@ -681,6 +786,8 @@ def run_inside(selection, expected, retained=None, continuation=None):
         protect_request = record / "peer-protect-request.json"
         protect_log = record / "peer-protect-peer.log"
         protect_join = record / "peer-protect-result.json"
+        renewal_request = record / "peer-renewal-approved.json"
+        renewal_log = record / "peer-renew-peer.log"
 
         while not (exchange / "stop").exists():
             need(provider.poll() is None, "S18_PROVIDER_EXIT")
@@ -696,6 +803,16 @@ def run_inside(selection, expected, retained=None, continuation=None):
                         "request_sha256": digest(protect_request), "owner_log_sha256": digest(protect_log),
                         "package_sha256": digest(ready_package) if ok else None,
                     })
+                elif phase == "renew-peer":
+                    package = ROOT / "peer-receiving-successor.json"
+                    ok = result == 0 and package.is_file()
+                    write_json(record / "peer-renewal-result.json", {
+                        "result": "PASS" if ok else "FAIL", "exit": result,
+                        "approval_sha256": digest(renewal_request), "owner_log_sha256": digest(renewal_log),
+                        "package_sha256": digest(package) if ok else None,
+                    })
+                    if ok:
+                        publish_unchanged_funding(retained, read_json(package), exchange)
                 else:
                     need(result == 0, f"S18_{phase.upper()}_FAILED")
                 if phase == "audit":
@@ -711,14 +828,21 @@ def run_inside(selection, expected, retained=None, continuation=None):
                         "transaction_id": onward["candidate"], "height": onward["height"],
                         "successor_height": onward["signed_successor_height"], "audit_sha256": digest(audit),
                     })
-                    active = peer_job("intake", onward["candidate"], onward["height"])
+                    active = peer_job("intake", onward["candidate"], onward["height"],
+                                      custody="peer-intake" if paid else "peer")
                     phase = "intake"
             if not active:
-                if protect_request.exists() and not os.path.lexists(protect_log):
+                if paid and renewal_request.exists() and not os.path.lexists(renewal_log):
+                    approval = read_json(renewal_request)
+                    need(approval == peer_renewal_request(record, peer, term_pin.hex()),
+                         "S18_EXACT_CURRENT_PEER_RENEWAL_APPROVAL")
+                    active, phase = peer_job("renew-peer", term_pin.hex(), digest(renewal_request),
+                                             custody="peer-renewal", output=record), "renew-peer"
+                elif not paid and protect_request.exists() and not os.path.lexists(protect_log):
                     need(read_json(protect_request) == peer_protect_request(record, admitted, peer)
                          and not (ROOT / "peer-receiving.json").exists(), "S18_EXACT_PEER_PROTECT_REQUEST")
                     active, phase = peer_job("protect-peer", output=record), "protect-peer"
-                elif ((exchange / "receiving-share.bin").exists() and protect_join.exists()
+                elif (not paid and (exchange / "receiving-share.bin").exists() and protect_join.exists()
                       and read_json(protect_join)["result"] == "PASS"
                       and not (ROOT / "peer-fund-installed.log").exists()):
                     need(not (ROOT / "peer-incoming-original.json").exists(), "S18_PEER_ORIGINAL_ALREADY_RETAINED")
@@ -889,6 +1013,17 @@ def peer_protect_request(record, admission, peer):
             "continuation_sha256": digest(record / "selection.json"),
             "peer_executable_sha256": digest(peer),
             "installed_admission_sha256": digest(admission)}
+
+
+def peer_renewal_request(record, peer, term_pin):
+    term = read_json(record / "term_proposal.json")
+    ready = record / "paid-renewal-ready.json"
+    need(digest(record / "term_proposal.json") == term_pin
+         and read_json(ready)["term_proposal_sha256"] == term_pin
+         and term["not_before"] <= int(time.time()) < term["valid_until"], "S18_EXACT_CURRENT_PEER_TERM")
+    return {"schema": "cec-wallet-gui-s18-peer-renewal-approved-v1", "term_proposal_sha256": term_pin,
+            "valid_until": term["valid_until"], "settled_candidate": term["settled_candidate"],
+            "peer_executable_sha256": digest(peer), "ready_receipt_sha256": digest(ready)}
 
 
 def resume(args):
@@ -1068,6 +1203,166 @@ def resume(args):
     return launch_namespace(root, main, memory, selected, maps["selection_sha256"], record=record)
 
 
+def paid_continuation_inputs(main, memory, previous, warm):
+    retired_namespace(previous / "namespace.json")
+    stopped = read_json(previous / "native-stop.log")
+    joined = read_json(previous / "joined.json")
+    processes_path = main / "native/processes.json"
+    processes = read_json(processes_path)
+    terminal = processes["processes"]
+    old = read_json(previous / "prior-processes.json")["processes"]
+    receipt = read_json(warm)
+    cleanup = read_json(warm.parent / "cleanup.json")
+    need(joined["provider_exit"] == 0 and joined["sockets_remaining"] == []
+         and joined["native_stop_sha256"] == digest(previous / "native-stop.log")
+         and stopped["status"] == "STOPPED" and stopped["history_preserved"]
+         and processes["run_id"] == stopped["run_id"] == read_json(main / "native/manifest.json")["run_id"]
+         and processes["manifest_sha256"] == digest(main / "native/manifest.json")
+         and len(terminal) == stopped["process_records"] == len(old) + 8 and terminal[:len(old)] == old
+         and all(row["terminal"] == "STOPPED_PIDFD_EXIT_OBSERVED" for row in terminal)
+         and read_json(previous / "monetary-counters-after.json") == s07.expected_counters(1),
+         "S18_PAID_ORIGINAL_CHAIN_AND_WRITERS_JOINED")
+    for app in receipt["processes"]:
+        identity = app["host"]
+        try:
+            current = s13_setup.proc_identity(identity["pid"])
+        except FileNotFoundError:
+            continue
+        need((current["boot_id"], current["start_ticks"]) != (identity["boot"], identity["start_ticks"]),
+             "S18_PRIOR_PAID_DESKTOP_PROCESS_JOINED")
+    installed = memory / "desktop/source/account"
+    need(not cleanup["forced"] and cleanup["relay_socket_removed"]
+         and not any(os.path.lexists(path) for path in (installed / "actor.sock", memory / "desktop/desktop.sock",
+                                                       main / "custody/p/account/actor.sock"))
+         and any(row["state"] == "pending" for row in receipt["checks"]["incoming_acquisitions"])
+         and set(path.name for path in (main / "exchange").iterdir()) == {"receiving-share.bin"},
+         "S18_JOINED_PRIOR_DISCOVERY_AND_RETAINED_RECEIVING_EXPORT")
+    return processes_path
+
+
+def resume_paid(args):
+    root = args.backing.resolve(strict=True)
+    need(root == SOURCE / ".local/gui-s18-r1-04", "S18_OWNED_PAID_ORIGINAL_ROOT")
+    maps = read_json(root / "backing.json")
+    main, memory = Path(maps["main"]), Path(maps["memory"])
+    need(main == root / "main" and memory == Path("/dev/shm/cec-gui-s18-r1-04"), "S18_CONTINUATION_BACKINGS")
+    previous, record = main / CONTINUATIONS[3], main / PAID_CONTINUATION
+    need(not os.path.lexists(record), "S18_NEW_PAID_CONTINUATION")
+    warm = args.warm.resolve(strict=True)
+    need(warm == root / "desktop-warm-05-incoming/journey.json" and digest(warm) == args.warm_sha256,
+         "S18_EXACT_PRIOR_PAID_DESKTOP")
+    processes = paid_continuation_inputs(main, memory, previous, warm)
+    selected, _, _ = select_build(main / "selection.json", maps["selection_sha256"], retained=True)
+    prior = read_json(previous / "selection.json")
+    install = main / "public-retained/installation.json"
+    old_until = read_json(install)["funded_until"]
+    now = int(time.time())
+    horizon_path = root / "provider-horizon-v1.json"
+    horizon = read_json(horizon_path)
+    need(digest(horizon_path) == args.horizon_proof_sha256
+         and horizon["schema"] == "cec-wallet-gui-s18-original-provider-horizon-v1"
+         and set(horizon["checked"]) == {"p", "q"}
+         and all(row["origin"] == read_json(install)["clock_seconds"]
+                 and row["verified_through"] >= args.valid_until
+                 and row["inputs_sha256"] == {name: digest(memory / role / name) for name in
+                     ("original", "enrollment", "original-recovery-kit", "sa/config", "sb/config")}
+                 for role, row in horizon["checked"].items())
+         and old_until <= now < args.valid_until, "S18_EXACT_REQUESTED_SUCCESSOR_TERM_AND_AUTHENTICATED_HORIZON")
+    setup = setup_snapshot(memory)
+    current = admission_snapshot(main, memory, None)
+    service_snapshot = provider_snapshot(main, memory)
+    need(current == prior["original_q_admission_sha256"] and setup == prior["original_setup_handoff_sha256"]
+         and service_snapshot == prior["original_service_sha256"] and digest(install) == prior["installation_sha256"]
+         and read_json(warm)["bindings"]["selection_sha256"] == digest(install)
+         and read_json(warm)["bindings"]["namespace_sha256"] == digest(previous / "namespace.json")
+         and file_pin(main / "provider-setup-plan")["sha256_hex"] == prior["provider_plan_sha256"],
+         "S18_IMMUTABLE_PAID_ACCOUNT_AND_PROVIDER_SELECTION")
+    def selected_image(path, digest_hex, name):
+        expected_directory = SOURCE.parent / "cec-tauri/.local/s18-build"
+        need(path.resolve(strict=True) == path and path.parent.parent == expected_directory and path.name == name
+             and digest(path) == digest_hex and path.stat().st_mode & 0o100, "S18_PAID_SUCCESSOR_COMPILER_IMAGE")
+        return file_pin(path)
+    peer = selected_image(args.peer_image, args.peer_sha256, "send_financial")
+    receiver = selected_image(args.receiver_worker, args.receiver_sha256, "s17-coordinator")
+    need(receiver["sha256_hex"] != selected["workers"]["provider"]["sha256_hex"], "S18_SEPARATE_DISCOVERY_ONLY_WORKER")
+    projection_path = root / "offline-receiver-projection-probe-v1/projection-readback.json"
+    projection = read_json(projection_path)
+    need(digest(projection_path) == args.receiver_probe_sha256
+         and projection["worker_sha256"] == receiver["sha256_hex"] and projection["provider_processes_started"] == 0,
+         "S18_EXACT_ORIGINAL_RECEIVING_PROJECTION_PROBE")
+    stopped_peer = root / "detached-peer-original-v1"
+    audit_path = stopped_peer / "verified-original.json"
+    obs_path = stopped_peer / "peer-incoming-stopped-observation.json"
+    funding = read_json(audit_path)
+    observation = read_json(obs_path)
+    p_request = read_json(main / "peer-incoming-original.json")
+    replay_path = previous / "independent-funding-h126-r2.log"
+    replay = read_json(replay_path)
+    [effect] = replay["monetary_records"]
+    signed = replay["signed_state_checkpoint"]
+    initial_package = digest(main / "exchange/receiving-share.bin")
+    need(digest(audit_path) == args.funding_audit_sha256 and digest(obs_path) == funding["observed_sha256"]
+         and digest(replay_path) == funding["replay_sha256"]
+         and funding["schema"] == "cec-wallet-gui-s18-peer-original-signed-cut-v1"
+         and funding["amounts"] == {"principal": 50, "fee": 1}
+         and funding["ordinary_submissions"] == 1 and replay["operation_count"] == 1 and effect["fee"] == 1
+         and p_request["original"] == observation["original"] and p_request["request_sha256"] == observation["request_sha256"]
+         and p_request["recipient_package_sha256"] == observation["recipient_package_sha256"] == initial_package
+         and observation["proof_dispatched"] and observation["initial_protection"] == "established"
+         and effect["transaction"] == funding["candidate"] == observation["candidate"]
+         and effect["height"] == funding["height"] == signed["height"]
+         and funding["signed_successor"] == signed["signed_follow_on_height"] == effect["height"] + 1,
+         "S18_EXACT_PAID_ORIGINAL_BEFORE_RUNTIME_RENEWAL")
+    permit = read_json(memory / "admission/live-authorization.json")
+    original_q = owner_file(memory / "w/q/setup-admission", 160)
+    peer_key = permit["pndr_binding"]["owners"][0]["owner_key_hex"]
+    need(permit["pndr_binding"]["owners"][1]["owner_key_hex"] == original_q[32:64].hex()
+         and read_json(main / "peer-receiving.json")["destination"] == peer_key, "S18_EXACT_P_AND_Q_RENEWAL_ROLES")
+    parent = HELD_TAG + original_q[:96] + bytes.fromhex(current["history-trust"] + current["runtime.json"])
+    proposal = {
+        "schema": "cec-isolated-linux-managed-term-successor-v1", "version": 1,
+        "installation_sha256": digest(install), "predecessor_admission_sha256": hashlib.sha256(parent).hexdigest(),
+        "owner_q": original_q[32:64].hex(), "original_q_sha256": original_q[64:96].hex(), "owner_p": peer_key,
+        "original_p_sha256": horizon["checked"]["p"]["inputs_sha256"]["original"],
+        "funding_original_id": observation["original"], "funding_request_sha256": observation["request_sha256"],
+        "funding_recipient_package_sha256": initial_package, "funding_observation_sha256": digest(obs_path),
+        "funding_audit_sha256": digest(audit_path), "settled_candidate": effect["transaction"],
+        "settled_height": effect["height"], "settled_index": effect["index"], "settled_fee": effect["fee"],
+        "successor_hash": signed["signed_follow_on_block_hash_hex"], "not_before": now, "valid_until": args.valid_until,
+    }
+    signed_facts = {
+        "original": observation["original"], "request_sha256": observation["request_sha256"],
+        "candidate": effect["transaction"], "height": effect["height"], "output_index": 0,
+        "recipient_commitment": effect["outputs"][0], "change_commitment": effect["outputs"][1],
+        "nullifier": effect["nullifiers"][0], "principal": observation["principal"], "fee": effect["fee"],
+        "change": 1000 - observation["principal"] - effect["fee"], "initial_protection": observation["initial_protection"],
+        "signed_successor": signed["signed_follow_on_height"], "signed_successor_hash": proposal["successor_hash"],
+        "stopped_owner_observation_sha256": proposal["funding_observation_sha256"],
+        "independent_replay_sha256": funding["replay_sha256"],
+    }
+    latest = max(int(path.stem.split("-")[1]) for path in (main / "history").glob("commit-*.json"))
+    last = read_json(main / f"history/block-{latest}.json")
+    anchor = last.get("result", last)["block_id"]["hash"].lower()
+    need(latest > signed["signed_follow_on_height"], "S18_PAID_ORIGINAL_FRESHER_RETAINED_CUT")
+    record.mkdir(mode=0o700)
+    publish(record / "prior-processes.json", processes.read_bytes(), mode=0o400)
+    write_json(record / "selection.json", {
+        "schema": "cec-wallet-gui-s18-paid-continuation-selection-v1", "term_proposal": proposal,
+        "funding_signed_facts": signed_facts,
+        "prior_namespace_sha256": digest(previous / "namespace.json"), "prior_warm_sha256": args.warm_sha256,
+        "prior_stop_sha256": digest(previous / "native-stop.log"), "prior_signed_height": latest, "prior_signed_hash": anchor,
+        "native_run_id": prior["native_run_id"], "provider_plan_sha256": prior["provider_plan_sha256"],
+        "installation_sha256": prior["installation_sha256"], "setup_selection_sha256": maps["selection_sha256"],
+        "original_setup_admission_sha256": setup["setup-admission"], "original_setup_handoff_sha256": setup,
+        "original_q_admission_sha256": current, "original_service_sha256": service_snapshot,
+        "peer_executable": peer, "receiver_worker": receiver, "prior_correction_sha256": prior["prior_correction_sha256"],
+        "receiver_evidence_sha256": projection["output_sha256"],
+        "original_provider_horizon_sha256": args.horizon_proof_sha256,
+        "controller_source_sha256": digest(Path(__file__)), "controller_source": git("rev-parse", "HEAD"),
+    })
+    return launch_namespace(root, main, memory, selected, maps["selection_sha256"], record=record)
+
+
 def launch_namespace(root, main, memory, selected, expected, *, record=None):
     info_read, info_write = os.pipe()
     # Retain the host cgroup namespace so resource admission can inspect every
@@ -1092,8 +1387,12 @@ def launch_namespace(root, main, memory, selected, expected, *, record=None):
                   (selected["executable"], selected["wallet"], selected["history_helper"], *selected["workers"].values())})]:
         cmd += ["--ro-bind", str(exact), str(exact)]
     if record is not None and record.name in CONTINUATIONS[2:]:
-        peer = read_json(record / "selection.json")["peer_executable"]["path"]
+        selection = read_json(record / "selection.json")
+        peer = selection["peer_executable"]["path"]
         cmd += ["--ro-bind", peer, peer]
+        if record.name == PAID_CONTINUATION:
+            worker = selection["receiver_worker"]["path"]
+            cmd += ["--ro-bind", worker, worker]
     cmd += ["--bind", str(main), str(ROOT)]
     for name in (*TMP_DIRS, "admission", "desktop", "issuer", "clock"):
         cmd += ["--bind", str(memory / name), str(ROOT / name)]
@@ -1189,7 +1488,7 @@ def plans(args):
         receipt = continuation / "namespace.json"
         selection = read_json(continuation / "selection.json")
         signed = read_json(continuation / "signed-resume.json")
-        admitted = (continuation / "current-admission.json" if args.retained == CONTINUATIONS[3]
+        admitted = (continuation / "current-admission.json" if args.retained in CONTINUATIONS[3:]
                     else main / "installed-admission.json")
         admission = read_json(admitted)
         ready_admission = read_json(continuation / "managed-admission-ready.json")
@@ -1201,6 +1500,17 @@ def plans(args):
              and ready_admission["continuation_sha256"] == digest(continuation / "selection.json")
              and len(owner_file(memory / "admission/signature", 64)) == 64,
              "S18_CONTINUATION_WITH_CURRENT_SIGNED_SUCCESSOR")
+        if args.retained == PAID_CONTINUATION:
+            lease = read_json(continuation / "paid-renewal-ready.json")
+            worker = selection["receiver_worker"]
+            path = Path(worker["path"])
+            need(lease["term_proposal_sha256"] == digest(memory / "admission/managed-successor-01.json")
+                 and lease["term_signature_sha256"] == digest(memory / "admission/managed-successor-01.sig")
+                 and lease["receiver_discovery_sha256"] == digest(memory / "admission/receiver-discovery-v1.json")
+                 and lease["receiver_evidence_sha256"] == digest(memory / "admission/receiver-endpoint-evidence-v1")
+                 and lease["not_before"] <= int(time.time()) < lease["valid_until"]
+                 and digest(path) == worker["sha256_hex"], "S18_READY_PAID_LEASE_AND_DISCOVERY_WORKER")
+            mounts["receiver_discovery_worker"] = item(path, path, "executable", sha=worker["sha256_hex"])
     else:
         receipt = root / "namespace-confirmed.json"
         if not receipt.exists():
@@ -1214,7 +1524,7 @@ def plans(args):
             "namespace_sha256": namespace["sha256"], "resumed_signed_anchor": signed,
             "admission_sha256": digest(admitted),
             **({"prior_correction_sha256": selection["prior_correction_sha256"]}
-               if args.retained == CONTINUATIONS[3] else {}),
+               if args.retained in CONTINUATIONS[3:] else {}),
             **{name: selection[name] for name in ("prior_namespace_sha256", "installation_sha256",
                 "original_setup_admission_sha256", "prior_stop_sha256", "prior_warm_sha256", "provider_plan_sha256")},
         })
@@ -1237,6 +1547,7 @@ def plans(args):
 
 def authorize_peer_protection(args):
     root = args.backing
+    need(args.continuation != PAID_CONTINUATION, "S18_PAID_PEER_PROTECTION_ALREADY_ESTABLISHED")
     maps = read_json(root / "backing.json")
     main = Path(maps["main"])
     record = main / args.continuation if args.continuation else main
@@ -1257,6 +1568,25 @@ def authorize_peer_protection(args):
          and not os.path.lexists(record / "peer-protect-peer.log"), "S18_CURRENT_INDEPENDENT_PEER_PROTECTION")
     output = record / "peer-protect-request.json"
     write_json(output, request)
+    print(digest(output), flush=True)
+
+
+def authorize_peer_renewal(args):
+    root = args.backing.resolve(strict=True)
+    need(root == SOURCE / ".local/gui-s18-r1-04", "S18_EXACT_OWNED_PAID_PEER")
+    main = root / "main"
+    record = main / PAID_CONTINUATION
+    observed = read_json(record / "namespace.json")
+    selection = read_json(record / "selection.json")
+    peer = Path(selection["peer_executable"]["path"])
+    approval = peer_renewal_request(record, peer, args.term_proposal_sha256)
+    need(approval["peer_executable_sha256"] == selection["peer_executable"]["sha256_hex"]
+         and s13_setup.proc_identity(observed["pid"]) == observed
+         and not os.path.lexists(record / "peer-renew-peer.log")
+         and not os.path.lexists(main / "peer-receiving-successor.json")
+         and not os.path.lexists(main / "exchange/funded.json"), "S18_CURRENT_SELECTED_PEER_POLICY_CONSENT")
+    output = record / "peer-renewal-approved.json"
+    write_json(output, approval)
     print(digest(output), flush=True)
 
 
@@ -1303,6 +1633,14 @@ def main():
     resumed.add_argument("--peer-sha256")
     resumed.add_argument("--joined-warm", type=Path)
     resumed.add_argument("--joined-warm-sha256")
+    paid = commands.add_parser("resume-paid")
+    paid.add_argument("backing", type=Path)
+    for name in ("warm", "peer-image", "receiver-worker"):
+        paid.add_argument("--" + name, type=Path, required=True)
+    for name in ("warm-sha256", "peer-sha256", "receiver-sha256", "funding-audit-sha256",
+                 "horizon-proof-sha256", "receiver-probe-sha256"):
+        paid.add_argument("--" + name, required=True)
+    paid.add_argument("--valid-until", type=int, required=True)
     plan_parser = commands.add_parser("plans")
     plan_parser.add_argument("backing", type=Path)
     plan_parser.add_argument("--lane", choices=("create", "cold"), required=True)
@@ -1312,6 +1650,9 @@ def main():
     protect = commands.add_parser("peer-protect")
     protect.add_argument("backing", type=Path)
     protect.add_argument("--continuation", choices=CONTINUATIONS)
+    renew = commands.add_parser("peer-renewal")
+    renew.add_argument("backing", type=Path)
+    renew.add_argument("--term-proposal-sha256", required=True)
     handoff = commands.add_parser("exchange")
     handoff.add_argument("backing", type=Path)
     handoff.add_argument("evidence", type=Path)
@@ -1322,8 +1663,8 @@ def main():
         return run_inside(args.selection, args.sha256, args.retained, args.continuation)
     if args.action == "stop":
         return publish(args.backing / "main/exchange/stop", b"join\n")
-    return {"seal": seal, "launch": launch, "plans": plans, "exchange": exchange, "resume": resume,
-            "peer-protect": authorize_peer_protection}[args.action](args)
+    return {"seal": seal, "launch": launch, "plans": plans, "exchange": exchange, "resume": resume, "resume-paid": resume_paid,
+            "peer-protect": authorize_peer_protection, "peer-renewal": authorize_peer_renewal}[args.action](args)
 
 
 if __name__ == "__main__":
