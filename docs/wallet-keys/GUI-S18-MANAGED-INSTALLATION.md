@@ -49,8 +49,8 @@ bindings. Role r requires no desktop access or payment effects.
 Initial Protect also authenticates the local change bundle and retains its
 history through the existing encrypted contact store. It checks the native
 wallet owner and leaves an existing exact history in place. This prepares
-ordinary exact Send planning. A later Start keeps the original contact
-generation and its saved recovery evidence in the native store.
+ordinary exact Send planning. A Start on the first term uses the original
+contact generation and checks its saved recovery evidence in the native store.
 
 ## Current independent header pin
 
@@ -92,10 +92,14 @@ review shows the UTC interval, signed funding block and proposal fingerprint.
 Start rechecks the same selected custody, consent scope, and signed funding
 ancestry with the existing durable native guard. The original guard still
 commits its enrolled checkpoint. A successor current pin additionally proves
-the independently signed settlement successor. The protected owner signs
-the linked contact generations using its original issuer and current writer.
-The paid peer's previous approved original and submission history remain
-available for detached readback.
+the independently signed settlement successor. Native custody checks the
+original saved recovery term before service composition applies the renewed
+term. The installed owner signs its linked change contact under the current
+protected writer. The independent peer uses its own native consent to issue
+its linked receiving contact. Its intake actor authenticates the already
+issued contact from the protected store and uses the renewed term for
+discovery, receipt and balance reads. Its previous approved original and
+submission history remain available for detached readback.
 
 The receiver worker uses an authenticated reduced endpoint record with the
 two original journal READ capabilities. Produce it from the original
@@ -104,4 +108,16 @@ the receiver-side provider WRITER and RECOVERY capabilities in the provider
 namespace. The installed app joins the read scope to the selected protected
 original and verifies both returned ciphertext inventories before local
 import. Keep the exact new read-worker pin separate from the original
-coordinator and archive workers.
+coordinator and archive workers. The selected read-worker file must be owned,
+executable and free of write bits even when its bind mount is read-only.
+
+The selected DPoS S06 profile includes its lifetime financial handover cap.
+The guarded engine stop retains this count and the original signing stores.
+A joined continuation must verify the same native run, retained writer
+records, signed history, monetary counters and approved originals before
+reopening. To stage a paid continuation, verify the provider and original
+receiving policy before asking the owned native controller for a fresh
+signed successor. A guarded engine pause permits bounded observation while
+the signed header remains current. The original engines must be running
+and ready before the owner approves a payment. Budget the final required
+inclusion and its signed successor against the remaining admitted heights.
