@@ -415,7 +415,7 @@ def isolated_child(argv, name, *, custody=None):
     # A wallet/peer actor has access only to its own protected owner. The
     # controller alone has the installer key and the outer private run.
     command = ["/usr/bin/bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--bind", str(ROOT), str(ROOT),
-               "--proc", "/proc", "--tmpfs", str(ROOT / "issuer")]
+               "--proc", "/proc", "--dev", "/dev", "--tmpfs", str(ROOT / "issuer")]
     if custody != "installed":
         command += ["--tmpfs", str(ROOT / "desktop"), "--ro-bind", "/dev/null", str(ROOT / "audit-password")]
     if custody != "peer":
@@ -666,7 +666,7 @@ def launch(args):
     (memory / "public-view/q").mkdir(mode=0o700)
     shutil.copyfile(selection, main / "selection.json")
     (main / "selection.json").chmod(0o400)
-    publish(main / "audit-password", secrets.token_urlsafe(32).encode())
+    publish(main / "audit-password", secrets.token_hex(32).encode())
     issuer = memory / "issuer/key.pem"
     subprocess.run(["/usr/bin/openssl", "genpkey", "-algorithm", "ED25519", "-out", issuer],
                    stdout=subprocess.DEVNULL, check=True)
