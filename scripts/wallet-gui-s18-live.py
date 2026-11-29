@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -37,6 +38,8 @@ PIN_TAG = b"CEC-ISOLATED-MANAGED-HEADER-PIN\x01"
 TERM_TAG = b"CEC-ISOLATED-MANAGED-TERM-SUCCESSOR\x01"
 TERM_PIN_TAG = b"CEC-ISOLATED-MANAGED-SUCCESSOR-HEADER-PIN\x01"
 DISCOVERY_TAG = b"CEC-GUI-S18-RECEIVER-DISCOVERY\x01"
+REVIEW_STAGED = "cec-wallet-gui-s18-onward-review-staged-v1"
+APPROVAL_ENABLED = "cec-wallet-gui-s18-onward-approval-enabled-v1"
 S02_BUILD = "d9e155c6e6c0df5a689eef1f8dd0d537351fb1c2c8e9075abfb5f3accf0c5a99"
 GUARD = CEC.parent / "cec_subagents/dpos-source/.local/engine-guard-builds/s06-fast-v3-01/evidence/candidate-lock.json"
 RESOURCE = CEC.parent / "cec-support/config/resource-policy.json"
@@ -623,6 +626,123 @@ def included_height(history, candidate):
     return None
 
 
+def paid_review_stage(path, pause, term_hex, funded):
+    raw = owner_file(path, 8192)
+    staged = json.loads(raw)
+    need(set(staged) == {"schema", "proposal_sha256", "amount_atoms", "fee_atoms", "incoming_transaction_id",
+                         "native_review_sha256", "original_id", "verified_height", "review_valid_until"}
+         and staged["schema"] == REVIEW_STAGED and staged["proposal_sha256"] == term_hex
+         and staged["amount_atoms"] == funded["onward_principal"] == "10"
+         and staged["fee_atoms"] == funded["onward_fee"] == "1"
+         and staged["incoming_transaction_id"] == funded["candidate"]
+         and re.fullmatch(r"[0-9a-f]{64}", staged["native_review_sha256"])
+         and re.fullmatch(r"[0-9a-f]{32}", staged["original_id"])
+         and type(staged["verified_height"]) is int
+         and funded["height"] < staged["verified_height"] <= pause["signed_through"]
+         and type(staged["review_valid_until"]) is int and int(time.time()) < staged["review_valid_until"],
+         "S18_GENUINE_Q_EXACT_REVIEW_STAGED_BEFORE_NATIVE_APPROVAL")
+    return staged, hashlib.sha256(raw).hexdigest()
+
+
+def paid_financial_cut(handover):
+    rows = handover.sample()
+    if rows is None or not all(row["ready"] for row in rows):
+        return None
+    facts = {(row["height"], row["financial"]["completed_handovers"], row["financial"]["remaining_handovers"])
+             for row in rows}
+    if len(facts) != 1:
+        return None
+    height, used, remaining = facts.pop()
+    need(used + remaining == 50 and 0 <= remaining <= 3, "S18_ORIGINAL_FINITE_HANDOVER_BUDGET")
+    return height, used, remaining
+
+
+def paid_native_pause(history, cut, term_pin, valid_until):
+    native_height, consumed, remaining = cut
+    history.advance(255 if native_height == 255 else native_height - 1)
+    header_pin(history, ROOT / "issuer/key.pem", ROOT / "public-retained/installation.json", term_pin)
+    need(history.last >= native_height - 1 and history.fresh_successor(history.last), "S18_FRESH_SIGNED_PAUSE_CUT")
+    plan = NATIVE / "normalized-plan.json"
+    need(digest(plan) == history.run.manifest["immutable_files_sha256"][plan.name], "S18_SELECTED_PAUSE_TRUST_LIMIT")
+    trust_seconds = read_json(plan)["dpos_s06"]["trust_seconds"]
+    block = read_json(HISTORY / f"block-{history.last}.json")
+    timestamp = block.get("result", block)["block"]["header"]["time"]
+    trust_end = datetime.fromisoformat(timestamp.replace("Z", "+00:00")).timestamp() + trust_seconds
+    node_pause = history.run.pause_native()
+    need(node_pause["status"] == "NATIVE_PAUSED" and node_pause["history_preserved"]
+         and node_pause["original_signing_stores_required_on_resume"], "S18_EXACT_NATIVE_SIGNERS_PAUSED")
+    return {**node_pause, "observed_native_height": native_height, "signed_through": history.last,
+            "signed_hash": history.checkpoint_hash(history.last), "ownership_observation_until": min(int(trust_end), valid_until),
+            "completed_handovers": consumed, "remaining_handovers": remaining,
+            "process_registry_sha256": digest(NATIVE / "processes.json")}
+
+
+def paid_approval_boundary(history, handover, ctl, lab, runner, record, provider,
+                           term_pin, origin, valid_until, tick):
+    exchange = ROOT / "exchange"
+    stage = exchange / "onward-review-staged.json"
+    enabled = exchange / "onward-approval-enabled.json"
+    held = exchange / "held-acknowledgement.json"
+    need(not any(os.path.lexists(path) for path in (stage, enabled, held)), "S18_NO_PREEXISTING_ONWARD_AUTHORITY")
+    cut = paid_financial_cut(handover)
+    while cut is None:
+        if (exchange / "stop").exists():
+            return False
+        tick()
+        cut = paid_financial_cut(handover)
+        time.sleep(0.25)
+    native_height, consumed, _ = cut
+    need(native_height + 2 <= 255, "S18_PAUSED_REVIEW_CUT_WITH_SETTLEMENT_HEADROOM")
+    pause = {**paid_native_pause(history, cut, term_pin, valid_until), "schema": "cec-wallet-gui-s18-paid-approval-pause-v1"}
+    write_json(record / "approval-pause.json", pause)
+    while not stage.is_file():
+        if (exchange / "stop").exists():
+            return False
+        need(provider.poll() is None and time.time() < pause["ownership_observation_until"]
+             and not os.path.lexists(held), "S18_PAUSED_EXACT_REVIEW_AUTHORITY")
+        clock_update(origin, valid_until)
+        time.sleep(0.2)
+    need(not os.path.lexists(held) and time.time() < pause["ownership_observation_until"]
+         and digest(NATIVE / "processes.json") == pause["process_registry_sha256"], "S18_SIGNERS_REMAIN_PAUSED_BEFORE_Q_REVIEW")
+    staged, staged_sha = paid_review_stage(stage, pause, term_pin.hex(), read_json(exchange / "funded.json"))
+    resumed = record / "approval-resume"
+    resumed.mkdir(mode=0o700)
+    ctl.RECORD = resumed
+    try:
+        ctl.start_retained(lab, [sys.executable, "-B", runner, "start", "--run", NATIVE], handover)
+    finally:
+        ctl.RECORD = record
+    startup = read_json(resumed / "native-start.log")
+    need(startup["run_id"] == pause["run_id"] and digest(stage) == staged_sha,
+         "S18_EXACT_GUARDED_REVIEW_RESTARTED_ORIGINAL_NATIVE")
+    registry = read_json(NATIVE / "processes.json")["processes"]
+    running = [row for row in registry if row["kind"] == "node" and history.run.check_process(row)]
+    need({row["pid"] for row in running} == set(pause["node_pids"]), "S18_EXACT_SAME_NATIVE_NODE_PROCESSES")
+    while True:
+        if (exchange / "stop").exists():
+            return False
+        need(time.time() < staged["review_valid_until"] and provider.poll() is None
+             and not os.path.lexists(held), "S18_EXACT_REVIEW_STILL_CURRENT_BEFORE_APPROVAL")
+        tick()
+        cut = paid_financial_cut(handover)
+        if cut is not None and history.last > staged["verified_height"] and history.fresh_successor(history.last):
+            break
+        time.sleep(0.2)
+    native_height, used, remaining = cut
+    need(used >= consumed and native_height >= pause["observed_native_height"] and native_height + 2 <= 255,
+         "S18_CHECKED_ORDINARY_APPROVAL_WITH_SIGNED_SUCCESSOR_HEADROOM")
+    output = {"schema": APPROVAL_ENABLED, "review_sha256": staged_sha,
+              "namespace_sha256": digest(record / "namespace.json"), "signed_height": history.last,
+              "original_id": staged["original_id"], "verified_height": history.last - 1}
+    write_json(record / "approval-enabled-readback.json", {**output,
+        "native_start_sha256": digest(resumed / "native-start.log"), "completed_handovers": used,
+        "remaining_handovers": remaining, "observed_native_height": native_height,
+        "signed_hash": history.checkpoint_hash(history.last),
+    })
+    publish(enabled, output)
+    return True
+
+
 def run_inside(selection, expected, retained=None, continuation=None):
     need(os.getpid() <= 3 and SOURCE == CEC and digest(selection) == expected, "S18_OWNED_NAMESPACE")
     need(Path("/proc/net/dev").read_text().count(":") == 1, "S18_LOOPBACK_ONLY")
@@ -700,6 +820,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
     ready = s13.LiveReadiness("S18")
     provider = None
     active = None
+    settlement_pause = None
     exchange = ROOT / "exchange"
     driver = Path(selected["workers"]["coordinator"]["path"])
     signals = [ROOT / role / "c.sock" for role in ROLES] + [ROOT / "q" / name for name in SOCKETS[1:]]
@@ -802,10 +923,16 @@ def run_inside(selection, expected, retained=None, continuation=None):
 
         def tick():
             clock_update(origin, valid_until)
+            if paid_restart and history.last == 255:
+                return
             handover.tick()
             height = ready(history)
             if height is not None:
-                history.advance(height - 1)
+                # The finite original signing guard makes H255 the last
+                # successor usable for this paid continuation. At that cut,
+                # get the already committed raw H255 instead of waiting for H256.
+                target = 255 if paid_restart and height == 255 else height - 1
+                history.advance(target)
                 if not paid or term_pin is not None:
                     header_pin(history, key, installation, term_pin)
 
@@ -866,6 +993,9 @@ def run_inside(selection, expected, retained=None, continuation=None):
             "installed_admission_sha256": digest(admitted),
             "continuation_sha256": digest(record / "selection.json"),
         })
+        if paid_restart and not paid_approval_boundary(history, handover, ctl, lab, runner, record, provider,
+                                                       term_pin, origin, valid_until, tick):
+            return
         protect_request = record / "peer-protect-request.json"
         protect_log = record / "peer-protect-peer.log"
         protect_join = record / "peer-protect-result.json"
@@ -874,7 +1004,11 @@ def run_inside(selection, expected, retained=None, continuation=None):
 
         while not (exchange / "stop").exists():
             need(provider.poll() is None, "S18_PROVIDER_EXIT")
-            tick()
+            if settlement_pause is None:
+                tick()
+            else:
+                need(time.time() < settlement_pause["ownership_observation_until"], "S18_PAUSED_SETTLEMENT_TRUST_TERM")
+                clock_update(origin, valid_until)
             if active and active.poll() is not None:
                 result = active.returncode
                 active = None
@@ -905,6 +1039,27 @@ def run_inside(selection, expected, retained=None, continuation=None):
                     need(onward["candidate"] == binding["transaction_id"]
                          and observed["payments"][0]["candidate"] == incoming["candidate"],
                          "S18_WITHHELD_ORIGINAL_SIGNED_BINDING")
+                    if paid_restart:
+                        cut = paid_financial_cut(handover)
+                        while cut is None:
+                            if (exchange / "stop").exists():
+                                return
+                            tick()
+                            cut = paid_financial_cut(handover)
+                            time.sleep(0.2)
+                        need(onward["signed_successor_height"] == onward["height"] + 1 <= history.last <= 255
+                             and cut[0] <= 255, "S18_EXACT_SETTLED_SUCCESSOR_BEFORE_NATIVE_PAUSE")
+                        counters = history.monetary_counts()
+                        need(counters == s07.expected_counters(1), "S18_ONLY_ONE_ONWARD_ADMISSION_BEFORE_NATIVE_PAUSE")
+                        census = record / "monetary-counters-before-settlement-pause.json"
+                        ctl.save(lab, census, counters)
+                        settlement_pause = {**paid_native_pause(history, cut, term_pin, valid_until),
+                            "schema": "cec-wallet-gui-s18-post-settlement-pause-v1",
+                            "candidate": onward["candidate"], "inclusion_height": onward["height"],
+                            "inclusion_successor_height": onward["signed_successor_height"],
+                            "signed_audit_sha256": digest(audit), "monetary_counters_sha256": digest(census),
+                        }
+                        write_json(record / "post-settlement-pause.json", settlement_pause)
                     publish(exchange / "onward-observed.json", {
                         "schema": "cec-wallet-gui-s18-onward-observed-v1",
                         "original_id": binding["original_id"], "request_sha256": binding["request_sha256"],
@@ -937,6 +1092,9 @@ def run_inside(selection, expected, retained=None, continuation=None):
                              ("transaction_id", "request_sha256"))
                          and re.fullmatch(r"[0-9a-f]{32}", binding["original_id"]),
                          "S18_HELD_ACK_EXACT_ORIGINAL")
+                    if paid_restart:
+                        permitted = read_json(exchange / "onward-approval-enabled.json")
+                        need(permitted["original_id"] == binding["original_id"], "S18_SAME_GATED_ONWARD_ORIGINAL")
                     incoming = read_json(exchange / "funded.json")
                     height = included_height(history, binding["transaction_id"])
                     if type(height) is int and history.last > height:
@@ -964,7 +1122,18 @@ def run_inside(selection, expected, retained=None, continuation=None):
         if native:
             try:
                 if (record / "native-start.log").exists():
-                    ctl.save(lab, record / "monetary-counters-after.json", history.monetary_counts())
+                    try:
+                        counters = history.monetary_counts()
+                    except (OSError, lab.LabError) as error:
+                        if settlement_pause is None:
+                            raise
+                        write_json(record / "monetary-counters-after-unavailable.json", {
+                            "result": "UNAVAILABLE_AFTER_MAINTAINED_NATIVE_PAUSE", "kind": type(error).__name__,
+                            "retained_before_pause_sha256": settlement_pause["monetary_counters_sha256"],
+                            "signed_audit_sha256": settlement_pause["signed_audit_sha256"],
+                        })
+                    else:
+                        ctl.save(lab, record / "monetary-counters-after.json", counters)
             finally:
                 try:
                     handover.stop()
@@ -1750,6 +1919,21 @@ def plans(args):
                  and path.stat().st_mode & 0o100 and not path.stat().st_mode & 0o222
                  and digest(path) == worker["sha256_hex"], "S18_READY_PAID_LEASE_AND_DISCOVERY_WORKER")
             mounts["receiver_discovery_worker"] = item(path, path, "executable", sha=worker["sha256_hex"])
+        if args.retained == PAID_RESTART and args.lane == "create":
+            approval_pause = continuation / "approval-pause.json"
+            pause = read_json(approval_pause)
+            need(pause["schema"] == "cec-wallet-gui-s18-paid-approval-pause-v1"
+                 and pause["run_id"] == selection["native_run_id"] and pause["status"] == "NATIVE_PAUSED"
+                 and pause["process_registry_sha256"] == digest(main / "native/processes.json")
+                 and pause["signed_through"] >= signed["successor_height"]
+                 and time.time() < pause["ownership_observation_until"], "S18_EXACT_CURRENT_PAUSED_REVIEW_CUT")
+        if args.retained == PAID_RESTART and args.lane == "cold":
+            post_pause = read_json(continuation / "post-settlement-pause.json")
+            need(post_pause["schema"] == "cec-wallet-gui-s18-post-settlement-pause-v1"
+                 and post_pause["run_id"] == selection["native_run_id"] and post_pause["status"] == "NATIVE_PAUSED"
+                 and post_pause["signed_audit_sha256"] == digest(main / "s18-signed-accounting.json")
+                 and post_pause["process_registry_sha256"] == digest(main / "native/processes.json")
+                 and time.time() < post_pause["ownership_observation_until"], "S18_EXACT_CURRENT_PAUSED_COLD_CUT")
     else:
         receipt = root / "namespace-confirmed.json"
         if not receipt.exists():
@@ -1764,6 +1948,8 @@ def plans(args):
             "admission_sha256": digest(admitted),
             **({"prior_correction_sha256": selection["prior_correction_sha256"]}
                if args.retained in CONTINUATIONS[3:] else {}),
+            **({"approval_enabled_protocol": APPROVAL_ENABLED, "approval_pause_sha256": digest(approval_pause)}
+               if args.retained == PAID_RESTART and args.lane == "create" else {}),
             **{name: selection[name] for name in ("prior_namespace_sha256", "installation_sha256",
                 "original_setup_admission_sha256", "prior_stop_sha256", "prior_warm_sha256", "provider_plan_sha256")},
         })
@@ -1834,6 +2020,7 @@ def exchange(args):
     lane = args.evidence
     need(inbox.is_dir() and lane.is_dir(), "S18_EXISTING_HANDOFF_DIRECTORIES")
     pairs = [(lane, inbox, "receiving-share.bin", 32768), (inbox, lane, "funded.json", 65536),
+             (lane, inbox, "onward-review-staged.json", 8192), (inbox, lane, "onward-approval-enabled.json", 8192),
              (lane, inbox, "held-acknowledgement.json", 65536), (inbox, lane, "onward-observed.json", 65536)]
     while True:
         for source, destination, name, maximum in pairs:
