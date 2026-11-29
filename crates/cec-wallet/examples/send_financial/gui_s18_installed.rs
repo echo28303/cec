@@ -43,6 +43,9 @@ pub(super) fn run(
         [flag, name, incoming, outgoing] if flag == "--phase" && name == "gui-s18-audit" => {
             accounting::audit(env, incoming, outgoing);
         }
+        [flag, name, original, digest] if flag == "--phase" && name == "gui-s18-read-peer-original" => {
+            read_peer_original(env, original, digest);
+        }
         [flag, name, original, digest]
             if flag == "--phase" && name == "gui-s18-installed-audit" =>
         {
@@ -50,6 +53,56 @@ pub(super) fn run(
         }
         _ => panic!("expected one selected S18 peer phase"),
     }
+}
+
+fn read_peer_original(env: &SetupEnvironment<'_>, original: &str, request_sha256: &str) {
+    use cec_wallet::pndr_api::Command as ContactCommand;
+
+    let prior: Value = load("peer-incoming-original.json");
+    assert_eq!(prior["original"], original);
+    assert_eq!(prior["request_sha256"], request_sha256);
+    assert_eq!(
+        prior["recipient_package_sha256"],
+        hex::encode(sha(&root().join("exchange/receiving-share.bin")))
+    );
+    let mut owner = open_retained_owner(env);
+    assert!(owner.wallet.runtime_is_finished());
+    let actor = owner.request.directory.join("actor.sock");
+    assert!(!actor.exists());
+    let client = Arc::new(
+        owner.wallet.runtime_client(
+            &owner.session, &actor, &owner.request.directory.join("runtime-client"),
+        ).unwrap(),
+    );
+    let route = owner.network.open_original_with_client(
+        &owner.wallet, &owner.session, &owner.account, &client, original,
+    ).unwrap();
+    assert_eq!(route.request_sha256_hex(), request_sha256);
+    let retained = route.load_original().unwrap();
+    let TypedRuntimeCommand::ContactPayment {
+        operation: ContactCommand::Confirm { command_id, quote },
+    } = retained.command() else { panic!("expected own exact peer payment approval"); };
+    assert_eq!(command_id, original);
+    let [recipient] = quote.legs.as_slice() else { panic!("expected single installed recipient"); };
+    assert_eq!(recipient.payment.amount, INCOMING);
+    assert_eq!(quote.fee, FEE);
+    let observed = owner.wallet.fixture_gui_s02_retained_observation(
+        &owner.session, env, original, request_sha256,
+    ).unwrap().unwrap();
+    let candidate = observed.activity.transaction_id_hex.as_deref().unwrap();
+    assert!(observed.proof_dispatched);
+    save("peer-incoming-stopped-observation.json", &json!({
+        "original":original, "request_sha256":request_sha256, "candidate":candidate,
+        "recipient_package_sha256":prior["recipient_package_sha256"],
+        "principal":recipient.payment.amount,"fee":quote.fee,"proof_dispatched":observed.proof_dispatched,
+        "owner_submission_receipt_retained":observed.submitted,
+        "owner_inclusion":observed.inclusion,"owner_observed_height":observed.observation.height,
+        "financial_state":observed.activity.financial,"protection":observed.activity.protection,
+        "initial_protection":observed.activity.initial_protection,
+    }));
+    drop(route);
+    drop(client);
+    owner.wallet.close().unwrap();
 }
 
 fn enroll_owner(env: &SetupEnvironment<'_>, role: Role) -> Owner {
