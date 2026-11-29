@@ -49,8 +49,8 @@ bindings. Role r requires no desktop access or payment effects.
 Initial Protect also authenticates the local change bundle and retains its
 history through the existing encrypted contact store. It checks the native
 wallet owner and leaves an existing exact history in place. This prepares
-ordinary exact Send planning. A later Start never adds a recipient or
-updates the original change policy.
+ordinary exact Send planning. A later Start keeps the original contact
+generation and its saved recovery evidence in the native store.
 
 ## Current independent header pin
 
@@ -76,3 +76,32 @@ exclude the initial q staging area, p custody, validator custody and the
 issuer's secret. Configure the necessary encrypted receive ciphers
 on the two exact enrolled paths. Observe settlement, protection, recipient
 availability and reconciled original independently at their verified cuts.
+
+## Continue the same installed owner after the original term
+
+Retain the original installation, original admission and wallet setup
+locator. The expiry of a native action term and its signed contacts is
+separate from the provider's signed funded storage ceiling. A service
+successor consumes a new native consent and stays within that ceiling.
+It binds the original selected q and p owners, exact predecessor admission
+and settled funding to an authenticated current term. Keep the initial
+installation and funding admission discoverable for detached audits.
+
+The exact proposal is stored alongside the original admission. Its native
+review shows the UTC interval, signed funding block and proposal fingerprint.
+Start rechecks the same selected custody, consent scope, and signed funding
+ancestry with the existing durable native guard. The original guard still
+commits its enrolled checkpoint. A successor current pin additionally proves
+the independently signed settlement successor. The protected owner signs
+the linked contact generations using its original issuer and current writer.
+The paid peer's previous approved original and submission history remain
+available for detached readback.
+
+The receiver worker uses an authenticated reduced endpoint record with the
+two original journal READ capabilities. Produce it from the original
+provider-side enrollment and funded configurations. The projection keeps
+the receiver-side provider WRITER and RECOVERY capabilities in the provider
+namespace. The installed app joins the read scope to the selected protected
+original and verifies both returned ciphertext inventories before local
+import. Keep the exact new read-worker pin separate from the original
+coordinator and archive workers.
