@@ -3186,7 +3186,10 @@ impl PndrOwnerBackend {
         let service_valid_until = self.services.config.required_until;
         let current_service = !self.frozen()
             && !self.policy.paused
-            && !self.config.receive_only
+            && incoming_activity_allows_availability(
+                self.config.receive_only,
+                self.config.s18_peer_intake,
+            )
             && !self.recovered_observation
             && self.authority.is_some()
             && self.config.observation_deadline.is_some_and(|end| Instant::now() < end)
@@ -9631,6 +9634,37 @@ pub(crate) fn passive_activity_page(
         items,
         next_after,
     })
+}
+
+fn incoming_activity_allows_availability(receive_only: bool, s18_peer_intake: bool) -> bool {
+    // Renewed S18 peer intake can observe its same-cut eligible receipt while
+    // the receive-only command and work gates continue to own side effects.
+    !receive_only || s18_peer_intake
+}
+
+#[cfg(test)]
+#[test]
+fn renewed_s18_peer_intake_can_observe_availability_with_receive_only_gates() {
+    assert!(incoming_activity_allows_availability(false, false));
+    assert!(!incoming_activity_allows_availability(true, false));
+    assert!(incoming_activity_allows_availability(true, true));
+
+    let observation = TypedRuntimeCommand::ContactPayment {
+        operation: Command::IncomingActivity {
+            tx_id_hex: "11".repeat(32),
+        },
+    };
+    assert!(receive_only_command(&observation, None));
+    assert!(!receive_only_command(
+        &TypedRuntimeCommand::OrdinaryBalances,
+        None
+    ));
+    let continuation = TypedRuntimeCommand::ContactPayment {
+        operation: Command::Continue {
+            command_id: "11".repeat(16),
+        },
+    };
+    assert!(!receive_only_command(&continuation, None));
 }
 
 pub(crate) fn receive_only_command(command: &TypedRuntimeCommand, abort_trade: Option<Id>) -> bool {
