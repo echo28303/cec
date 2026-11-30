@@ -1315,8 +1315,9 @@ def launch(args):
     need(root.is_absolute() and str(root) == str(root.resolve()) and root.parent == SOURCE / ".local"
          and re.fullmatch("gui-s18-r1-[a-z0-9-]+", root.name) and not os.path.lexists(root),
          "S18_FRESH_DISK_BACKING")
-    need((root.name == "gui-s18-r1-05") == (selected.get("installation_schema") == INITIAL_INSTALLATION_SCHEMA),
-         "S18_NEW_V2_INSTALLATION_HAS_DISTINCT_RUN05_CUSTODY")
+    virgin_v2 = ("gui-s18-r1-05", "gui-s18-r1-06")
+    need((root.name in virgin_v2) == (selected.get("installation_schema") == INITIAL_INSTALLATION_SCHEMA),
+         "S18_NEW_V2_INSTALLATION_HAS_DISTINCT_VIRGIN_CUSTODY")
     # tmpfs is required only for protected service inputs and original wallet.
     # Node databases and the artifact stage need the disk's emergency reserve.
     memory = Path("/dev/shm") / f"cec-{root.name}"
