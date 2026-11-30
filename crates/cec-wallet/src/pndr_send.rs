@@ -18,7 +18,10 @@ use zeroize::Zeroizing;
 pub(crate) enum SubmissionTransport<'a> {
     Private(&'a crate::private_network::CheckedSelection),
     #[cfg(feature = "pndr-local-network-candidate")]
-    Local(&'a crate::pndr_owner_runtime::CheckedLocalSelection),
+    Local(
+        &'a crate::pndr_owner_runtime::CheckedLocalSelection,
+        &'a dyn Fn() -> bool,
+    ),
 }
 impl SubmissionTransport<'_> {
     fn retry_prequeue_notready(
@@ -28,7 +31,7 @@ impl SubmissionTransport<'_> {
     ) -> bool {
         match self {
             #[cfg(feature = "pndr-local-network-candidate")]
-            Self::Local(_) => {
+            Self::Local(..) => {
                 (genesis.ledger().descriptor().dpos_s06_local()
                     || genesis.ledger().descriptor().swaps_local())
                     && matches!(request, cec_api::Request::SubmitPayment { .. })
@@ -40,21 +43,21 @@ impl SubmissionTransport<'_> {
         match self {
             Self::Private(_) => cec_abci::pndr_transport::current_request_deadline(),
             #[cfg(feature = "pndr-local-network-candidate")]
-            Self::Local(selection) => selection.request_deadline(),
+            Self::Local(selection, _) => selection.request_deadline(),
         }
     }
     fn durable_pin(&self) -> &[u8] {
         match self {
             Self::Private(selection) => selection.durable_pin(),
             #[cfg(feature = "pndr-local-network-candidate")]
-            Self::Local(selection) => selection.durable_pin(),
+            Self::Local(selection, _) => selection.durable_pin(),
         }
     }
     fn matches_genesis(&self, genesis: &cec_abci::genesis::ApplicationGenesis) -> bool {
         match self {
             Self::Private(selection) => selection.matches_genesis(genesis),
             #[cfg(feature = "pndr-local-network-candidate")]
-            Self::Local(selection) => selection.matches_genesis(genesis),
+            Self::Local(selection, _) => selection.matches_genesis(genesis),
         }
     }
     fn post_guarded<F: FnMut() -> cec_api::Result<()>>(
@@ -67,7 +70,7 @@ impl SubmissionTransport<'_> {
         match self {
             Self::Private(selection) => selection.post_guarded(request, maximum, timeout, guard),
             #[cfg(feature = "pndr-local-network-candidate")]
-            Self::Local(selection) => selection.post_guarded(request, maximum, timeout, guard),
+            Self::Local(selection, _) => selection.post_guarded(request, maximum, timeout, guard),
         }
     }
 }
@@ -3162,7 +3165,7 @@ impl WalletV2 {
             // S02 appoints a separate, checked local protected fee transport.
             match &selection {
                 #[cfg(feature = "pndr-local-network-candidate")]
-                SubmissionTransport::Local(_) if descriptor.dpos_s02_candidate() => (),
+                SubmissionTransport::Local(..) if descriptor.dpos_s02_candidate() => (),
                 _ => return Err(WalletError::Network),
             }
         }
@@ -3187,6 +3190,23 @@ impl WalletV2 {
         {
             return Err(WalletError::Network);
         }
+        let installed_owner_current: Option<&dyn Fn() -> bool> = match &selection {
+            #[cfg(feature = "pndr-local-network-candidate")]
+            SubmissionTransport::Local(_, current)
+                if descriptor.local_pndr_authorization().is_some_and(|permit| {
+                    permit.manifest()["schema_version"]
+                        == cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
+                }) => Some(*current),
+            _ => None,
+        };
+        let check_installed_owner = || {
+            if installed_owner_current.is_none_or(|current| current()) {
+                Ok(())
+            } else {
+                Err(cec_api::Code::RecoveryGuarded)
+            }
+        };
+        check_installed_owner().map_err(|_| WalletError::RecoveryGuarded)?;
         // This idempotent check refuses an absent or changed retained pin. Its
         // prospective first-install rules forbid rerouting an existing intent.
         self.store
@@ -3259,12 +3279,13 @@ impl WalletV2 {
         eprintln!("PNDR_SUBMIT stage=GUARDED_HTTP begin");
         let response = {
             let mut guard = || -> cec_api::Result<()> {
+                check_installed_owner()?;
                 self.pndr_recheck_release(view, &released, protection, &mut authority, trusted_now)
                     .map_err(|error| {
                         guard_failure = Some(error);
                         cec_api::Code::RecoveryGuarded
                     })?;
-                Ok(())
+                check_installed_owner()
             };
             // Checked transport never changes policy or endpoint on failure.
             // Both HTTP implementations invoke this gate again on every actual
@@ -3272,17 +3293,12 @@ impl WalletV2 {
             let retry = selection.retry_prequeue_notready(genesis, &request);
             submit_with_prequeue_notready(retry, timeout, deadline, |allowance| {
                 #[cfg(feature = "pndr-local-network-candidate")]
-                if retry && let SubmissionTransport::Local(local) = &selection {
-                    let allowance = if genesis
-                        .ledger()
-                        .descriptor()
-                        .local_pndr_authorization()
-                        .is_some_and(|permit| {
-                            permit.manifest()["schema_version"]
-                                == cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
-                        })
-                    {
-                        local.wait_for_gui_s18_submission_readiness(allowance)?
+                if retry && let SubmissionTransport::Local(local, _) = &selection {
+                    let allowance = if installed_owner_current.is_some() {
+                        local.wait_for_gui_s18_submission_readiness(
+                            allowance,
+                            check_installed_owner,
+                        )?
                     } else {
                         allowance
                     };

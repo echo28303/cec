@@ -631,6 +631,7 @@ impl CheckedLocalSelection {
     pub(crate) fn wait_for_gui_s18_submission_readiness(
         &self,
         allowance: Duration,
+        check_current_owner: impl Fn() -> cec_api::Result<()>,
     ) -> cec_api::Result<Duration> {
         use cec_api::Code;
 
@@ -647,6 +648,7 @@ impl CheckedLocalSelection {
         let config = hex::encode(self.context.config);
         let profile = hex::encode(self.context.profile);
         loop {
+            check_current_owner()?;
             let health = cec_api::http::post_blocking(
                 self.address,
                 &cec_api::Request::GetHealth,
@@ -665,6 +667,7 @@ impl CheckedLocalSelection {
                 return Err(Code::SafetyHalt);
             }
             if ready && consensus && financial {
+                check_current_owner()?;
                 eprintln!(
                     "PNDR_SUBMIT stage=NATIVE_ADMISSION_READY elapsed_ms={}",
                     started.elapsed().as_millis()
@@ -4354,6 +4357,7 @@ mod archive_codec_settings_tests {
     #[tokio::test]
     async fn gui_s18_submission_waits_for_financial_readiness_within_original_budget() {
         use cec_api::{Code, Request, Response, http::ServerResponse};
+        use std::cell::Cell;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let reads = Arc::new(AtomicUsize::new(0));
@@ -4394,20 +4398,35 @@ mod archive_codec_settings_tests {
                 native_response: None,
             };
             let allowance = Duration::from_secs(2);
-            let remaining = selected.wait_for_gui_s18_submission_readiness(allowance).unwrap();
+            let remaining = selected
+                .wait_for_gui_s18_submission_readiness(allowance, || Ok(()))
+                .unwrap();
             assert_eq!(reads.load(Ordering::SeqCst), 2);
             assert!(remaining <= allowance - Duration::from_millis(250));
             assert_eq!(
-                selected.wait_for_gui_s18_submission_readiness(allowance),
+                selected.wait_for_gui_s18_submission_readiness(allowance, || Ok(())),
                 Err(Code::WrongProfile)
             );
             assert_eq!(reads.load(Ordering::SeqCst), 3);
+            let checks = Cell::new(0);
+            assert_eq!(
+                selected.wait_for_gui_s18_submission_readiness(allowance, || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 1 {
+                        Ok(())
+                    } else {
+                        Err(Code::RecoveryGuarded)
+                    }
+                }),
+                Err(Code::RecoveryGuarded)
+            );
+            assert_eq!(reads.load(Ordering::SeqCst), 4);
             selected.deadline = Some(Instant::now());
             assert_eq!(
-                selected.wait_for_gui_s18_submission_readiness(allowance),
+                selected.wait_for_gui_s18_submission_readiness(allowance, || Ok(())),
                 Err(Code::Unavailable)
             );
-            assert_eq!(reads.load(Ordering::SeqCst), 3);
+            assert_eq!(reads.load(Ordering::SeqCst), 4);
         })
         .await
         .unwrap();

@@ -9215,6 +9215,7 @@ impl PndrOwnerBackend {
                 maximum,
                 timeout,
             } => {
+                let authority = self.authority.as_ref();
                 self.services.submit_local(
                     &mut self.wallet,
                     &mut self.view,
@@ -9224,6 +9225,7 @@ impl PndrOwnerBackend {
                     *maximum,
                     *timeout,
                     self.config.observation_deadline,
+                    &|| authority.is_none_or(|gate| gate.active()),
                 )?;
             }
             ReleaseTarget::Offline { path } => {

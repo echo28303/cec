@@ -6683,6 +6683,7 @@ impl PndrOwnerServices {
         maximum: usize,
         timeout: Duration,
         observation_deadline: Option<Instant>,
+        owner_current: &dyn Fn() -> bool,
     ) -> Result<cec_api::Response> {
         self.check_protection_result(wallet, &refreshed)?;
         let protected = refreshed.protected;
@@ -6700,7 +6701,7 @@ impl PndrOwnerServices {
             &refreshed.checked,
             &protected.archive,
             native,
-            crate::wallet_v2::pndr_send::SubmissionTransport::Local(selection),
+            crate::wallet_v2::pndr_send::SubmissionTransport::Local(selection, owner_current),
             maximum,
             timeout,
             &|| self.trusted_now(),
