@@ -5,7 +5,7 @@ use crate::{
     fee_estimator::{AssetAmount, FeeEstimate},
     native_amounts::{Amount, Denomination},
     ordinary_balances::OrdinaryBalanceCut,
-    pndr_api::{Command, PaymentLeg, Quote, QuoteLeg, debit_totals, single_send_changes_valid},
+    pndr_api::{Command, PaymentLeg, Quote, QuoteLeg, debit_totals},
     pndr_contact_runtime::{ContactRuntime, digest_quote},
     pndr_owner_services::PndrOwnerServices,
     send_plan_policy::{
@@ -119,9 +119,6 @@ pub struct SendPlanData {
     pub cec_fee_advice: Option<crate::holding_advice::CecFeeAdvice>,
     pub input_count: Option<u8>,
     pub change_output_count: Option<u8>,
-    /// Exact amounts returned by the owning selector at this cut.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub changes: Vec<AssetAmount>,
     pub constraints: Vec<PlanningConstraint>,
 }
 impl SendPlanData {
@@ -272,16 +269,11 @@ impl SendPlanData {
         }
         let selected = match (self.input_count, self.change_output_count) {
             (Some(inputs), Some(changes)) => {
-                let Availability::Available { value: fee } = &self.fee else {
-                    return false;
-                };
                 inputs > 0
                     && usize::from(inputs) <= cec_nam::note::INPUTS
-                    && usize::from(changes) == self.changes.len()
-                    && fee_atoms(&fee.atoms).is_some_and(|fee| {
-                        single_send_changes_valid(&self.requested_leg.asset_hex, fee, &self.changes)
-                    })
+                    && 1 + usize::from(changes) <= cec_nam::note::OUTPUTS
                     && amount.is_some()
+                    && matches!(self.fee, Availability::Available { .. })
                     && matches!(self.admission, Availability::Available { .. })
                     && !self.constraints.iter().any(|c| {
                         matches!(
@@ -292,7 +284,7 @@ impl SendPlanData {
                         )
                     })
             }
-            (None, None) if self.changes.is_empty() => false,
+            (None, None) => false,
             _ => return false,
         };
         if self.input_count.is_some() && !selected {
@@ -313,10 +305,9 @@ impl SendPlanData {
                 selected
                     && self.sender_valid_until.is_some()
                     && quote.valid()
-                    && quote
-                        .reviewed_changes
-                        .as_ref()
-                        .is_none_or(|changes| changes == &self.changes)
+                    && quote.reviewed_changes.as_ref().is_none_or(|changes| {
+                        self.change_output_count.map(usize::from) == Some(changes.len())
+                    })
                     && quote.payments() == vec![leg]
                     && quote.legs[0].bundle_id_hex == self.recipient.bundle_id_hex
                     && quote.legs[0].policy_commitment_hex == self.recipient.policy_commitment_hex
@@ -638,7 +629,6 @@ pub(crate) fn plan_send_with_estimator(
         cec_fee_advice: None,
         input_count: None,
         change_output_count: None,
-        changes: Vec::new(),
         constraints: vec![PlanningConstraint::RequiresCurrentSpendingReview],
     };
     if matches!(result.fee, Availability::Unavailable { .. }) {
@@ -690,14 +680,6 @@ pub(crate) fn plan_send_with_estimator(
                 result.input_count = Some(inputs.input_count);
                 result.change_output_count =
                     Some(u8::try_from(inputs.changes.len()).map_err(|_| WalletError::Limit)?);
-                result.changes = inputs
-                    .changes
-                    .into_iter()
-                    .map(|(asset, amount)| AssetAmount {
-                        asset_hex: hex::encode(asset),
-                        amount: amount.to_string(),
-                    })
-                    .collect();
                 if sender.is_some() {
                     let quote = if leg == request.leg && fee == 0 {
                         baseline.clone().ok_or(WalletError::Artifact)?
@@ -714,7 +696,16 @@ pub(crate) fn plan_send_with_estimator(
                     };
                     let mut quote = bind_quote(quote, &descriptor, admission)?;
                     if reviewed_change {
-                        quote.reviewed_changes = Some(result.changes.clone());
+                        quote.reviewed_changes = Some(
+                            inputs
+                                .changes
+                                .into_iter()
+                                .map(|(asset, amount)| AssetAmount {
+                                    asset_hex: hex::encode(asset),
+                                    amount: amount.to_string(),
+                                })
+                                .collect(),
+                        );
                     }
                     if let Some(previous) = &request.previous_quote {
                         if previous.valid_until > quote.valid_until {
@@ -875,7 +866,6 @@ mod tests {
             cec_fee_advice: None,
             input_count: None,
             change_output_count: None,
-            changes: Vec::new(),
             constraints: vec![
                 PlanningConstraint::RequiresCurrentSpendingReview,
                 PlanningConstraint::AdmissionUnavailable,

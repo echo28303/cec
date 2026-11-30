@@ -161,8 +161,8 @@ impl FinancialReviewView {
         {
             return Err(WalletError::Request);
         }
-        // SendPlanData::valid checks the prospective change and its agreement
-        // with the quote when bound, along with the quote's other fixed terms.
+        // SendPlanData::valid checks change count, quote hash, terms, context,
+        // resource bounds and expiry. Only the quote carries exact change.
         let quote = plan.quote.as_ref().ok_or(WalletError::Request)?;
         if quote.request_id.is_some() != plan.request_valid_until.is_some() {
             return Err(WalletError::Request);
@@ -881,7 +881,7 @@ mod tests {
             request_id: None,
             valid_until: 1300,
             service_allowance: ServiceAllowance::Covered,
-            reviewed_changes: Some(changes.clone()),
+            reviewed_changes: Some(changes),
         };
         quote.quote_id = crate::pndr_contact_runtime::digest_quote(&quote).unwrap();
         SendPlanData {
@@ -930,7 +930,6 @@ mod tests {
             cec_fee_advice: None,
             input_count: Some(2),
             change_output_count: Some(1),
-            changes,
             constraints: vec![PlanningConstraint::RequiresCurrentSpendingReview],
         }
     }
@@ -995,14 +994,9 @@ mod tests {
         changed.cut.profile[0] ^= 1;
         assert!(review(&changed).is_err());
         changed = original.clone();
-        changed.changes[0].amount = "2346".into();
+        changed.change_output_count = Some(2);
         assert!(review(&changed).is_err());
         assert!(!original.same_fixed_plan(&changed));
-        changed.changes[0].amount = "0".into();
-        assert!(review(&changed).is_err());
-        changed = original.clone();
-        changed.changes[0].asset_hex = hex::encode([9; 32]);
-        assert!(review(&changed).is_err());
         changed = original;
         changed.precision = 1;
         assert!(review(&changed).is_err());
@@ -1024,9 +1018,8 @@ mod tests {
         assert!(original.valid_for(&request));
 
         let mut changed = original.clone();
-        changed.changes[0].amount = "2346".into();
         let quote = changed.quote.as_mut().unwrap();
-        quote.reviewed_changes = Some(changed.changes.clone());
+        quote.reviewed_changes.as_mut().unwrap()[0].amount = "2346".into();
         assert!(!changed.valid());
         let quote = changed.quote.as_mut().unwrap();
         quote.quote_id = crate::pndr_contact_runtime::digest_quote(quote).unwrap();
@@ -1064,9 +1057,15 @@ mod tests {
         assert!(!text.contains("Change amount"));
         assert!(text.contains("Estimated change outputs: 1"));
 
-        plan.changes[0].amount = "0".into();
-        assert!(review(&plan).is_err());
-        plan.changes.clear();
+        let legacy_bytes = serde_json::to_vec(&plan).unwrap();
+        let legacy_data: serde_json::Value = serde_json::from_slice(&legacy_bytes).unwrap();
+        assert!(legacy_data.get("changes").is_none());
+        assert!(legacy_data["quote"].get("reviewed_changes").is_none());
+        assert_eq!(legacy_data["change_output_count"], serde_json::json!(1));
+        let legacy_plan: SendPlanData = serde_json::from_slice(&legacy_bytes).unwrap();
+        assert!(review(&legacy_plan).is_ok());
+        assert_eq!(serde_json::to_vec(&legacy_plan).unwrap(), legacy_bytes);
+
         plan.change_output_count = Some(0);
         let quote = plan.quote.as_mut().unwrap();
         quote.reviewed_changes = Some(Vec::new());
