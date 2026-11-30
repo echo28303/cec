@@ -7,6 +7,7 @@ import base64
 import fcntl
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import re
@@ -36,6 +37,14 @@ PROVIDER_ISSUANCE_RESERVE_SECONDS = 86_400
 S19_ENTRY = "e76c34a2918c4f92abf33b1f0aa29bda7be326a2"
 R3_WALLET_HEAD = "57575dcd6d4197dcefad6bb2a3cdc750d2908ac8"
 R3_WALLET_TREE = "e30e90676742ddbab46b20028c1211a2d6e1fd21"
+SHORT_INITIAL_ACTION_SECONDS = 1800
+SHORT_INITIAL_NATIVE_INPUTS = {
+    "crates/cec-wallet/src/installed_setup.rs",
+    "crates/cec-wallet/examples/send_financial.rs",
+    "crates/cec-wallet/examples/send_financial/gui_s18_installed.rs",
+}
+PEER_HELPER = "send_financial"
+PEER_HELPER_FEATURES = ARCHIVE_VERIFIER_FEATURES | {"wallet-accounts-candidate"}
 HEX256 = re.compile(r"[a-f0-9]{64}")
 SOCKET_WAIT = 0.25
 # The preserved observe-first image owns both sides of its original native IPC.
@@ -51,7 +60,41 @@ OBSERVE_DELTA = {
 }
 
 
-def changed_observe_inputs(owner, setup, setup_source, *, renewed_verifier):
+def initial_action_seconds(owner, selected):
+    purpose = selected.get("qualification", {})
+    if "initial_action_seconds" not in purpose:
+        return owner.WINDOW
+    seconds = purpose["initial_action_seconds"]
+    need(purpose["schema"] == SELECTION
+         and type(seconds) is int and seconds == SHORT_INITIAL_ACTION_SECONDS
+         and selected["installation_schema"] == owner.INITIAL_INSTALLATION_SCHEMA
+         and selected["funded_seconds"] == owner.WINDOW
+         and BACKING.fullmatch(Path(purpose["backing"]).name)
+         and int(Path(purpose["backing"]).name[-2:]) >= 3
+         and purpose.get("archive_verifier", {}).get("schema") == ARCHIVE_VERIFIER_SELECTION,
+         "S20_EXACT_FRESH_30_MINUTE_INITIAL_ACTION_SELECTION")
+    return seconds
+
+
+def initial_installation(owner, selected, path):
+    installation = read_json(path)
+    seconds = initial_action_seconds(owner, selected)
+    origin, until = (installation[name] for name in ("clock_seconds", "funded_until"))
+    marker = installation.get("initial_action_seconds")
+    need(type(origin) is int and type(until) is int and until == origin + seconds
+         and ((installation["schema"] == owner.INITIAL_INSTALLATION_SCHEMA
+               and type(marker) is int and marker == seconds) if seconds != owner.WINDOW
+              else "initial_action_seconds" not in installation), "S20_EXACT_ISSUER_INITIAL_ACTION_TERM")
+    return origin, until
+
+
+def peer_pin(owner, selected):
+    if initial_action_seconds(owner, selected) != owner.WINDOW:
+        return selected["qualification"]["native_helper"]
+    return selected["executable"]
+
+
+def changed_observe_inputs(owner, setup, setup_source, *, renewed_verifier, short_initial=False):
     source = setup_source["head"]
     paths = sorted(setup["inputs"])
     s19_delta = set(owner.git("diff", "--name-only", source, S19_ENTRY, "--", *paths).splitlines())
@@ -66,9 +109,11 @@ def changed_observe_inputs(owner, setup, setup_source, *, renewed_verifier):
         # The old observe-first image still owns both sides of its peer IPC.
         # Bind its precise source differences from the current worktree. The
         # new archive verifier must also accept the old Quote representation.
+        term_delta = set(owner.git("diff", "--name-only", R3_WALLET_HEAD, "HEAD", "--", *paths).splitlines())
+        expected_term_delta = SHORT_INITIAL_NATIVE_INPUTS if short_initial else set()
         need(owner.git("rev-parse", R3_WALLET_HEAD + "^{tree}") == R3_WALLET_TREE
              and owner.git("merge-base", R3_WALLET_HEAD, "HEAD") == R3_WALLET_HEAD
-             and not owner.git("diff", "--name-only", R3_WALLET_HEAD, "HEAD", "--", *paths),
+             and term_delta == expected_term_delta,
              "S20_EXACT_R3_VS_LEGACY_OBSERVE_INPUT_CLOSURE")
     else:
         need(s20_delta <= OBSERVE_DELTA, "S20_EXACT_OBSERVE_FIRST_COMPILER_INPUTS")
@@ -94,48 +139,77 @@ def check_archive_verifier_artifact(owner, artifact):
          "S20_EXACT_OPTIMIZED_ARCHIVE_VERIFIER_ROLE")
 
 
-def seal_archive_verifier(owner, args, old_pin):
-    directory = args.archive_verifier_build
+def check_peer_helper_artifact(owner, artifact):
+    source = owner.SOURCE / "crates/cec-wallet"
+    need(artifact["target"]["name"] == PEER_HELPER
+         and artifact["target"]["kind"] == ["example"] and artifact["target"]["crate_types"] == ["bin"]
+         and Path(artifact["target"]["src_path"]) == source / "examples/send_financial.rs"
+         and Path(artifact["manifest_path"]) == source / "Cargo.toml"
+         and not artifact["profile"]["test"] and str(artifact["profile"]["opt_level"]) == "3"
+         and len(artifact["features"]) == len(PEER_HELPER_FEATURES)
+         and set(artifact["features"]) == PEER_HELPER_FEATURES, "S20_EXACT_OPTIMIZED_PEER_HELPER_ROLE")
+
+
+def compiler_build(owner, directory, name, expected):
     need(directory.resolve(strict=True) == directory and directory.is_dir()
          and directory.stat().st_uid == os.getuid() and not directory.stat().st_mode & 0o022
-         and int(args.backing.name[-2:]) >= 2
-         and HEX256.fullmatch(args.archive_verifier_sha256)
-         and args.archive_verifier_sha256 != old_pin["sha256_hex"], "S20_FRESH_ARCHIVE_VERIFIER_BUILD")
+         and HEX256.fullmatch(expected), "S20_PRIVATE_COMPILER_ROLE_BUILD")
     revision = directory / "source.txt"
     head, tree = revision.read_text().splitlines()
-    need(head == R3_WALLET_HEAD and tree == R3_WALLET_TREE
+    need(re.fullmatch(r"[a-f0-9]{40}", head) and re.fullmatch(r"[a-f0-9]{40}", tree)
          and owner.git("rev-parse", head + "^{tree}") == tree
-         and owner.git("merge-base", head, "HEAD") == head, "S20_EXACT_ARCHIVE_VERIFIER_SOURCE")
+         and owner.git("merge-base", head, "HEAD") == head, "S20_EXACT_COMPILER_ROLE_SOURCE")
     receipt = directory / "compiler.jsonl"
     artifacts = [row for row in map(json.loads, receipt.read_bytes().splitlines())
                  if row["reason"] == "compiler-artifact" and row.get("executable")
-                 and row["target"]["name"] == ARCHIVE_VERIFIER]
-    need(len(artifacts) == 1, "S20_ONE_COMPILER_ARCHIVE_VERIFIER")
+                 and row["target"]["name"] == name]
+    need(len(artifacts) == 1, "S20_ONE_COMPILED_ROLE")
     [artifact] = artifacts
-    check_archive_verifier_artifact(owner, artifact)
     actual = Path(artifact["executable"])
-    image = directory / ARCHIVE_VERIFIER
+    image = directory / name
     depfile = image.with_suffix(".d")
-    need(actual.resolve(strict=True) == actual
-         and all(path.resolve(strict=True) == path and stat.S_ISREG(path.stat().st_mode)
-                 and path.stat().st_uid == os.getuid() for path in (actual, image, depfile))
-         and owner.digest(actual) == owner.digest(image) == args.archive_verifier_sha256
-         and owner.digest(actual.with_suffix(".d")) == owner.digest(depfile),
-         "S20_EXACT_COMPILER_ARCHIVE_VERIFIER_BYTES")
+    need(all(path.resolve(strict=True) == path and stat.S_ISREG(path.stat().st_mode)
+             and path.stat().st_uid == os.getuid() for path in (actual, image, depfile))
+         and owner.digest(actual) == owner.digest(image) == expected
+         and owner.digest(actual.with_suffix(".d")) == owner.digest(depfile), "S20_EXACT_COMPILER_ROLE_BYTES")
+    return head, tree, receipt, revision, artifact
+
+
+def exact_compiler_inputs(owner, role, head, required, expected):
+    need(role["binary_sha256"] == expected and required <= role["inputs"].keys()
+         and not owner.git("diff", "--name-only", head, "HEAD", "--", *sorted(role["inputs"])),
+         "S20_EXACT_COMPILER_ROLE_CLOSURE")
+    for path, pin in role["inputs"].items():
+        need(owner.git_file_digest(head, path) == pin, "S20_EXACT_COMPILER_ROLE_INPUT")
+
+
+def seal_archive_verifier(owner, args, old_pin):
+    directory = args.archive_verifier_build
+    need(int(args.backing.name[-2:]) >= 2
+         and args.archive_verifier_sha256 != old_pin["sha256_hex"], "S20_FRESH_ARCHIVE_VERIFIER_BUILD")
+    head, tree, receipt, revision, artifact = compiler_build(
+        owner, directory, ARCHIVE_VERIFIER, args.archive_verifier_sha256)
+    need(head == R3_WALLET_HEAD and tree == R3_WALLET_TREE, "S20_EXACT_ARCHIVE_VERIFIER_SOURCE")
+    check_archive_verifier_artifact(owner, artifact)
     store = Store(owner.SOURCE / ".local/s20-role-store")
     role = owner.build_roles(store, receipt, directory, {ARCHIVE_VERIFIER: "verifier"})["verifier"]
     required = {f"crates/cec-wallet/src/{name}.rs" for name in (
         "bin/pndr-archive-verifier", "pndr_archive_verifier", "pndr_api", "pndr_recovery", "pndr_workflow_store")}
-    need(role["binary_sha256"] == args.archive_verifier_sha256
-         and required <= role["inputs"].keys()
-         and not owner.git("diff", "--name-only", head, "HEAD", "--", *sorted(role["inputs"])),
-         "S20_ARCHIVE_VERIFIER_EXACT_WALLET_CODEC_INPUTS")
-    for path, expected in role["inputs"].items():
-        need(owner.git_file_digest(head, path) == expected, "S20_ARCHIVE_VERIFIER_COMPILER_INPUT")
+    exact_compiler_inputs(owner, role, head, required, args.archive_verifier_sha256)
     pin = owner.file_pin(store.verify(role["binary_sha256"]))
     return pin, {"schema": ARCHIVE_VERIFIER_SELECTION, "previous": old_pin, "selected": pin,
                  "source": {"head": head, "tree": tree}, "store": str(store.root), "role": role,
                  "source_receipt_sha256": owner.digest(revision)}
+
+
+def seal_peer_helper(owner, args):
+    directory = args.native_helper_build
+    head, tree, receipt, revision, artifact = compiler_build(
+        owner, directory, PEER_HELPER, args.native_helper_sha256)
+    check_peer_helper_artifact(owner, artifact)
+    role = owner.build_roles(None, receipt, directory, {PEER_HELPER: "setup"}, fixture=True)["setup"]
+    exact_compiler_inputs(owner, role, head, SHORT_INITIAL_NATIVE_INPUTS, args.native_helper_sha256)
+    return {"source": {"head": head, "tree": tree}, "source_receipt_sha256": owner.digest(revision), "role": role}
 
 
 def seal(owner, args):
@@ -146,6 +220,11 @@ def seal(owner, args):
     backing_path(owner, args.backing)
     alternate_verifier = args.archive_verifier_build is not None
     need(alternate_verifier == (args.archive_verifier_sha256 is not None), "S20_COMPLETE_ARCHIVE_VERIFIER_OPTIONS")
+    short_initial = args.initial_action_seconds is not None
+    need(not short_initial or (alternate_verifier and int(args.backing.name[-2:]) >= 3
+                              and args.initial_action_seconds == SHORT_INITIAL_ACTION_SECONDS),
+         "S20_NEW_30_MINUTE_INITIAL_ACTION_SCOPE")
+    need(short_initial == (args.native_helper_build is not None), "S20_SHORT_INITIAL_HELPER_COMPILER_RECEIPT")
     need(not owner.git("status", "--porcelain", "--untracked-files=no"), "S20_FROZEN_CONTROLLER_SOURCE")
     need(hashlib.sha256(owner.owner_file(args.observe_selection, 2**21)).hexdigest() == OBSERVE_SELECTION,
          "S20_KNOWN_OBSERVE_FIRST_BUILD_RECEIPT")
@@ -183,7 +262,8 @@ def seal(owner, args):
                  owner.git_file_digest(successor, path) if path in changed else expected),
              "S20_EXACT_PROVIDER_COMPILER_INPUT")
     setup = provenance["setup_role"]
-    delta = changed_observe_inputs(owner, setup, provenance["setup_source"], renewed_verifier=alternate_verifier)
+    delta = changed_observe_inputs(owner, setup, provenance["setup_source"], renewed_verifier=alternate_verifier,
+                                  short_initial=short_initial)
     for role, path in (("driver", "scripts/cec-lab"), ("artifact_helper", "scripts/cec_artifacts.py")):
         need(owner.digest(owner.SOURCE / path) == build["roles"][role]["sha256"],
              "S20_IMMUTABLE_EXECUTION_DRIVER")
@@ -195,6 +275,7 @@ def seal(owner, args):
               ("initial_active_seconds", "renewed_active_seconds", "approval_active_seconds")}
     need(0 < limits["approval_active_seconds"] <= limits["renewed_active_seconds"]
          and limits["initial_active_seconds"] > 0
+         and (not short_initial or limits["initial_active_seconds"] < SHORT_INITIAL_ACTION_SECONDS)
          and limits["initial_active_seconds"] + limits["renewed_active_seconds"]
          < (SIGNER_MAX_HEIGHT - 11) * BLOCK_SECONDS, "S20_DECLARED_ACTIVE_HEADROOM")
     workers = dict(observed["workers"])
@@ -202,6 +283,8 @@ def seal(owner, args):
     if alternate_verifier:
         workers["verifier"], amendment = seal_archive_verifier(owner, args, workers["verifier"])
         verifier = {"archive_verifier": amendment, "setup_compatible_input_proof": delta}
+    initial = {"initial_action_seconds": args.initial_action_seconds,
+               "native_helper_build": seal_peer_helper(owner, args)} if short_initial else {}
     selected = {
         **observed, "source": {"head": owner.git("rev-parse", "HEAD"),
                                "tree": owner.git("rev-parse", "HEAD^{tree}"), "dirty_tree": []},
@@ -212,7 +295,7 @@ def seal(owner, args):
             "catalog_source": provenance["catalog_source"],
             "setup_source": provenance["setup_source"], "setup_store": provenance["setup_store"],
             "setup_role": setup, "setup_compatible_delta": sorted(delta),
-            "native_helper": owner.file_pin(probe), **limits, **verifier,
+            "native_helper": owner.file_pin(probe), **limits, **verifier, **initial,
         },
     }
     check_selection(owner, selected, build)
@@ -238,6 +321,15 @@ def check_selection(owner, selected, build):
     path = Path(probe["path"])
     need(path.resolve(strict=True) == path and path.stat().st_mode & 0o100 and not path.stat().st_mode & 0o222
          and owner.digest(path) == probe["sha256_hex"], "S20_EXACT_PROVIDER_HORIZON_PROBE")
+    if initial_action_seconds(owner, selected) != owner.WINDOW:
+        peer = purpose["native_helper_build"]["role"]
+        need(peer["binary_sha256"] == probe["sha256_hex"] and SHORT_INITIAL_NATIVE_INPUTS <= peer["inputs"].keys(),
+             "S20_EXACT_SHORT_INITIAL_ROLE_BINDING")
+        check_peer_helper_artifact(owner, peer["artifact"])
+        # The frozen payer stays compatible with its historical inputs.
+        # The fresh peer and exact q reader must parse the marked V2 term.
+        with path.open("rb") as binary, mmap.mmap(binary.fileno(), 0, access=mmap.ACCESS_READ) as image:
+            need(image.find(b"initial_action_seconds") >= 0, "S20_NATIVE_HELPER_SUPPORTS_30_MINUTE_SELECTION")
     amendment = purpose.get("archive_verifier")
     if amendment is not None:
         role = amendment["role"]
@@ -471,8 +563,10 @@ def add_commands(commands):
     for key in ("observe-selection", "native-helper", "backing", "output"):
         parsers["seal-s20"].add_argument("--" + key, type=Path, required=True)
     parsers["seal-s20"].add_argument("--native-helper-sha256", required=True)
+    parsers["seal-s20"].add_argument("--native-helper-build", type=Path)
     parsers["seal-s20"].add_argument("--archive-verifier-build", type=Path)
     parsers["seal-s20"].add_argument("--archive-verifier-sha256")
+    parsers["seal-s20"].add_argument("--initial-action-seconds", type=int, choices=(SHORT_INITIAL_ACTION_SECONDS,))
     for key in ("initial-active-seconds", "renewed-active-seconds", "approval-active-seconds"):
         parsers["seal-s20"].add_argument("--" + key, type=int, required=True)
     parsers["fund-s20"].add_argument("--share-sha256", required=True)
@@ -508,8 +602,8 @@ class Journey:
         self.exchange = self.root / "exchange"
         self.record = self.root / RENEWAL
         self.native = owner.NATIVE
-        self.origin = read_json(installation)["clock_seconds"]
-        self.initial_until = self.origin + owner.WINDOW
+        self.origin, self.initial_until = initial_installation(owner, selected, installation)
+        self.initial_seconds = self.initial_until - self.origin
         self.purpose = selected["qualification"]
         self.helper = Path(self.purpose["native_helper"]["path"])
         self.term_pin = None
@@ -631,6 +725,15 @@ class Journey:
         need(self.storage_ceiling - PROVIDER_ISSUANCE_RESERVE_SECONDS >
              self.initial_until + self.purpose["renewed_active_seconds"],
              "S20_DISTINCT_ORIGINAL_AND_PROVIDER_TERMS")
+        short_term = self.initial_seconds == SHORT_INITIAL_ACTION_SECONDS
+        if short_term:
+            runtime = self.root / "admission/runtime.json"
+            signed_admission = read_json(self.root / "installed-admission.json")
+            need(read_json(runtime)["services"]["required_until"] == self.initial_until
+                 == signed_admission["initial_valid_until"]
+                 and signed_admission["initial_action_seconds"] == SHORT_INITIAL_ACTION_SECONDS
+                 and signed_admission["runtime_sha256"] == self.owner.digest(runtime),
+                 "S20_EXACT_SIGNED_INITIAL_RUNTIME")
         write_json(self.root / "s20-provider-horizon.json", horizon)
         protect = self.root / "peer-protect-request.json"
         request = self.expect(protect, self.tick_initial)
@@ -638,6 +741,9 @@ class Journey:
              "S20_EXACT_PEER_PROTECTION_REQUEST")
         self.join_actor(self.peer_job("protect-peer"), "protect-peer", self.peer, self.tick_initial)
         peer_package = self.root / "peer-receiving.json"
+        if short_term:
+            peer_until = read_json(peer_package)["valid_until"]
+            need(type(peer_until) is int and peer_until == self.initial_until, "S20_EXACT_PEER_INITIAL_ACTION_TERM")
         peer_protect = self.root / "peer-protect-result.json"
         write_json(peer_protect, {"result": "PASS", "exit": 0, "request_sha256": self.owner.digest(protect),
                                 "owner_log_sha256": self.owner.digest(self.root / "peer-protect-peer.log"),
@@ -695,10 +801,16 @@ class Journey:
              "S20_EXACT_RAW_NATIVE_HANDOFF_RETAINED")
         native_handoff.unlink()  # Retained above before S20 publishes its joined handoff.
         funded = {**funded, "audit_sha256": self.owner.digest(audit)}
+        observed_at = int(time.time())
+        if short_term:
+            need(self.origin <= observed_at < self.initial_until, "S20_EXACT_FUNDING_BEFORE_REAL_EXPIRY")
+        term = {} if not short_term else {"initial_action_seconds": self.initial_seconds,
+            "initial_valid_until": self.initial_until, "observed_at": observed_at}
         write_json(self.root / "s20-funding-joined.json", {
             "funding_sha256": self.owner.digest(self.root / "peer-incoming-settlement.json"),
             "audit_sha256": self.owner.digest(audit),
             "payer_writer_released": True, "proofs": 1, "principal_atoms": 50, "fee_atoms": 1,
+            **term,
         })
         write_json(self.root / "funded-initial.json", funded)
         return horizon, stopped, signed, effect, funded
@@ -734,6 +846,8 @@ class Journey:
                   "native_process_registry_sha256": registry_sha, "observed_at": observed_at,
                   "original_valid_until": self.initial_until, "remaining_handovers": cut["remaining_handovers"],
                   "completed_handovers": cut["completed_handovers"], "monetary_counters": counters}
+        term = {} if self.initial_seconds == self.owner.WINDOW else {"initial_action_seconds": self.initial_seconds}
+        record.update(term)
         write_json(self.root / "initial-joined.json", record)
         while int(time.time()) < self.initial_until:
             self.tick_storage_only()
@@ -746,7 +860,7 @@ class Journey:
             "initial_join_sha256": self.owner.digest(self.root / "initial-joined.json"),
             "observed_at": owner_time, "original_valid_until": self.initial_until,
             "provider_ceiling": horizon["minimum_provider_ceiling"], "waited_since_join_seconds": owner_time - observed_at,
-            "signed_through": signed_height, "signed_hash": signed_hash})
+            "signed_through": signed_height, "signed_hash": signed_hash, **term})
         return record
 
     def check_original_provider(self, cutoff):

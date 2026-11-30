@@ -146,10 +146,11 @@ def build_roles(store, rows, directory, names, *, fixture=False, historic_source
                     need(path.stat().st_mtime_ns <= dep_time, f"S18_INPUT_CHANGED_AFTER_BUILD {role} {path.name}")
                     inputs[relative] = digest(path)
         need(inputs, f"S18_SELECTED_SOURCE_INPUTS {role}")
-        sha = store.import_file(image)
+        sha = store.import_file(image) if store is not None else digest(image)
         if role in ("node", "wallet", "coordinator", "archive", "setup"):
             # Existing scope routing is compiled into the actual consuming image.
-            with store.object(sha).open("rb") as binary:
+            selected = store.object(sha) if store is not None else image
+            with selected.open("rb") as binary:
                 import mmap
                 with mmap.mmap(binary.fileno(), 0, access=mmap.ACCESS_READ) as data:
                     need(data.find(os.fsencode(ROOT)) >= 0, f"S18_NEW_ROOT_IN_EXECUTABLE {role}")
@@ -438,12 +439,14 @@ def bootstrap_selection(history, selected, issuer):
         else:
             publish(ROOT / name, seconds)
     path = public / "installation.json"
+    seconds = s20.initial_action_seconds(sys.modules[__name__], selected)
+    initial = {"initial_action_seconds": seconds} if seconds != WINDOW else {}
     publish(path, {
         "schema": selected.get("installation_schema", "cec-isolated-linux-managed-installation-v1"),
         "bootstrap_permit_sha256": digest(public / "pndr-local-authorization.json"),
         "history_manifest_sha256": digest(manifest), "history_tip_hash": history.checkpoint_hash(10),
         "history_helper": selected["history_helper"], "admission_public_key": issuer.hex(),
-        "clock_seconds": origin, "funded_until": origin + WINDOW,
+        "clock_seconds": origin, "funded_until": origin + seconds, **initial,
     }, mode=0o400)
     return path, origin
 
@@ -561,6 +564,8 @@ def project_provider():
 
 def publish_admission(history, selected, path, issuer, origin, setup, confirmation, *, tick):
     admit = ROOT / "admission"
+    selected_origin, initial_until = s20.initial_installation(sys.modules[__name__], selected, path)
+    need(selected_origin == origin, "S18_EXACT_INSTALLATION_FUNDING_ORIGIN")
     permit = read_json(NATIVE / "pndr-local-authorization.json")
     require_setup_context = b"".join(bytes.fromhex(permit[name]) for name in
         ("network_id_hex", "config_hash_hex", "proof_profile_id_hex", "genesis_hash_hex"))
@@ -594,7 +599,7 @@ def publish_admission(history, selected, path, issuer, origin, setup, confirmati
         "binding": permit["pndr_binding"],
     })
     project_provider()
-    runtime = canonical(install_runtime(selected, permit, setup, origin + WINDOW))
+    runtime = canonical(install_runtime(selected, permit, setup, initial_until))
     message = HELD_TAG + setup[:96] + hashlib.sha256(retained).digest() + hashlib.sha256(runtime).digest()
     stable_publish(admit / "runtime.json", runtime)
     stable_publish(admit / "history-trust", retained)
@@ -615,6 +620,8 @@ def publish_admission(history, selected, path, issuer, origin, setup, confirmati
         "permit_sha256": hashlib.sha256(local_permit).hexdigest(),
         "selection_sha256": setup_pin.hex(), "owner": setup[32:64].hex(),
     }
+    if initial_until - origin != WINDOW:
+        facts.update(initial_action_seconds=initial_until - origin, initial_valid_until=initial_until)
     if os.path.lexists(confirmation):
         old = json.loads(owner_file(confirmation, 16384))
         height = old.pop("authenticated_history_height")
@@ -1020,7 +1027,9 @@ def run_inside(selection, expected, retained=None, continuation=None):
     ctl.FUNDED_SECONDS = WINDOW
     key = ROOT / "issuer/key.pem"
     issuer = public_key(key)
-    peer = Path(selected["executable"]["path"])
+    primary = sys.modules[__name__]
+    peer_image = s20.peer_pin(primary, selected)
+    peer = Path(peer_image["path"])
     final_plan = ROOT / "installed-plan.json"
     if retained is None:
         ctl.invoke(lab, [peer, selection, "--phase", "identity"], "protected-peer-identities", 180)
@@ -1042,8 +1051,8 @@ def run_inside(selection, expected, retained=None, continuation=None):
         retained = read_json(record / "selection.json")
         plan = read_json(final_plan)
         installation = ROOT / "public-retained/installation.json"
-        origin = read_json(installation)["clock_seconds"]
-        valid_until = retained["term_proposal"]["valid_until"] if paid else origin + WINDOW
+        origin, initial_until = s20.initial_installation(primary, selected, installation)
+        valid_until = retained["term_proposal"]["valid_until"] if paid else initial_until
         need(retained["installation_sha256"] == digest(installation)
              and retained["setup_selection_sha256"] == expected
              and retained["original_setup_handoff_sha256"] == setup_snapshot(ROOT)
@@ -1164,7 +1173,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
         if retained is None:
             need(not os.path.lexists(ROOT / "desktop/source"), "S18_INITIAL_INSTALLATION_EMPTY")
             installation, origin = bootstrap_selection(history, selected, issuer)
-            valid_until = origin + WINDOW
+            _, valid_until = s20.initial_installation(primary, selected, installation)
         else:
             setup = owner_file(ROOT / "w/q/setup-admission", 160)
             need(setup[:32].hex() == digest(installation)
@@ -1173,11 +1182,16 @@ def run_inside(selection, expected, retained=None, continuation=None):
         if not paid:
             header_pin(history, key, installation)
         if retained is None:
+            term = {} if valid_until - origin == WINDOW else {
+                "initial_action_seconds": valid_until - origin, "initial_valid_until": valid_until,
+                "initial_peer_executable_sha256": peer_image["sha256_hex"],
+            }
             write_json(ROOT / "bringup.json", {
                 "schema": "cec-wallet-gui-s18-progressive-bringup-v1",
                 "selection_sha256": digest(installation), "signed_through": history.last,
                 "source": selected["source"], "validator_counters_sha256": digest(ROOT / "monetary-counters-before.json"),
                 "signed_bootstrap_replay_sha256": digest(ROOT / "authenticate-bringup.log"),
+                **term,
             })
             print("S18 selected H1, H5, H10 and H11 signed history; ordinary install is empty", flush=True)
         else:
@@ -2781,7 +2795,7 @@ def authorize_peer_protection(args):
     ready = read_json(record / "managed-admission-ready.json")
     selected = read_json(record / "selection.json")
     pin = (selected["peer_executable"] if args.continuation in CONTINUATIONS[2:]
-           else read_json(main / "selection.json")["executable"])
+           else s20.peer_pin(sys.modules[__name__], read_json(main / "selection.json")))
     peer = Path(pin["path"])
     admission = (record / "current-admission.json" if args.continuation == CONTINUATIONS[3]
                  else main / "installed-admission.json")
