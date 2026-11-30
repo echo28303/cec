@@ -6797,7 +6797,7 @@ pub(crate) mod tests {
     }
     #[test]
     fn reviewed_change_refuses_drift_before_native_reservation() {
-        use cec_nam::note::NATIVE;
+        use cec_nam::note::NATIVE as CEC;
 
         let (old_directory, original, context, wallet) = recovery_audit_snapshot(true);
         let metadata = encode(&original.metadata).unwrap();
@@ -6819,7 +6819,7 @@ pub(crate) mod tests {
         quote.profile_hex = hex::encode(context.profile);
         quote.genesis_hex = hex::encode(context.genesis);
         quote.reviewed_changes = Some(vec![crate::fee_estimator::AssetAmount {
-            asset_hex: hex::encode(NATIVE),
+            asset_hex: hex::encode(CEC),
             amount: "10".into(),
         }]);
         quote.quote_id = crate::pndr_contact_runtime::digest_quote(quote).unwrap();
@@ -6848,7 +6848,7 @@ pub(crate) mod tests {
         );
         let mut store = super::super::pndr_recovery::retained_projection_store(engine).unwrap();
         let generation = store.generation();
-        for changes in [vec![], vec![(NATIVE, 11)], vec![([1; 32], 10)]] {
+        for changes in [vec![], vec![(CEC, 11)], vec![([1; 32], 10)]] {
             request.changes = changes;
             assert!(matches!(
                 store.pndr_reserve_send(intent.clone(), &request, 32768),
@@ -6862,7 +6862,7 @@ pub(crate) mod tests {
         }
         // The matching prepared request passes this same owning join. The
         // encrypted fixture is a cold reader and supplies no live write lease.
-        request.changes = vec![(NATIVE, 10)];
+        request.changes = vec![(CEC, 10)];
         store.pndr_check_admission_workflow(&request).unwrap();
         drop(store);
         std::fs::remove_dir_all(directory).unwrap();
