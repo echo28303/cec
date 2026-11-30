@@ -1124,7 +1124,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
             need(read_json(gate) == paid_start_request(record), "S18_EXACT_RESTART_NATIVE_APPROVAL")
         ctl.start_retained(lab, [sys.executable, "-B", runner, "start", "--run", NATIVE], handover)
         if retained is None:
-            history.progress(handover)
+            history.progress(handover, readiness=ready if fresh_s20 else None)
         else:
             need(native.manifest["run_id"] == retained["native_run_id"]
                  and history.last == retained["prior_signed_height"]

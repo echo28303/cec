@@ -209,7 +209,7 @@ class History:
         self.lab.require(health["consensus_ready"] and not health["signing_halted"], "S06_NATIVE_CONSENSUS_NOT_READY")
         return health["height"]
 
-    def progress(self, handovers):
+    def progress(self, handovers, *, readiness=None):
         start = time.monotonic()
         for height, name in [(1, "block"), (EPOCH_BLOCKS, "epoch"), (2 * EPOCH_BLOCKS, "two-epochs")]:
             path = ROOT / f"coverage-{name}.json"
@@ -220,7 +220,9 @@ class History:
             deadline = time.monotonic() + 100
             while self.last < height + 1:
                 handovers.tick()
-                self.advance(min(self.current_height() - 1, height + 1))
+                current = self.current_height() if readiness is None else readiness(self)
+                if current is not None:
+                    self.advance(min(current - 1, height + 1))
                 self.lab.require(time.monotonic() < deadline, "S06_PROGRESSIVE_BRINGUP_TIMEOUT")
                 if self.last < height + 1:
                     time.sleep(0.5)
