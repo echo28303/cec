@@ -154,6 +154,9 @@ installation and funding admission discoverable for detached audits.
 
 The exact proposal is stored alongside the original admission. Its native
 review shows the UTC interval, signed funding block and proposal fingerprint.
+The stopped installation can report that its initial term elapsed without
+opening a network service or implying that any successor is current. The
+original public Receive package retains its original validity and history.
 Start rechecks the same selected custody, consent scope, and signed funding
 ancestry with the existing durable native guard. The original guard still
 commits its enrolled checkpoint. A successor current pin additionally proves
