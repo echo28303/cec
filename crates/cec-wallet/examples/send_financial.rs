@@ -614,7 +614,8 @@ fn main() {
             && matches!(
                 phase.get(1).map(String::as_str),
                 Some("gui-s18-audit" | "gui-s18-installed-audit"
-                    | "gui-s18-installed-predispatch-audit" | "gui-s18-installed-outbox-audit")
+                    | "gui-s18-installed-predispatch-audit" | "gui-s18-installed-outbox-audit"
+                    | "gui-s20-installed-retained-attempt")
             ));
         if uses_peer_password {
             let path = root().join("password");

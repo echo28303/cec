@@ -87,6 +87,11 @@ pub(super) fn run(
         {
             accounting::installed_audit(env, original, digest);
         }
+        [flag, name, original, digest, change]
+            if flag == "--phase" && name == "gui-s20-installed-retained-attempt" =>
+        {
+            accounting::installed_retained_attempt(env, original, digest, change);
+        }
         [flag, name, original, digest]
             if flag == "--phase" && name == "gui-s18-installed-predispatch-audit" =>
         {

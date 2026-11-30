@@ -195,6 +195,108 @@ fn open_installed_audit_owner(
     (setup, created, request)
 }
 
+pub(super) fn installed_retained_attempt(
+    env: &SetupEnvironment<'_>,
+    original: &str,
+    request_sha256: &str,
+    approved_change: &str,
+) {
+    let selection: Value = load("selection.json");
+    assert_eq!(
+        selection["qualification"]["schema"],
+        "cec-wallet-gui-s20-renewal-selection-v1"
+    );
+    let path = root().join("public-retained/installation.json");
+    let installation_digest = sha(&path);
+    let install = InstalledSetup::load(&path, installation_digest).unwrap();
+    let (_setup, created, request) = open_installed_audit_owner(env, &install, installation_digest);
+    let account = request.directory;
+    let socket = account.join("actor.sock");
+    let state = account.join("runtime-client");
+    assert!(
+        matches!(fs::symlink_metadata(&socket), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    );
+    assert!(
+        fs::symlink_metadata(state.join("context.json"))
+            .unwrap()
+            .is_file()
+    );
+    let client = Arc::new(
+        created
+            .wallet
+            .runtime_client(&created.session, &socket, &state)
+            .unwrap(),
+    );
+    let route = created
+        .network
+        .open_original_with_client(
+            &created.wallet,
+            &created.session,
+            &created.account,
+            &client,
+            original,
+        )
+        .unwrap();
+    assert_eq!(route.local_request_id(), original);
+    assert_eq!(route.request_sha256_hex(), request_sha256);
+    let retained = route.load_original().unwrap();
+    let TypedRuntimeCommand::ContactPayment {
+        operation: ContactCommand::Confirm { command_id, quote },
+    } = retained.command()
+    else {
+        panic!("expected the original native Confirm");
+    };
+    assert_eq!(command_id, original);
+    let Some([change]) = quote.reviewed_changes.as_deref() else {
+        panic!("expected one reviewed CEC change row");
+    };
+    assert!(change.asset_hex == hex::encode(NATIVE) && change.amount == approved_change);
+    let (attempt, attempt_read_error) = match route.delivery_evidence() {
+        Ok(attempt) => (Some(attempt), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    let (transport, receipt_read_error) = match route.recorded_response_with_client(&client) {
+        Ok(receipt) => {
+            let transport = receipt.map(|reply| {
+                let operation = match reply.contact_payment {
+                    Some(ContactResponse::Operation { operation }) => Some(json!({
+                        "command_matches": operation.command_id.as_deref() == Some(original),
+                        "request_matches": operation.original_request_sha256_hex.as_deref() == Some(request_sha256),
+                        "candidate": operation.transaction_id_hex,
+                        "financial": operation.financial,
+                        "delivery": operation.delivery,
+                        "initial_protection": operation.initial_protection,
+                        "verified_height": operation.verified_height,
+                    })),
+                    _ => None,
+                };
+                json!({"status": reply.status, "error_code": reply.error_code,
+                    "command_matches": reply.command_id.as_deref() == Some(original), "operation": operation})
+            });
+            (transport, None)
+        }
+        Err(error) => (None, Some(error.to_string())),
+    };
+    assert_eq!(client.financial_dispatch_counts(), (0, 0));
+    assert!(created.wallet.runtime_is_finished());
+    drop(route);
+    drop(client);
+    assert!(created.wallet.close().unwrap().is_none());
+    serde_json::to_writer(
+        std::io::stdout().lock(),
+        &json!({
+            "schema": "cec-wallet-gui-s20-retained-attempt-v1",
+            "installation_sha256": hex::encode(installation_digest),
+            "original_id": original, "request_sha256": request_sha256,
+            "reviewed_change_matches": true,
+            "attempt": attempt, "attempt_read_error": attempt_read_error,
+            "transport": transport, "receipt_read_error": receipt_read_error,
+            "auditor_financial_dispatch_counts": [0, 0], "auditor_proof_jobs": 0,
+        }),
+    )
+    .unwrap();
+}
+
 pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, request_sha256: &str) {
     let started = Instant::now();
     let selection: Value = load("selection.json");
