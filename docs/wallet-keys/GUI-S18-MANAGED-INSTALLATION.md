@@ -189,3 +189,31 @@ signed successor. A guarded engine pause permits bounded observation while
 the signed header remains current. The original engines must be running
 and ready before the owner approves a payment. Budget the final required
 inclusion and its signed successor against the remaining admitted heights.
+
+### Qualify an installed renewal after real expiry
+
+Use `wallet-gui-s18-live.py seal-s20` with the immutable observe-first funding
+roles and a separately pinned current native helper. Give the controller
+a new private backing and measured active-time reserves for initial funding,
+renewal and approval. Verify the canonical provider endpoints' signed capacity
+for both owners before funding. A guarded stop after the initial owner joins
+preserves the signed handovers during the remaining wall-clock term.
+
+Use `plans-s20` for the four ordinary desktop lanes and bind each joined prior
+journey. After the expired lane shows the stopped refusal, use `renew-s20` to
+restart the original guarded signers. Renew only after independent replay
+verifies fresh signed history containing the original checkpoint and exact
+funding successor. The issuer and peer produce their separate signed records.
+The installed owner confirms the connection and separately approves the
+payment. The authority check before native reservation compares the selected
+change assets and amounts with the reviewed quote. The same checked
+request owns subsequent proof and release.
+
+After the cold desktop and peer intake have joined, use `finish-s20` with the
+selected compatible audit helper. When an earlier controller was already
+sealed to a prior helper, `wallet-gui-s20-detached.py` verifies the exact
+newer original in a loopback-only offline sandbox with the joined q custody
+and narrowly mounted read inputs. This path precedes the original controller's
+guarded `stop`. Independently replay the final stopped history and retain the
+signed accounting, original proof, provider inventory and closure receipts
+in private storage.
