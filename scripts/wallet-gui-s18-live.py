@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 from datetime import datetime
+import fcntl
 import hashlib
 import json
 import os
@@ -66,7 +67,9 @@ INITIAL_PAID_SCOPES = {
     "gui-s18-r1-06": ("run06-paid-continuation-01", 44, "p-public-only-h44-h45-replay.json"),
 }
 INITIAL_PAID_RUNS = tuple(scope[0] for scope in INITIAL_PAID_SCOPES.values())
-CONTINUATIONS = ("continuation-01", "continuation-02", "continuation-03", "continuation-04", *PAID_RUNS, *INITIAL_PAID_RUNS)
+SETTLED_OBSERVATION = "run06-settled-observation-01"
+CONTINUATIONS = ("continuation-01", "continuation-02", "continuation-03", "continuation-04",
+                 *PAID_RUNS, *INITIAL_PAID_RUNS, SETTLED_OBSERVATION)
 ADMISSION_FILES = ("history-trust", "runtime.json", "live-authorization.json", "signature")
 s13 = __import__("wallet-w21-w27-s13")
 s07 = __import__("wallet-w16-w20-s07")
@@ -878,6 +881,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
     record = ROOT if continuation is None else ROOT / continuation
     paid = continuation in PAID_RUNS
     initial_paid = continuation in INITIAL_PAID_RUNS
+    settled_observation = continuation == SETTLED_OBSERVATION
     paid_restart = continuation in PAID_RESTARTS
     term_pin = None
     write_json(record / "namespace-resources.json", {
@@ -1009,6 +1013,10 @@ def run_inside(selection, expected, retained=None, continuation=None):
             replay = read_json(replay_log)
             need(replay["height"] == height and replay["native_tip_hex"] == history.checkpoint_hash(height)
                  and replay["state_hash_hex"] == history.checkpoint_state(height), "S18_SIGNED_CONTINUATION")
+            if settled_observation:
+                need(replay["operation_count"] == 2 and replay["monetary_records_complete"]
+                     and replay["monetary_records"] == retained["settled_monetary_records"],
+                     "S18_SAME_TWO_SIGNED_SETTLED_PAYMENTS_PRESERVED")
             if paid or initial_paid:
                 signed = retained["funding_signed_facts"]
                 need(replay["operation_count"] == 1 and replay["monetary_records_complete"]
@@ -1123,6 +1131,34 @@ def run_inside(selection, expected, retained=None, continuation=None):
             "installed_admission_sha256": digest(admitted),
             "continuation_sha256": digest(record / "selection.json"),
         })
+        if settled_observation:
+            request = record / "peer-intake-request.json"
+            log = record / "peer-intake.log"
+            while not (exchange / "stop").exists():
+                need(provider.poll() is None, "S18_SETTLED_OBSERVATION_PROVIDER_EXIT")
+                tick()
+                if active is not None and active.poll() is not None:
+                    exit_code = active.returncode
+                    active = None
+                    claim = ROOT / "peer-onward-intake.json"
+                    joined = ROOT / "peer-intake-joined.json"
+                    passed = exit_code == 0 and claim.is_file() and joined.is_file()
+                    write_json(record / "peer-intake-result.json", {
+                        "status": "PASS" if passed else "FAIL", "exit": exit_code,
+                        "request_sha256": digest(request), "actor_log_sha256": digest(log),
+                        "result_sha256": digest(claim) if claim.is_file() else None,
+                        "writer_join_sha256": digest(joined) if joined.is_file() else None,
+                    })
+                if request.is_file() and not os.path.lexists(log):
+                    need(read_json(request) == settled_intake_request(record, retained, peer)
+                         and not any((ROOT / name).exists() for name in
+                                     ("peer-onward-intake.json", "peer-intake-joined.json")),
+                         "S18_EXACT_FRESH_SETTLED_PEER_INTAKE")
+                    onward = retained["settled_monetary_records"][1]
+                    active = peer_job("intake", onward["transaction"], onward["height"],
+                                      custody="peer-intake", output=record)
+                time.sleep(0.25)
+            return
         if initial_paid:
             peer_receiving = ROOT / "peer-receiving.json"
             need(digest(peer_receiving) == retained["original_peer_receiving_sha256"]
@@ -2131,6 +2167,156 @@ def resume_initial_paid(args):
     return launch_namespace(root, main, memory, selected, maps["selection_sha256"], record=record)
 
 
+def resume_settled_observation(args):
+    root = args.backing.resolve(strict=True)
+    need(root == SOURCE / ".local/gui-s18-r1-06", "S18_EXACT_SETTLED_OBSERVATION_ROOT")
+    maps = read_json(root / "backing.json")
+    main, memory = Path(maps["main"]), Path(maps["memory"])
+    prior = main / INITIAL_PAID_SCOPES[root.name][0]
+    record = main / SETTLED_OBSERVATION
+    need(main == root / "main" and memory == Path("/dev/shm/cec-gui-s18-r1-06")
+         and not os.path.lexists(record), "S18_EXACT_SETTLED_BACKINGS")
+    retired_namespace(prior / "namespace.json")
+    stop = prior / "native-stop.log"
+    stopped = read_json(stop)
+    registry = main / "native/processes.json"
+    processes = read_json(registry)
+    manifest = main / "native/manifest.json"
+    counters = prior / "monetary-counters-after.json"
+    need(read_json(prior / "joined.json") == {"provider_exit": 0, "sockets_remaining": [], "native_stop_sha256": digest(stop)}
+         and stopped["status"] == "STOPPED" and stopped["history_preserved"]
+         and stopped["run_id"] == processes["run_id"] == read_json(manifest)["run_id"]
+         and processes["manifest_sha256"] == digest(manifest)
+         and stopped["process_records"] == len(processes["processes"]) == 16
+         and all(row["terminal"] == "STOPPED_PIDFD_EXIT_OBSERVED" for row in processes["processes"])
+         and read_json(counters) == s07.expected_counters(1), "S18_SETTLED_PROCESSES_AND_ONE_NEW_ADMISSION_JOINED")
+    old_case = read_json(prior / "selection.json")
+    install = main / "public-retained/installation.json"
+    descriptor = read_json(install)
+    need(old_case["schema"] == "cec-wallet-gui-s18-paid-original-initial-term-continuation-v1"
+         and old_case["installation_sha256"] == digest(install)
+         and descriptor["schema"] == INITIAL_INSTALLATION_SCHEMA
+         and descriptor["clock_seconds"] <= int(time.time()) < descriptor["funded_until"]
+         and descriptor["funded_until"] == descriptor["clock_seconds"] + WINDOW
+         and old_case["setup_selection_sha256"] == maps["selection_sha256"]
+         and old_case["native_run_id"] == processes["run_id"]
+         and setup_snapshot(memory) == old_case["original_setup_handoff_sha256"]
+         and admission_snapshot(main, memory, None) == old_case["original_q_admission_sha256"]
+         and provider_snapshot(main, memory) == old_case["original_service_sha256"], "S18_UNCHANGED_ORIGINAL_V2_TERM_AND_PROVIDER")
+    app = root / "desktop-warm-02"
+    warm = app / "journey.json"
+    cleanup = app / "cleanup.json"
+    stopped_owner = app / "host-stopped-owner-readback-v1.json"
+    journey, clean, owner = map(read_json, (warm, cleanup, stopped_owner))
+    exchange = main / "exchange"
+    held = app / "held-acknowledgement.json"
+    observed = app / "onward-observed.json"
+    binding = read_json(held)["submission"]
+    effect = read_json(observed)
+    need(digest(warm) == args.warm_sha256 and digest(stopped_owner) == args.warm_stopped_sha256
+         and journey["result"] == "PASS" and journey["lane"] == "s18-warm"
+         and journey["closed"] == [row["local"] for row in journey["processes"]]
+         and journey["bindings"]["selection_sha256"] == digest(install)
+         and journey["bindings"]["namespace_sha256"] == digest(prior / "namespace.json")
+         and journey["checks"]["submitted_original"] == binding
+         and clean["forced"] is False and clean["relay_socket_removed"]
+         and owner["journey_sha256"] == digest(warm) and owner["cleanup_sha256"] == digest(cleanup)
+         and owner["held_native_response_sha256"] == digest(app / "held-ipc-response.json")
+         and owner["ordinary_close_result"] == "PASS" and not owner["forced_desktop_launch_cleanup"]
+         and all(owner[k] for k in ("actor_socket_absent", "relay_socket_absent", "writer_lock_released"))
+         and digest(held) == digest(exchange / held.name)
+         and digest(observed) == digest(exchange / observed.name)
+         and set(path.name for path in exchange.iterdir())
+             == {"receiving-share.bin", "funded.json", held.name, observed.name},
+         "S18_ACTUAL_HELD_PROTECTED_ORIGINAL_AND_ORDINARY_WARM_JOIN")
+    for app_row in journey["processes"]:
+        identity = app_row["host"]
+        try:
+            live = s13_setup.proc_identity(identity["pid"])
+        except FileNotFoundError:
+            continue
+        need((live["boot_id"], live["start_ticks"]) != (identity["boot"], identity["start_ticks"]),
+             "S18_EXACT_ORIGINAL_WARM_PROCESS_EXIT")
+    accounts = (memory / "desktop/source/account", main / "custody/p/account")
+    need(not (memory / "desktop/desktop.sock").exists(), "S18_ORIGINAL_RELAY_JOINED")
+    for account in accounts:
+        need(not any((account / name).exists() for name in ("actor.sock", "actor.sock.control")),
+             "S18_NO_PRIOR_OWNER_ACTOR_SOCKET")
+        with (account / "keyring/writer.lock").open("rb") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    audit = main / "s18-signed-accounting.json"
+    replay = root / "q-public-only-h125-h126-replay.json"
+    terminal = prior / "independent-stopped-final-cut-v1.log"
+    outcome = read_json(replay)
+    done = read_json(terminal)
+    [incoming, onward] = outcome["monetary_records"]
+    signed = done["signed_state_checkpoint"]
+    latest = max(int(path.stem.split("-")[1]) for path in (main / "history").glob("commit-*.json"))
+    last = read_json(main / f"history/block-{latest}.json")
+    anchor = last.get("result", last)["block_id"]["hash"].lower()
+    need(digest(replay) == args.onward_replay_sha256 and digest(terminal) == args.stopped_replay_sha256
+         and all(result["status"] == "VERIFIED_SIGNED_FULL_REPLAY" and result["operation_count"] == 2
+                 and result["monetary_records_complete"] for result in (outcome, done))
+         and outcome["monetary_records"] == done["monetary_records"]
+         and outcome["signed_state_checkpoint"]["signed_follow_on_height"] == effect["successor_height"] == 126
+         and incoming["transaction"] == old_case["funding_signed_facts"]["candidate"] and incoming["height"] == 44
+         and binding["initial_protection"] == "established" and onward["height"] == effect["height"] == 125
+         and all(binding[name] == effect[name] for name in ("original_id", "request_sha256", "transaction_id"))
+         and onward["transaction"] == effect["transaction_id"]
+         and all(payment["fee"] == 1 and payment["index"] == 0 for payment in (incoming, onward))
+         and effect["audit_sha256"] == digest(audit) and read_json(audit)["payments"][1]["candidate"] == onward["transaction"]
+         and signed["signed_follow_on_height"] == latest and signed["signed_follow_on_block_hash_hex"] == anchor
+         and b"RUNTIME_CLIENT_INVALID_DATA" in owner_file(main / "peer-intake.log", 131072)
+         and not any((main / name).exists() for name in ("peer-onward-intake.json", "peer-intake-joined.json")),
+         "S18_EXACT_SETTLED_ORIGINALS_AND_PRIOR_PEER_PRE_DISCOVERY_REFUSAL")
+    selected, _, _ = select_build(main / "selection.json", maps["selection_sha256"], retained=True)
+    peer = args.peer_image.resolve(strict=True)
+    need(peer == args.peer_image and peer.parent.parent == SOURCE.parent / "cec-tauri/.local/s18-build"
+         and peer.name == "send_financial" and peer.stat().st_mode & 0o100
+         and args.peer_sha256 != old_case["peer_executable"]["sha256_hex"] and digest(peer) == args.peer_sha256,
+         "S18_SCOPED_PEER_OBSERVATION_SUCCESSOR")
+    case = {**old_case, "schema": "cec-wallet-gui-s18-same-settled-observation-selection-v1",
+            "prior_namespace_sha256": digest(prior / "namespace.json"), "prior_stop_sha256": digest(stop),
+            "prior_signed_height": latest, "prior_signed_hash": anchor, "prior_warm_sha256": digest(warm),
+            "prior_warm_stopped_sha256": digest(stopped_owner), "prior_cleanup_sha256": digest(cleanup),
+            "prior_held_sha256": digest(held), "prior_intake_refusal_sha256": digest(main / "peer-intake.log"),
+            "stopped_replay_sha256": digest(terminal), "onward_replay_sha256": digest(replay),
+            "signed_accounting_sha256": digest(audit), "settled_monetary_records": [incoming, onward],
+            "settled_original_id": binding["original_id"], "settled_request_sha256": binding["request_sha256"],
+            "prior_monetary_counters_sha256": digest(counters), "peer_executable": file_pin(peer),
+            "controller_source_sha256": digest(Path(__file__)), "controller_source": git("rev-parse", "HEAD")}
+    if args.check_only:
+        print(hashlib.sha256(canonical(case)).hexdigest(), flush=True)
+        return
+    record.mkdir(mode=0o700)
+    publish(record / "prior-processes.json", registry.read_bytes(), mode=0o400)
+    write_json(record / "selection.json", case)
+    return launch_namespace(root, main, memory, selected, maps["selection_sha256"], record=record)
+
+
+def settled_intake_request(record, selected, peer):
+    return {"schema": "cec-wallet-gui-s18-settled-peer-intake-request-v1",
+            "continuation_sha256": digest(record / "selection.json"),
+            "signed_ready_sha256": digest(record / "signed-resume.json"),
+            "peer_image_sha256": digest(peer), "transaction_id": selected["settled_monetary_records"][1]["transaction"]}
+
+
+def authorize_settled_intake(args):
+    root = args.backing.resolve(strict=True)
+    need(root == SOURCE / ".local/gui-s18-r1-06", "S18_EXACT_SETTLED_INTAKE_ROOT")
+    record = root / "main" / SETTLED_OBSERVATION
+    selection = read_json(record / "selection.json")
+    observed = read_json(record / "namespace.json")
+    peer = Path(selection["peer_executable"]["path"])
+    request = settled_intake_request(record, selection, peer)
+    need(read_json(record / "managed-admission-ready.json")["continuation_sha256"] == request["continuation_sha256"]
+         and request["peer_image_sha256"] == selection["peer_executable"]["sha256_hex"]
+         and s13_setup.proc_identity(observed["pid"]) == observed
+         and not (record / "peer-intake.log").exists(), "S18_CURRENT_EXACT_SETTLED_READ_AUTHORITY")
+    write_json(record / "peer-intake-request.json", request)
+    print(digest(record / "peer-intake-request.json"), flush=True)
+
+
 def launch_namespace(root, main, memory, selected, expected, *, record=None):
     info_read, info_write = os.pipe()
     # Retain the host cgroup namespace so resource admission can inspect every
@@ -2262,6 +2448,7 @@ def plans(args):
         "desktop_factor": str(factor),
     }
     continuation = main / args.retained if args.retained else None
+    settled_cold = args.retained == SETTLED_OBSERVATION
     if args.retained:
         receipt = continuation / "namespace.json"
         selection = read_json(continuation / "selection.json")
@@ -2308,6 +2495,32 @@ def plans(args):
                  and post_pause["signed_audit_sha256"] == digest(main / "s18-signed-accounting.json")
                  and post_pause["process_registry_sha256"] == digest(main / "native/processes.json")
                  and time.time() < post_pause["ownership_observation_until"], "S18_EXACT_CURRENT_PAUSED_COLD_CUT")
+        if settled_cold:
+            warm = root / "desktop-warm-02"
+            pin_path = memory / "admission/current-pin.json"
+            envelope_raw = owner_file(pin_path, 32768)
+            envelope = json.loads(envelope_raw)
+            raw = base64.b64decode(envelope["pin_b64"], validate=True)
+            pin_sha = hashlib.sha256(raw).digest()
+            pin = json.loads(raw)
+            height = pin["header_height"]
+            block = read_json(main / f"history/block-{height}.json")
+            state = block.get("result", block)
+            stamp = datetime.fromisoformat(state["block"]["header"]["time"].replace("Z", "+00:00")).timestamp()
+            descriptor = read_json(install)
+            policy = main / "native/normalized-plan.json"
+            need(args.lane == "cold" and args.warm == warm
+                 and digest(warm / "journey.json") == selection["prior_warm_sha256"]
+                 and digest(warm / "cleanup.json") == selection["prior_cleanup_sha256"]
+                 and digest(warm / "held-acknowledgement.json") == selection["prior_held_sha256"]
+                 and digest(policy) == read_json(main / "native/manifest.json")["immutable_files_sha256"][policy.name]
+                 and height >= signed["successor_height"] and pin["header_hash"] == state["block_id"]["hash"].lower()
+                 and owner_file(memory / "admission" / f"pin-{pin_sha.hex()}.json", 16384) == raw,
+                 "S18_SETTLED_COLD_REQUIRES_FRESH_ORIGINAL_NATIVE_PIN")
+            verify_signature_bytes(memory / "issuer/key.pem", PIN_TAG + bytes.fromhex(digest(install)) + pin_sha,
+                                   bytes.fromhex(envelope["signature_hex"]))
+            until = min(int(stamp) + read_json(policy)["dpos_s06"]["trust_seconds"], descriptor["funded_until"])
+            need(time.time() < until, "S18_SETTLED_COLD_SIGNED_OBSERVATION_WINDOW")
     else:
         receipt = root / "namespace-confirmed.json"
         if not receipt.exists():
@@ -2315,7 +2528,7 @@ def plans(args):
     observed = read_json(receipt)
     need(s13_setup.proc_identity(observed["pid"]) == observed, "S18_EXACT_CURRENT_NAMESPACE")
     namespace = {"path": str(receipt), "sha256": digest(receipt)}
-    if args.retained and not (continuation / "desktop-continuation.json").exists():
+    if args.retained and not settled_cold and not (continuation / "desktop-continuation.json").exists():
         write_json(continuation / "desktop-continuation.json", {
             "schema": "cec-wallet-gui-s18-provider-continuation-v1", "same_original": True,
             "namespace_sha256": namespace["sha256"], "resumed_signed_anchor": signed,
@@ -2343,12 +2556,29 @@ def plans(args):
             "schema": "peerlync-s13-desktop-launch-v1", "lane": lane, "mounts": plan,
             "forbidden": forbidden, "relay": "installation", "namespace": namespace,
         })
+        if settled_cold:
+            onward = selection["settled_monetary_records"][1]
+            write_json(continuation / "settled-cold-continuation.json", {
+                "schema": "cec-wallet-gui-s18-settled-cold-continuation-v1", "same_original": True,
+                "financial_continuation": False, "launch_sha256": digest(spec),
+                "namespace_sha256": namespace["sha256"], "fresh_signed_header_height": height,
+                "fresh_signed_header_sha256": hashlib.sha256(envelope_raw).hexdigest(),
+                "fresh_signed_immutable_pin_sha256": pin_sha.hex(), "ownership_observation_until": until,
+                "resumed_signed_anchor": signed, "original_id": selection["settled_original_id"],
+                "request_sha256": selection["settled_request_sha256"],
+                "transaction_id": onward["transaction"], "height": onward["height"], "successor_height": onward["height"] + 1,
+                **{name: selection[name] for name in ("installation_sha256", "prior_namespace_sha256",
+                    "prior_warm_sha256", "prior_warm_stopped_sha256", "prior_cleanup_sha256",
+                    "prior_held_sha256", "signed_accounting_sha256", "onward_replay_sha256",
+                    "stopped_replay_sha256", "prior_monetary_counters_sha256")},
+            })
         print(f"{lane} {digest(spec)}", flush=True)
 
 
 def authorize_peer_protection(args):
     root = args.backing
-    need(args.continuation not in (*PAID_RUNS, *INITIAL_PAID_RUNS), "S18_PAID_PEER_PROTECTION_ALREADY_ESTABLISHED")
+    need(args.continuation not in (*PAID_RUNS, *INITIAL_PAID_RUNS, SETTLED_OBSERVATION),
+         "S18_PAID_PEER_PROTECTION_ALREADY_ESTABLISHED")
     maps = read_json(root / "backing.json")
     main = Path(maps["main"])
     record = main / args.continuation if args.continuation else main
@@ -2465,6 +2695,14 @@ def main():
     initial_paid.add_argument("--check-only", action="store_true")
     for name in ("warm-sha256", "warm-stopped-sha256", "funding-audit-sha256", "stopped-replay-sha256", "peer-sha256"):
         initial_paid.add_argument("--" + name, required=True)
+    settled = commands.add_parser("resume-settled-observation")
+    settled.add_argument("backing", type=Path)
+    settled.add_argument("--peer-image", type=Path, required=True)
+    settled.add_argument("--check-only", action="store_true")
+    for name in ("warm-sha256", "warm-stopped-sha256", "onward-replay-sha256", "stopped-replay-sha256", "peer-sha256"):
+        settled.add_argument("--" + name, required=True)
+    intake = commands.add_parser("settled-peer-intake")
+    intake.add_argument("backing", type=Path)
     plan_parser = commands.add_parser("plans")
     plan_parser.add_argument("backing", type=Path)
     plan_parser.add_argument("--lane", choices=("create", "cold"), required=True)
@@ -2489,8 +2727,9 @@ def main():
         return publish(args.backing / "main/exchange/stop", b"join\n")
     return {"seal": seal, "launch": launch, "plans": plans, "exchange": exchange, "resume": resume, "resume-paid": resume_paid,
             "restart-paid": restart_paid, "start-paid-native": start_paid_native,
-            "resume-initial-paid": resume_initial_paid,
-            "peer-protect": authorize_peer_protection, "peer-renewal": authorize_peer_renewal}[args.action](args)
+            "resume-initial-paid": resume_initial_paid, "resume-settled-observation": resume_settled_observation,
+            "settled-peer-intake": authorize_settled_intake, "peer-protect": authorize_peer_protection,
+            "peer-renewal": authorize_peer_renewal}[args.action](args)
 
 
 if __name__ == "__main__":
