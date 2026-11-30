@@ -693,7 +693,9 @@ fn intake(env: &SetupEnvironment<'_>, workers: &Workers, candidate: &str, inclus
     let client = connect(&mut owner, env, workers, GuardMode::Open);
     sync(&owner, &client, env);
     let operation = TypedRuntimeCommand::ContactPayment {
-        operation: WalletCommand::Discover { limit: 64 },
+        operation: WalletCommand::Discover {
+            limit: cec_wallet::pndr_api::MAX_ACTIVITY,
+        },
     };
     let request = client.retain(operation).unwrap();
     let preview = owner
