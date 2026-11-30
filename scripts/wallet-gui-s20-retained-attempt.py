@@ -122,6 +122,7 @@ def run(args):
     sealed = {name: account / "runtime-client" / f"{held['original_id']}.{name}" for name in (
         "request.json", "receipt.json", "delivery.lock",
     )}
+    sealed["route.json"] = account / f"native-original-{held['original_id']}.route.json"
     bound = {name: owner.s20.record_digest(owner, path, 2**20) for name, path in sealed.items()}
     output = main / detached.RENEWAL / f"retained-q-attempt-v{args.version}"
     output.mkdir(mode=0o700)
