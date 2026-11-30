@@ -123,7 +123,7 @@ def seal(owner, args):
         },
     }
     check_selection(owner, selected, build)
-    output.parent.mkdir(mode=0o700, exist_ok=True)
+    output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_json(output, selected)
     print(owner.digest(output), flush=True)
 
