@@ -67,6 +67,14 @@ wallet owner and leaves an existing exact history in place. This prepares
 ordinary exact Send planning. A Start on the first term uses the original
 contact generation and checks its saved recovery evidence in the native store.
 
+For V2 Start, call `InstalledSetup::review_managed_start` in the current
+authenticated Health workspace with the installed setup, wallet, session,
+network and account route. Display the returned review and require deliberate
+native confirmation. Pass that exact review and the same scope to
+`InstalledSetup::start_managed_reviewed`, together with the active workspace's
+revocation check. Apply this sequence to the initial V2 admission and to an
+authorized same-owner successor.
+
 ## Current independent header pin
 
 Atomically publish owner-private `admission/current-pin.json` with

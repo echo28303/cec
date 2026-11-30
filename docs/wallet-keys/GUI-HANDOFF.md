@@ -1640,14 +1640,15 @@ through its independent installer digest and signed checkpoint history.
 The separate [managed installation contract](GUI-S18-MANAGED-INSTALLATION.md)
 binds the actual created owner and its current managed provider route.
 
-After current explicit Start consent, call `InstalledSetup::start_managed`
-with that installed setup and the same wallet, session, network and account
-route. The host supplies a revocation-only check for its active workspace.
-The native gate checks completed setup, selected allocation and context,
-current custody and Direct policy before trust or provider work. It obtains
-the existing managed client from the attached wallet and rechecks the scope
-before returning. A failed post-Start currentness check revokes that wallet
-and joins the runtime.
+For a V2 installation, call `InstalledSetup::review_managed_start` with
+the installed setup and current wallet, session, network and account route.
+Present that exact review and retain its native handle for the active
+Health workspace. After explicit Start consent, pass the same scope and
+review to `InstalledSetup::start_managed_reviewed` with the host's
+revocation check. Native admission rechecks completed setup, current
+custody, Direct policy and the reviewed receiver evidence or service term
+before enabling the managed client. A failed post-Start currentness check
+revokes the wallet and joins the runtime.
 
 Start grants access to the ordinary scoped acquisition path. Use the managed
 client with native Sync, receiving discovery, balance, review and Activity
