@@ -92,6 +92,24 @@ issuer's secret. Configure the necessary encrypted receive ciphers
 on the two exact enrolled paths. Observe settlement, protection, recipient
 availability and reconciled original independently at their verified cuts.
 
+## Same-term qualification and exact-original readback
+
+After the funding peer's approved original settles, preserve its native
+request, protection evidence, signed inclusion and signed successor. A stopped
+funding fixture can inspect that exact original in a detached process with its
+original custody and the signed files. Keep any locally uncertain archival
+result in the report alongside the independent monetary effect.
+
+For the retained Run05 selection, `scripts/wallet-gui-s18-live.py
+resume-initial-paid` verifies the exact joined app, immutable installation and
+same provider, same signed native writer history, and detached funding readback.
+Use `--check-only` for the no-write preflight. The continuation resumes the
+same original signed term with the original funding already accounted for.
+The `plans --lane create` and `plans --lane cold --warm` subcommands select
+the relevant desktop mount and exclusion scopes. Use `stop` only after owned
+wallet observations and audits have joined. Keep native process, socket and
+writer-lock cleanup records with the original signed history.
+
 ## Continue the same installed owner after the original term
 
 Retain the original installation, original admission and wallet setup
