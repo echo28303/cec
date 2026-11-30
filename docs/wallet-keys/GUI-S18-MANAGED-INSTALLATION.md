@@ -199,12 +199,37 @@ inclusion and its signed successor against the remaining admitted heights.
 
 ### Qualify an installed renewal after real expiry
 
-Use `wallet-gui-s18-live.py seal-s20` with the immutable observe-first funding
-roles and a separately pinned current native helper. Give the controller
-a new private backing and measured active-time reserves for initial funding,
-renewal and approval. Verify the canonical provider endpoints' signed capacity
-for both owners before funding. A guarded stop after the initial owner joins
-preserves the signed handovers during the remaining wall-clock term.
+Use `wallet-gui-s18-live.py seal-s20` with the immutable observe-first
+role catalog and a new private backing. For the amended S20 profile, select
+`--initial-action-seconds 1800` and supply the matching native helper and
+archive verifier through `--native-helper-build` and
+`--archive-verifier-build` with their exact executable digests. The helper
+uses the short initial action interval for both owners. The sealed
+selection binds the exact compiler artifacts, dependency files and tracked
+inputs. The initial signed permit and runtime bind the selected archive
+verifier. Reuse an existing verifier only after checking it can read the
+protected workflow format written by the paired wallet, including its
+reviewed change field. The installed owner authenticates the archived
+sender's exact linked change policy from the protected contact history.
+That check binds both signed records, the preserved recovery key and
+the checked request time. Current protection and release checks still
+apply at their own signed cut.
+
+The fresh 1,800-second installed q renewal checks the exact verifier
+named by its authenticated runtime before enabling payments. The
+isolated verifier parses a fixed retained-workflow record with exact
+change. The check receives no custody or wallet state. A failed check
+prevents actor admission and linked-policy publication.
+
+Earlier installations retain their signed verifier, count-only Send
+plans and original quote bytes. Their ordinary Review shows an estimated
+change output count. The S20 Review shows an exact change amount when the
+quote binds the amounts that the wallet must reserve.
+
+Provide measured active-time reserves for funding, renewal and approval.
+Verify independently signed provider capacity for both owners before funding.
+A guarded stop after the initial owner joins preserves the signed handovers
+while the original term reaches its real deadline.
 
 Use `plans-s20` for the four ordinary desktop lanes and bind each joined prior
 journey. After the expired lane shows the stopped refusal, use `renew-s20` to
@@ -217,8 +242,12 @@ change assets and amounts with the reviewed quote. The same checked
 request owns subsequent proof and release.
 
 After the cold desktop and peer intake have joined, use `finish-s20` with the
-selected compatible audit helper. When an earlier controller was already
-sealed to a prior helper, `wallet-gui-s20-detached.py` verifies the exact
+selected compatible audit helper. The peer intake's authenticated receiving
+successor permits observing its own output and qualifying its availability
+at a coherent current signed and private cut. The owner remains receive-only.
+
+When an earlier controller was sealed to a prior helper,
+`wallet-gui-s20-detached.py` verifies the exact
 newer original in a loopback-only offline sandbox with the joined q custody
 and narrowly mounted read inputs. This path precedes the original controller's
 guarded `stop`. Independently replay the final stopped history and retain the
