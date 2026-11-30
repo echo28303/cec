@@ -197,6 +197,10 @@ fn open_installed_audit_owner(
 
 pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, request_sha256: &str) {
     let started = Instant::now();
+    let selection: Value = load("selection.json");
+    let s20 = selection["qualification"]["schema"] == "cec-wallet-gui-s20-renewal-selection-v1";
+    let detached = std::env::var_os("CEC_GUI_S20_DETACHED_AUDIT").is_some();
+    assert!(!detached || s20);
     let original_bytes: [u8; 16] = hex::decode(original).unwrap().try_into().unwrap();
     assert_eq!(hex::encode(original_bytes), original);
     assert_eq!(
@@ -315,6 +319,14 @@ pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, reques
     };
     assert!(!recipient_output.change && change.change);
     assert_eq!(recipient_output.atoms, recipient.payment.amount);
+    assert!(!s20 || quote.reviewed_changes.is_some());
+    if let Some(changes) = &quote.reviewed_changes {
+        let [reviewed] = changes.as_slice() else {
+            panic!("expected one reviewed CEC change row");
+        };
+        assert_eq!(reviewed.asset_hex, hex::encode(NATIVE));
+        assert_eq!(reviewed.amount, change.atoms.to_string());
+    }
     for output in &stored.outputs {
         assert_eq!(
             hex::encode(output.commitment),
@@ -368,7 +380,7 @@ pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, reques
     }
     assert_eq!(admitted, [original]);
     assert_eq!(client.financial_dispatch_counts(), (0, 0));
-    let evidence = json!({
+    let mut evidence = json!({
         "schema": "cec-wallet-gui-s18-installed-accounting-v1",
         "installation_sha256": hex::encode(installation_digest),
         "setup_command": hex::encode(create_command),
@@ -402,11 +414,20 @@ pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, reques
         "auditor_financial_dispatch_counts": [0, 0],
         "elapsed_ms": started.elapsed().as_millis(),
     });
+    if let Some(changes) = &quote.reviewed_changes {
+        evidence["reviewed_changes"] = json!(changes);
+    }
     drop(route);
     drop(client);
-    verify_installed_tor_refusal(&install, &setup, &mut created);
+    if !s20 {
+        verify_installed_tor_refusal(&install, &setup, &mut created);
+    }
     assert!(created.wallet.close().unwrap().is_none());
-    save("s18-installed-accounting.json", &evidence);
+    if detached {
+        serde_json::to_writer(std::io::stdout().lock(), &evidence).unwrap();
+    } else {
+        save("s18-installed-accounting.json", &evidence);
+    }
 }
 
 fn open_stopped_accepted_original(
