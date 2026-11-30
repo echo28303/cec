@@ -108,7 +108,14 @@ pub(super) fn run(
 
 fn peer_installation() -> InstalledSetup {
     let descriptor = root().join("public-retained/installation.json");
-    InstalledSetup::load(&descriptor, sha(&descriptor)).unwrap()
+    let installation = InstalledSetup::load(&descriptor, sha(&descriptor)).unwrap();
+    if short_initial_action() {
+        assert_eq!(
+            installation.initial_managed_interval(),
+            Some(original_action_interval())
+        );
+    }
+    installation
 }
 
 fn renew_peer(
@@ -136,6 +143,11 @@ fn renew_peer(
     assert!(approved["settled_candidate"].as_str() == Some(settled_candidate.as_str()));
     let valid_until = terms.valid_until;
     let original: Value = load("peer-receiving.json");
+    if short_initial_action() {
+        let (_, initial_until) = original_action_interval();
+        assert_eq!(original["valid_until"], initial_until);
+        assert!(terms.not_before >= initial_until);
+    }
     let contact = cec_api::id(original["contact_root"].as_str().unwrap()).unwrap();
     let destination = cec_api::id(original["destination"].as_str().unwrap()).unwrap();
     let bytes = owner.wallet.renew_managed_peer_receiving(
@@ -195,6 +207,9 @@ fn read_peer_original(env: &SetupEnvironment<'_>, original: &str, request_sha256
     let [recipient] = quote.legs.as_slice() else { panic!("expected single installed recipient"); };
     assert_eq!(recipient.payment.amount, INCOMING);
     assert_eq!(quote.fee, FEE);
+    if short_initial_action() {
+        assert!(quote.valid_until <= original_action_interval().1);
+    }
     let observed = owner.wallet.fixture_gui_s02_retained_observation(
         &owner.session, env, original, request_sha256,
     ).unwrap().unwrap();
@@ -269,16 +284,22 @@ fn enroll_owner(env: &SetupEnvironment<'_>, role: Role) -> Owner {
     }
 }
 
-fn original_funded_until() -> u64 {
-    let raw = fs::read(root().join("funding-origin")).unwrap();
-    u64::from_be_bytes(raw.try_into().unwrap())
-        .checked_add(fixture().gui_payment_funded_seconds().unwrap())
-        .unwrap()
+fn short_initial_action() -> bool {
+    GUI_S18_INITIAL_ACTION_SECONDS.get() == Some(&S20_SHORT_INITIAL_ACTION_SECONDS)
 }
 
-fn funded_until() -> u64 {
-    let until = original_funded_until();
-    assert!(now() < until, "selected original provider term expired");
+fn original_action_interval() -> (u64, u64) {
+    let raw = fs::read(root().join("funding-origin")).unwrap();
+    let origin = u64::from_be_bytes(raw.try_into().unwrap());
+    let seconds = *GUI_S18_INITIAL_ACTION_SECONDS
+        .get()
+        .expect("selected initial peer action term");
+    (origin, origin.checked_add(seconds).unwrap())
+}
+
+fn active_initial_until() -> u64 {
+    let (_, until) = original_action_interval();
+    assert!(now() < until, "selected peer initial action term expired");
     until
 }
 
@@ -292,15 +313,10 @@ fn protect_peer(env: &SetupEnvironment<'_>, workers: &Workers, authorization: &V
         .unwrap()
     });
     let mut owner = open_retained_role_inner(env, Role::Payer, configuration, true);
+    let until = active_initial_until();
     let settings = owner
         .wallet
-        .fixture_service_settings(
-            &owner.session,
-            fixture(),
-            Role::Payer,
-            workers,
-            funded_until(),
-        )
+        .fixture_service_settings(&owner.session, fixture(), Role::Payer, workers, until)
         .unwrap();
     let history = owner
         .wallet
@@ -357,17 +373,19 @@ fn protect_peer(env: &SetupEnvironment<'_>, workers: &Workers, authorization: &V
                 )
                 .unwrap();
                 let package = encode_complete_receiving(bytes).unwrap();
-                save(
-                    "peer-receiving.json",
-                    &json!({
-                        "package_hex": hex::encode(package),
-                        "contact_root": hex::encode(view.contact_root),
-                        "destination": hex::encode(view.destination),
-                        "delivery_generation": view.delivery_generation.unwrap(),
-                        "bundle_id": hex::encode(view.bundle_id.unwrap()),
-                        "policy_commitment": hex::encode(policy.policy_commitment()),
-                    }),
-                );
+                let mut evidence = json!({
+                    "package_hex": hex::encode(package),
+                    "contact_root": hex::encode(view.contact_root),
+                    "destination": hex::encode(view.destination),
+                    "delivery_generation": view.delivery_generation.unwrap(),
+                    "bundle_id": hex::encode(view.bundle_id.unwrap()),
+                    "policy_commitment": hex::encode(policy.policy_commitment()),
+                });
+                if short_initial_action() {
+                    assert_eq!(policy.valid_until(), until);
+                    evidence["valid_until"] = json!(policy.valid_until());
+                }
+                save("peer-receiving.json", &evidence);
             },
         )
         .unwrap();
@@ -430,7 +448,7 @@ fn connect(
     };
     let height: u64 = load("peer-anchor.json");
     trust(owner, env, height, mode);
-    let original_until = original_funded_until();
+    let (_, original_until) = original_action_interval();
     let config = runtime_config_for_role(owner, env, workers, original_until, None, Role::Payer);
     let actor = config.socket.clone();
     let state = owner.request.directory.join("runtime-client");
@@ -469,6 +487,9 @@ fn fund_installed(
     authorization: &Value,
     observe_before_sync: bool,
 ) {
+    let short_action = short_initial_action();
+    assert!(!short_action || observe_before_sync);
+    let until = active_initial_until();
     let mut owner = open_retained_owner(env);
     let admission = fs::read(root().join("w/q/setup-admission")).unwrap();
     assert_eq!(admission.len(), 160);
@@ -484,15 +505,12 @@ fn fund_installed(
     .unwrap();
     let receiving = recipient.receiving();
     assert_eq!(receiving.delivery_generation(), 1);
+    if short_action {
+        assert_eq!(receiving.valid_until(), until);
+    }
     let settings = owner
         .wallet
-        .fixture_service_settings(
-            &owner.session,
-            fixture(),
-            Role::Payer,
-            workers,
-            funded_until(),
-        )
+        .fixture_service_settings(&owner.session, fixture(), Role::Payer, workers, until)
         .unwrap();
     let funding = owner
         .wallet
@@ -617,6 +635,12 @@ fn fund_installed(
         // advancing the protected history while they are in flight.
         let mut last_phase = None;
         wait("S19 exact payer original release or terminal observation", || {
+            if short_action {
+                assert!(
+                    now() < until,
+                    "initial peer term expired before original release observation"
+                );
+            }
             let read = owner.network.check_original_status(
                 &owner.wallet,
                 &owner.session,
@@ -653,6 +677,12 @@ fn fund_installed(
         });
     }
     let observation = wait("same admitted peer original signed confirmation", || {
+        if short_action {
+            assert!(
+                now() < until,
+                "initial peer term expired before original confirmation observation"
+            );
+        }
         sync(&owner, &client, env);
         let view = owner
             .network

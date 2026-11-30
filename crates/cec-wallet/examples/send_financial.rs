@@ -68,6 +68,8 @@ type Id = [u8; 32];
 const SLOT: [u8; 16] = [0x33; 16];
 const PASSWORD: &[u8] = b"S03 disposable local monetary test custody";
 static GUI_PAYMENT_PASSWORD: OnceLock<Vec<u8>> = OnceLock::new();
+static GUI_S18_INITIAL_ACTION_SECONDS: OnceLock<u64> = OnceLock::new();
+const S20_SHORT_INITIAL_ACTION_SECONDS: u64 = 1_800;
 fn random() -> Id {
     random_package_id().unwrap()
 }
@@ -610,6 +612,51 @@ fn main() {
             value.as_u64().expect("invalid GUI fixture funded term")
         });
         assert_eq!(funded_seconds, kind.gui_payment_funded_seconds().unwrap());
+        let qualification = &selected["qualification"];
+        let short_action = qualification.get("initial_action_seconds");
+        if let Some(seconds) = short_action {
+            assert_eq!(kind, Fixture::GuiS18);
+            assert_eq!(seconds.as_u64(), Some(S20_SHORT_INITIAL_ACTION_SECONDS));
+            assert_eq!(
+                qualification["schema"],
+                "cec-wallet-gui-s20-renewal-selection-v1"
+            );
+            assert_eq!(
+                qualification["archive_verifier"]["schema"],
+                "cec-wallet-gui-s20-fresh-archive-verifier-selection-v1"
+            );
+            assert_eq!(
+                selected["installation_schema"],
+                "cec-isolated-linux-managed-installation-v2"
+            );
+            let backing = Path::new(qualification["backing"].as_str().unwrap());
+            assert!(
+                backing.is_absolute()
+                    && backing
+                        .parent()
+                        .and_then(Path::file_name)
+                        .is_some_and(|name| name == ".local")
+            );
+            let suffix = backing
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .strip_prefix("gui-s20-r1-")
+                .unwrap();
+            assert!(
+                suffix.len() == 2
+                    && suffix.bytes().all(|byte| byte.is_ascii_digit())
+                    && suffix.parse::<u8>().unwrap() >= 3
+            );
+        }
+        if kind == Fixture::GuiS18 {
+            // The top-level value selects the historical helper grammar.
+            // Only the purpose-bound fresh selection can shorten the action term.
+            GUI_S18_INITIAL_ACTION_SECONDS
+                .set(short_action.map_or(funded_seconds, |_| S20_SHORT_INITIAL_ACTION_SECONDS))
+                .unwrap();
+        }
         let uses_peer_password = !(kind == Fixture::GuiS18
             && matches!(
                 phase.get(1).map(String::as_str),
