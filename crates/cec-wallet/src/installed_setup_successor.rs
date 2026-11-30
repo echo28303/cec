@@ -100,12 +100,11 @@ impl TermSuccessor {
         admission: &OwnerAdmission,
     ) -> Result<Self> {
         let term = Self::read(install)?;
-        if term.predecessor_admission_sha256 != admission.admission_sha256
-            || term.owner_q != selected.public_owner()?
-            || term.original_q_sha256 != digest(&selected.original()?.0)
-        {
-            return Err(WalletError::RecoveryGuarded);
-        }
+        term.check_bound_owner(
+            admission.admission_sha256,
+            || selected.public_owner(),
+            || Ok(digest(&selected.original()?.0)),
+        )?;
         // Rebuild the exact original public receiving envelope in the owning
         // session. Expiry does not make this retained policy a new offer.
         let path = selected.directory().join("receive-bundle");
@@ -119,44 +118,33 @@ impl TermSuccessor {
         Ok(term)
     }
 
+    fn check_bound_owner(
+        &self,
+        admission_sha256: Id,
+        public_owner: impl FnOnce() -> Result<Id>,
+        original_sha256: impl FnOnce() -> Result<Id>,
+    ) -> Result<()> {
+        if self.predecessor_admission_sha256 != admission_sha256
+            || self.owner_q != public_owner()?
+            || self.original_q_sha256 != original_sha256()?
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+
     pub(super) fn read(install: &InstalledSetup) -> Result<Self> {
         let predecessor = install
             .managed
             .as_ref()
             .ok_or(WalletError::RecoveryGuarded)?;
-        let path = install.run.join("admission");
-        let proposal_path = path.join(PROPOSAL_FILE);
-        match fs::symlink_metadata(&proposal_path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(WalletError::RecoveryGuarded);
-            }
-            Err(_) => return Err(WalletError::Io),
-            Ok(_) => {}
-        }
-        let bytes = setup::read(&proposal_path, 8192)?;
-        let signature: [u8; 64] = setup::read(&path.join(SIGNATURE_FILE), 64)?
-            .as_slice()
-            .try_into()
-            .map_err(|_| WalletError::Artifact)?;
-        let proposal_sha256 = digest(&bytes);
-        let mut message = TERM_TAG.to_vec();
-        message.extend(proposal_sha256);
-        install
-            .signer
-            .verify_strict(&message, &Signature::from_bytes(&signature))
-            .map_err(|_| WalletError::Network)?;
-        let proposal: Proposal =
-            serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
-        if proposal.schema != TERM_SCHEMA
-            || proposal.version != 1
-            || id(&proposal.installation_sha256)? != install.selection
-            || id(&proposal.owner_p)? != install.binding.owners[0].owner_key
-            || proposal.owner_p == proposal.owner_q
-            || proposal.settled_height <= HISTORY_HEIGHT
-            || proposal.not_before < predecessor.funded_until
-        {
-            return Err(WalletError::RecoveryGuarded);
-        }
+        let (proposal, proposal_sha256, signature_sha256) =
+            Proposal::read(&install.run.join("admission"), &install.signer)?;
+        proposal.check_installation(
+            install.selection,
+            install.binding.owners[0].owner_key,
+            predecessor.funded_until,
+        )?;
         // Authenticate the original provider policies before applying a new
         // action term. This reads their established public proof only. The
         // actual service connection still checks current authority and writer.
@@ -165,16 +153,15 @@ impl TermSuccessor {
             install.binding.capacity,
         )
         .map_err(|_| WalletError::RecoveryGuarded)?;
-        if funding.origin != install.clock_seconds
-            || !crate::pndr_owner_services::within_half_open_provider_term(
-                proposal.valid_until,
-                funding.max_funded_until,
-            )
-        {
-            return Err(WalletError::RecoveryGuarded);
-        }
-        managed_deadline(proposal.valid_until, proposal.not_before)?;
+        proposal.check_term(install.clock_seconds, funding)?;
+        Self::from_proposal(proposal, proposal_sha256, signature_sha256)
+    }
 
+    fn from_proposal(
+        proposal: Proposal,
+        proposal_sha256: Id,
+        signature_sha256: Id,
+    ) -> Result<Self> {
         // The issuer binds these exact stopped-owner evidence identities to
         // the signed ordinary-chain effect. The installed wallet never opens
         // that independent owner's protected custody or runtime.
@@ -201,7 +188,7 @@ impl TermSuccessor {
                 settled_candidate: id(&proposal.settled_candidate)?,
                 settled_height: proposal.settled_height,
             },
-            signature_sha256: digest(&signature),
+            signature_sha256,
             receiver_discovery_sha256: id(&proposal.receiver_discovery_sha256)?,
             predecessor_admission_sha256: id(&proposal.predecessor_admission_sha256)?,
             owner_q: id(&proposal.owner_q)?,
@@ -220,7 +207,10 @@ impl TermSuccessor {
     }
 
     pub(super) fn check_current(&self, install: &InstalledSetup) -> Result<()> {
-        let admission = install.run.join("admission");
+        self.check_current_record(&install.run.join("admission"))
+    }
+
+    fn check_current_record(&self, admission: &Path) -> Result<()> {
         let raw = setup::read(&admission.join(PROPOSAL_FILE), 8192)?;
         let signature = setup::read(&admission.join(SIGNATURE_FILE), 64)?;
         if digest(&raw) != self.view.proposal_sha256 || digest(&signature) != self.signature_sha256
@@ -232,8 +222,11 @@ impl TermSuccessor {
     }
 
     pub(super) fn check_discovery_selection(&self, install: &InstalledSetup) -> Result<()> {
-        let selection = install.run.join("admission").join(RECEIVER_DISCOVERY_FILE);
-        let raw = setup::read(&selection, 8192)?;
+        self.check_discovery_record(&install.run.join("admission"))
+    }
+
+    fn check_discovery_record(&self, admission: &Path) -> Result<()> {
+        let raw = setup::read(&admission.join(RECEIVER_DISCOVERY_FILE), 8192)?;
         if digest(&raw) != self.receiver_discovery_sha256 {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -290,3 +283,63 @@ impl TermSuccessor {
         Ok(())
     }
 }
+
+impl Proposal {
+    fn read(admission: &Path, signer: &VerifyingKey) -> Result<(Self, Id, Id)> {
+        let proposal_path = admission.join(PROPOSAL_FILE);
+        match fs::symlink_metadata(&proposal_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            Err(_) => return Err(WalletError::Io),
+            Ok(_) => {}
+        }
+        let bytes = setup::read(&proposal_path, 8192)?;
+        let signature: [u8; 64] = setup::read(&admission.join(SIGNATURE_FILE), 64)?
+            .as_slice()
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        let proposal_sha256 = digest(&bytes);
+        let mut message = TERM_TAG.to_vec();
+        message.extend(proposal_sha256);
+        signer
+            .verify_strict(&message, &Signature::from_bytes(&signature))
+            .map_err(|_| WalletError::Network)?;
+        let proposal: Self = serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
+        Ok((proposal, proposal_sha256, digest(&signature)))
+    }
+
+    fn check_installation(&self, selection: Id, owner_p: Id, prior_until: u64) -> Result<()> {
+        if self.schema != TERM_SCHEMA
+            || self.version != 1
+            || id(&self.installation_sha256)? != selection
+            || id(&self.owner_p)? != owner_p
+            || self.owner_p == self.owner_q
+            || self.settled_height <= HISTORY_HEIGHT
+            || self.not_before < prior_until
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+
+    fn check_term(
+        &self,
+        clock_seconds: u64,
+        funding: cec_core::pndr_s28_grant::AuthoritySummary,
+    ) -> Result<()> {
+        if funding.origin != clock_seconds
+            || !crate::pndr_owner_services::within_half_open_provider_term(
+                self.valid_until,
+                funding.max_funded_until,
+            )
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        managed_deadline(self.valid_until, self.not_before).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+#[path = "installed_setup_successor_tests.rs"]
+mod tests;
