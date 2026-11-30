@@ -3273,6 +3273,19 @@ impl WalletV2 {
             submit_with_prequeue_notready(retry, timeout, deadline, |allowance| {
                 #[cfg(feature = "pndr-local-network-candidate")]
                 if retry && let SubmissionTransport::Local(local) = &selection {
+                    let allowance = if genesis
+                        .ledger()
+                        .descriptor()
+                        .local_pndr_authorization()
+                        .is_some_and(|permit| {
+                            permit.manifest()["schema_version"]
+                                == cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
+                        })
+                    {
+                        local.wait_for_gui_s18_submission_readiness(allowance)?
+                    } else {
+                        allowance
+                    };
                     return local.post_guarded_accounted(
                         &request,
                         max_response,

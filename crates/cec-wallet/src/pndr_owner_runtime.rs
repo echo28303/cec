@@ -624,6 +624,57 @@ impl CheckedLocalSelection {
     pub(crate) fn native_ready(&self) -> Option<NativeReadyHook> {
         self.native_ready.clone()
     }
+
+    /// Schedule the isolated installed owner's ordinary payment against the
+    /// selected node's live financial readiness. Every actual submission still
+    /// runs the existing protected write guard and the node's admission check.
+    pub(crate) fn wait_for_gui_s18_submission_readiness(
+        &self,
+        allowance: Duration,
+    ) -> cec_api::Result<Duration> {
+        use cec_api::Code;
+
+        let started = Instant::now();
+        let end = started.checked_add(allowance).ok_or(Code::Unavailable)?;
+        if self.request_deadline().is_some_and(|parent| end > parent) {
+            return Err(Code::Unavailable);
+        }
+        let remaining = || {
+            end.checked_duration_since(Instant::now())
+                .filter(|time| !time.is_zero())
+                .ok_or(Code::Unavailable)
+        };
+        let config = hex::encode(self.context.config);
+        let profile = hex::encode(self.context.profile);
+        loop {
+            let health = cec_api::http::post_blocking(
+                self.address,
+                &cec_api::Request::GetHealth,
+                64 * 1024,
+                remaining()?,
+            )?
+            .into_result()?;
+            if health["config_hash_hex"] != config || health["profile_id_hex"] != profile {
+                return Err(Code::WrongProfile);
+            }
+            let ready = health["ready"].as_bool().ok_or(Code::Malformed)?;
+            let consensus = health["consensus_ready"].as_bool().ok_or(Code::Malformed)?;
+            let financial = health["financial"]["ready"].as_bool().ok_or(Code::Malformed)?;
+            let halted = health["signing_halted"].as_bool().ok_or(Code::Malformed)?;
+            if halted {
+                return Err(Code::SafetyHalt);
+            }
+            if ready && consensus && financial {
+                eprintln!(
+                    "PNDR_SUBMIT stage=NATIVE_ADMISSION_READY elapsed_ms={}",
+                    started.elapsed().as_millis()
+                );
+                return remaining();
+            }
+            std::thread::sleep(Duration::from_millis(250).min(remaining()?));
+        }
+    }
+
     /// Observe the exact contribution artifact already retained by the node.
     /// This route cannot certify, submit or install a transport binding.
     pub(crate) fn read_fee_contribution<F: FnMut() -> cec_api::Result<()>>(
@@ -4297,6 +4348,70 @@ mod archive_codec_settings_tests {
         #[cfg(not(feature = "pndr-local-network-candidate"))]
         assert!(serde_json::from_str::<ReleaseSettings>(raw).is_err());
         assert!(serde_json::from_str::<ReleaseSettings>(r#"{"mode":"private","api_address":"127.0.0.1:40000","maximum_response_bytes":65536,"timeout_ms":1000}"#).is_err());
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[tokio::test]
+    async fn gui_s18_submission_waits_for_financial_readiness_within_original_budget() {
+        use cec_api::{Code, Request, Response, http::ServerResponse};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let recorded = reads.clone();
+        let server = cec_api::http::serve("127.0.0.1:0".parse().unwrap(), 4096, 2, move |request, _| {
+            let recorded = recorded.clone();
+            async move {
+                assert!(matches!(request, Request::GetHealth));
+                let observation = recorded.fetch_add(1, Ordering::SeqCst);
+                let ready = observation == 1;
+                ServerResponse::Json(Response::success(serde_json::json!({
+                    "ready": ready,
+                    "consensus_ready": true,
+                    "financial": {"ready": ready},
+                    "signing_halted": false,
+                    "config_hash_hex": hex::encode(if observation == 2 { [9; 32] } else { [2; 32] }),
+                    "profile_id_hex": hex::encode([3; 32]),
+                })))
+            }
+        })
+        .await
+        .unwrap();
+        let address = server.address;
+        tokio::task::spawn_blocking(move || {
+            let mut selected = CheckedLocalSelection {
+                context: cec_core::wire::Context {
+                    network: [1; 32],
+                    config: [2; 32],
+                    profile: [3; 32],
+                },
+                genesis: [4; 32],
+                engine: [5; 32],
+                authorization: [6; 32],
+                address,
+                pin: Vec::new(),
+                deadline: Some(Instant::now() + Duration::from_secs(5)),
+                native_ready: None,
+                native_response: None,
+            };
+            let allowance = Duration::from_secs(2);
+            let remaining = selected.wait_for_gui_s18_submission_readiness(allowance).unwrap();
+            assert_eq!(reads.load(Ordering::SeqCst), 2);
+            assert!(remaining <= allowance - Duration::from_millis(250));
+            assert_eq!(
+                selected.wait_for_gui_s18_submission_readiness(allowance),
+                Err(Code::WrongProfile)
+            );
+            assert_eq!(reads.load(Ordering::SeqCst), 3);
+            selected.deadline = Some(Instant::now());
+            assert_eq!(
+                selected.wait_for_gui_s18_submission_readiness(allowance),
+                Err(Code::Unavailable)
+            );
+            assert_eq!(reads.load(Ordering::SeqCst), 3);
+        })
+        .await
+        .unwrap();
+        server.shutdown().await;
     }
 
     #[cfg(feature = "pndr-local-network-candidate")]
