@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import ExitStack
 import fcntl
 import hashlib
 import json
@@ -12,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 import time
 
@@ -41,10 +43,26 @@ RUN04_ENTRY = "2cf14099b90baf92b5fd39ff44a550d6007e112d"
 RUN04_ENTRY_TREE = "ace02cfd7d3c6abe2decaf49d07959cfe132e47d"
 RUN03_VERIFIER_SHA256 = "bb4ac3567184dbb97ecc9fb550825a5c1e04e904b96a4454601bbd768854cbc1"
 RUN03_PEER_SHA256 = "cd731ff4740a3f29efdd7270f7b100e51f9cb30e2a49e2dcf4af1035aecc5945"
+RUN05_ENTRY = "ba4e343699f73cd293620248315a9cd9e7892bb0"
+RUN05_ENTRY_TREE = "4a64a57e2f7094838e8b1b20b7909f07c3a6c99b"
+RUN04_VERIFIER_SHA256 = "07700b61760ebd7d3e5d7b64882b1e5b1b6a2a279cb308b332705f7154829b94"
+RUN04_PEER_SHA256 = "9342251c4c1d7f5c4e198f3815fe5a0e5ec74ff5030f2b2b9521229cf686d87b"
 LINKED_ARCHIVE_INPUTS = {
     "crates/cec-wallet/src/pndr_recovery.rs",
     "crates/cec-wallet/src/pndr_send_contact.rs",
 }
+REVIEWED_CHANGE_VERIFIER_INPUTS = {
+    "crates/cec-abci/src/pndr_archive.rs",
+    *(f"crates/cec-wallet/src/{name}.rs" for name in (
+        "pndr_archive_verifier", "pndr_owner_services", "pndr_owner_runtime", "pndr_owner_backend",
+        "send_planning", "send_review")),
+}
+REVIEWED_CHANGE_INPUTS = REVIEWED_CHANGE_VERIFIER_INPUTS | {
+    f"crates/cec-wallet/src/{name}.rs" for name in (
+        "installed_setup", "installed_setup_successor", "native_recipient_trust")
+}
+REVIEWED_CHANGE_PROBE_MODE = "--supports-reviewed-change"
+REVIEWED_CHANGE_PROBE_REPLY = b"PNDR-NATIVE-ARCHIVE-REVIEWED-CHANGE-v1\n"
 SHORT_INITIAL_ACTION_SECONDS = 1800
 SHORT_INITIAL_NATIVE_INPUTS = {
     "crates/cec-wallet/src/installed_setup.rs",
@@ -106,18 +124,32 @@ def linked_archive_backing(backing):
     return int(Path(backing).name[-2:]) >= 4
 
 
-def linked_archive_change(owner, head):
-    paths = set(owner.git("diff", "--name-only", RUN04_ENTRY, head, "--",
+def reviewed_change_backing(backing):
+    return int(Path(backing).name[-2:]) >= 5
+
+
+def exact_source_changes(owner, entry, tree, head, allowed, refusal):
+    paths = set(owner.git("diff", "--name-only", entry, head, "--",
                           "Cargo.lock", "Cargo.toml", "crates", "experiments", "tools").splitlines())
-    need(owner.git("rev-parse", RUN04_ENTRY + "^{tree}") == RUN04_ENTRY_TREE
-         and owner.git("merge-base", RUN04_ENTRY, head) == RUN04_ENTRY
-         and paths == LINKED_ARCHIVE_INPUTS, "S20_EXACT_LINKED_ARCHIVE_REVIEW_SLICE")
-    return {path: {"previous_sha256": owner.git_file_digest(RUN04_ENTRY, path),
+    need(owner.git("rev-parse", entry + "^{tree}") == tree
+         and owner.git("merge-base", entry, head) == entry
+         and paths == allowed, refusal)
+    return {path: {"previous_sha256": owner.git_file_digest(entry, path),
                    "current_sha256": owner.git_file_digest(head, path)} for path in sorted(paths)}
 
 
+def linked_archive_change(owner, head):
+    return exact_source_changes(owner, RUN04_ENTRY, RUN04_ENTRY_TREE, head, LINKED_ARCHIVE_INPUTS,
+                                "S20_EXACT_LINKED_ARCHIVE_REVIEW_SLICE")
+
+
+def reviewed_change_source(owner, head):
+    return exact_source_changes(owner, RUN05_ENTRY, RUN05_ENTRY_TREE, head, REVIEWED_CHANGE_INPUTS,
+                                "S20_EXACT_REVIEWED_CHANGE_SLICE")
+
+
 def changed_observe_inputs(owner, setup, setup_source, *, renewed_verifier, short_initial=False,
-                           linked_archive=False):
+                           linked_archive=False, reviewed_change=False):
     source = setup_source["head"]
     paths = sorted(setup["inputs"])
     s19_delta = set(owner.git("diff", "--name-only", source, S19_ENTRY, "--", *paths).splitlines())
@@ -135,6 +167,8 @@ def changed_observe_inputs(owner, setup, setup_source, *, renewed_verifier, shor
         expected_term_delta = SHORT_INITIAL_NATIVE_INPUTS if short_initial else set()
         if linked_archive:
             expected_term_delta = expected_term_delta | LINKED_ARCHIVE_INPUTS
+        if reviewed_change:
+            expected_term_delta = expected_term_delta | REVIEWED_CHANGE_INPUTS
         need(owner.git("rev-parse", R3_WALLET_HEAD + "^{tree}") == R3_WALLET_TREE
              and owner.git("merge-base", R3_WALLET_HEAD, "HEAD") == R3_WALLET_HEAD
              and term_delta == expected_term_delta,
@@ -207,15 +241,66 @@ def exact_compiler_inputs(owner, role, head, required, expected):
         need(owner.git_file_digest(head, path) == pin, "S20_EXACT_COMPILER_ROLE_INPUT")
 
 
+def reviewed_change_probe(pin):
+    target = Path(pin["path"])
+    with ExitStack() as owned:
+        def readonly(path):
+            return owned.enter_context(os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC), "rb"))
+
+        image = readonly(target)
+        info = os.fstat(image.fileno())
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+             and stat.S_IMODE(info.st_mode) == 0o500 and image.read(4) == b"\x7fELF",
+             "S20_REVIEWED_CHANGE_PROBE_IMAGE")
+        image.seek(0)
+        need(hashlib.file_digest(image, "sha256").hexdigest() == pin["sha256_hex"],
+             "S20_REVIEWED_CHANGE_PROBE_IMAGE_DIGEST")
+        image.seek(0)
+        runtime = subprocess.run(["/usr/bin/ldd", f"/proc/{os.getpid()}/fd/{image.fileno()}"],
+                                 env={}, stdin=subprocess.DEVNULL, capture_output=True, timeout=30, check=False)
+        need(runtime.returncode == 0 and len(runtime.stdout) <= 65536 and not runtime.stderr
+             and b"not found" not in runtime.stdout, "S20_REVIEWED_CHANGE_PROBE_ELF_RUNTIME")
+        libraries = sorted({Path(word) for word in os.fsdecode(runtime.stdout).split() if word.startswith("/")})
+        need(0 < len(libraries) <= 64, "S20_REVIEWED_CHANGE_PROBE_LIBRARY_COUNT")
+        command = ["/usr/bin/bwrap", "--die-with-parent", "--unshare-all", "--clearenv", "--tmpfs", "/",
+                   "--proc", "/proc", "--dev", "/dev", "--perms", "0700", "--dir", "/work", "--chdir", "/work",
+                   "--ro-bind-fd", str(image.fileno()), "/archive-verifier"]
+        fds = [image.fileno()]
+        dependency_pins = {}
+        for library in libraries:
+            held = readonly(library.resolve(strict=True))
+            facts = os.fstat(held.fileno())
+            need(stat.S_ISREG(facts.st_mode) and facts.st_uid == 0 and not facts.st_mode & 0o022,
+                 "S20_REVIEWED_CHANGE_PROBE_PUBLIC_RUNTIME_LIBRARY")
+            dependency_pins[str(library)] = hashlib.file_digest(held, "sha256").hexdigest()
+            held.seek(0)
+            fds.append(held.fileno())
+            command += ["--ro-bind-fd", str(held.fileno()), str(library)]
+        command += ["--setenv", "RAYON_NUM_THREADS", "4", "--remount-ro", "/",
+                    "--", "/archive-verifier", REVIEWED_CHANGE_PROBE_MODE]
+        result = subprocess.run(command, env={}, stdin=subprocess.DEVNULL, capture_output=True,
+                                pass_fds=tuple(fds), timeout=30, check=False)
+        after = os.fstat(image.fileno())
+        need(result.returncode == 0 and result.stdout == REVIEWED_CHANGE_PROBE_REPLY and not result.stderr
+             and (after.st_size, after.st_ctime_ns) == (info.st_size, info.st_ctime_ns),
+             "S20_REVIEWED_CHANGE_PROBE_EXACT_RESPONSE")
+        return {"mode": REVIEWED_CHANGE_PROBE_MODE, "verifier_sha256": pin["sha256_hex"],
+                "reply_sha256": hashlib.sha256(result.stdout).hexdigest(), "runtime_libraries_sha256": dependency_pins}
+
+
 def seal_archive_verifier(owner, args, old_pin):
     directory = args.archive_verifier_build
     linked = linked_archive_backing(args.backing)
+    reviewed = reviewed_change_backing(args.backing)
     excluded = {old_pin["sha256_hex"]} | ({RUN03_VERIFIER_SHA256} if linked else set())
+    if reviewed:
+        excluded.add(RUN04_VERIFIER_SHA256)
     need(int(args.backing.name[-2:]) >= 2 and args.archive_verifier_sha256 not in excluded,
          "S20_FRESH_ARCHIVE_VERIFIER_BUILD")
     head, tree, receipt, revision, artifact = compiler_build(
         owner, directory, ARCHIVE_VERIFIER, args.archive_verifier_sha256)
-    linked_inputs = linked_archive_change(owner, head) if linked else {}
+    linked_inputs = linked_archive_change(owner, RUN05_ENTRY if reviewed else head) if linked else {}
+    reviewed_inputs = reviewed_change_source(owner, head) if reviewed else {}
     if not linked:
         need(head == R3_WALLET_HEAD and tree == R3_WALLET_TREE, "S20_EXACT_ARCHIVE_VERIFIER_SOURCE")
     check_archive_verifier_artifact(owner, artifact)
@@ -224,25 +309,36 @@ def seal_archive_verifier(owner, args, old_pin):
     required = {f"crates/cec-wallet/src/{name}.rs" for name in (
         "bin/pndr-archive-verifier", "pndr_archive_verifier", "pndr_api", "pndr_recovery", "pndr_workflow_store")}
     required.update(linked_inputs)
+    if reviewed:
+        required.update(REVIEWED_CHANGE_VERIFIER_INPUTS)
     exact_compiler_inputs(owner, role, head, required, args.archive_verifier_sha256)
     pin = owner.file_pin(store.verify(role["binary_sha256"]))
     return pin, {"schema": ARCHIVE_VERIFIER_SELECTION, "previous": old_pin, "selected": pin,
                  "source": {"head": head, "tree": tree}, "store": str(store.root), "role": role,
                  "source_receipt_sha256": owner.digest(revision),
                  **({"linked_sender_inputs": linked_inputs,
-                     "superseded_s20_verifier_sha256": RUN03_VERIFIER_SHA256} if linked else {})}
+                     "superseded_s20_verifier_sha256": RUN03_VERIFIER_SHA256} if linked else {}),
+                 **({"reviewed_change_inputs": reviewed_inputs, "reviewed_change_probe": reviewed_change_probe(pin),
+                     "superseded_run04_verifier_sha256": RUN04_VERIFIER_SHA256} if reviewed else {})}
 
 
 def seal_peer_helper(owner, args):
     directory = args.native_helper_build
+    linked = linked_archive_backing(args.backing)
+    reviewed = reviewed_change_backing(args.backing)
+    if linked:
+        need(args.native_helper_sha256 != RUN03_PEER_SHA256, "S20_FRESH_LINKED_ARCHIVE_PEER_IMAGE")
+    if reviewed:
+        need(args.native_helper_sha256 != RUN04_PEER_SHA256, "S20_FRESH_REVIEWED_CHANGE_PEER_IMAGE")
     head, tree, receipt, revision, artifact = compiler_build(
         owner, directory, PEER_HELPER, args.native_helper_sha256)
     check_peer_helper_artifact(owner, artifact)
     role = owner.build_roles(None, receipt, directory, {PEER_HELPER: "setup"}, fixture=True)["setup"]
     required = SHORT_INITIAL_NATIVE_INPUTS
-    if linked_archive_backing(args.backing):
-        need(args.native_helper_sha256 != RUN03_PEER_SHA256, "S20_FRESH_LINKED_ARCHIVE_PEER_IMAGE")
+    if linked:
         required = required | LINKED_ARCHIVE_INPUTS
+    if reviewed:
+        required = required | REVIEWED_CHANGE_INPUTS
     exact_compiler_inputs(owner, role, head, required, args.native_helper_sha256)
     return {"source": {"head": head, "tree": tree}, "source_receipt_sha256": owner.digest(revision), "role": role}
 
@@ -254,6 +350,7 @@ def seal(owner, args):
          and not os.path.lexists(output) and not os.path.lexists(args.backing), "S20_NEW_SELECTION")
     backing_path(owner, args.backing)
     linked = linked_archive_backing(args.backing)
+    reviewed = reviewed_change_backing(args.backing)
     alternate_verifier = args.archive_verifier_build is not None
     need(alternate_verifier == (args.archive_verifier_sha256 is not None), "S20_COMPLETE_ARCHIVE_VERIFIER_OPTIONS")
     short_initial = args.initial_action_seconds is not None
@@ -264,7 +361,9 @@ def seal(owner, args):
     need(not linked or short_initial, "S20_LINKED_ARCHIVE_REQUIRES_SHORT_INITIAL_SELECTION")
     need(not owner.git("status", "--porcelain", "--untracked-files=no"), "S20_FROZEN_CONTROLLER_SOURCE")
     if linked:
-        linked_archive_change(owner, "HEAD")
+        linked_archive_change(owner, RUN05_ENTRY if reviewed else "HEAD")
+    if reviewed:
+        reviewed_change_source(owner, "HEAD")
     need(hashlib.sha256(owner.owner_file(args.observe_selection, 2**21)).hexdigest() == OBSERVE_SELECTION,
          "S20_KNOWN_OBSERVE_FIRST_BUILD_RECEIPT")
     observed = read_json(args.observe_selection)
@@ -302,7 +401,7 @@ def seal(owner, args):
              "S20_EXACT_PROVIDER_COMPILER_INPUT")
     setup = provenance["setup_role"]
     delta = changed_observe_inputs(owner, setup, provenance["setup_source"], renewed_verifier=alternate_verifier,
-                                  short_initial=short_initial, linked_archive=linked)
+                                  short_initial=short_initial, linked_archive=linked, reviewed_change=reviewed)
     for role, path in (("driver", "scripts/cec-lab"), ("artifact_helper", "scripts/cec_artifacts.py")):
         need(owner.digest(owner.SOURCE / path) == build["roles"][role]["sha256"],
              "S20_IMMUTABLE_EXECUTION_DRIVER")
@@ -337,16 +436,17 @@ def seal(owner, args):
             "native_helper": owner.file_pin(probe), **limits, **verifier, **initial,
         },
     }
-    check_selection(owner, selected, build)
+    check_selection(owner, selected, build, checked_probe=amendment["reviewed_change_probe"] if reviewed else None)
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_json(output, selected)
     print(owner.digest(output), flush=True)
 
 
-def check_selection(owner, selected, build):
+def check_selection(owner, selected, build, *, checked_probe=None):
     purpose = selected["qualification"]
     backing_path(owner, Path(purpose["backing"]))
     linked = linked_archive_backing(purpose["backing"])
+    reviewed = reviewed_change_backing(purpose["backing"])
     need(purpose["observe_binary_receipt_sha256"] == OBSERVE_SELECTION
          and purpose["controller_sha256"] == owner.digest(Path(__file__))
          and purpose["role_catalog"] == selected["artifact_build"] == owner.S19_BASE_BUILD
@@ -384,8 +484,8 @@ def check_selection(owner, selected, build):
              "S20_EXACT_FRESH_ARCHIVE_VERIFIER_AMENDMENT")
         if linked:
             source = amendment["source"]
-            inputs = linked_archive_change(owner, source["head"])
-            current = linked_archive_change(owner, "HEAD")
+            inputs = linked_archive_change(owner, RUN05_ENTRY if reviewed else source["head"])
+            current = inputs if reviewed else linked_archive_change(owner, "HEAD")
             peer_build = purpose["native_helper_build"]
             need(source == peer_build["source"]
                  and owner.git("rev-parse", source["head"] + "^{tree}") == source["tree"]
@@ -397,12 +497,26 @@ def check_selection(owner, selected, build):
                          and purpose["setup_compatible_input_proof"].get(path, {}).get("current_sha256")
                          == record["current_sha256"] for path, record in inputs.items()),
                  "S20_EXACT_SHARED_LINKED_ARCHIVE_COMPILER_SOURCE")
+            if reviewed:
+                reviewed_inputs = reviewed_change_source(owner, source["head"])
+                need(reviewed_inputs == reviewed_change_source(owner, "HEAD") == amendment["reviewed_change_inputs"]
+                     and amendment["superseded_run04_verifier_sha256"] == RUN04_VERIFIER_SHA256
+                     and pin["sha256_hex"] != RUN04_VERIFIER_SHA256 and probe["sha256_hex"] != RUN04_PEER_SHA256
+                     and all(peer_build["role"]["inputs"].get(path) == record["current_sha256"]
+                             and purpose["setup_compatible_input_proof"].get(path, {}).get("current_sha256")
+                             == record["current_sha256"] for path, record in reviewed_inputs.items())
+                     and all(role["inputs"].get(path) == reviewed_inputs[path]["current_sha256"]
+                             for path in REVIEWED_CHANGE_VERIFIER_INPUTS),
+                     "S20_EXACT_SHARED_REVIEWED_CHANGE_COMPILER_SOURCE")
         else:
             need(amendment["source"] == {"head": R3_WALLET_HEAD, "tree": R3_WALLET_TREE},
                  "S20_EXACT_ARCHIVE_VERIFIER_SOURCE")
         check_archive_verifier_artifact(owner, role["artifact"])
         store = Store(amendment["store"], create=False)
         need(str(store.verify(role["binary_sha256"])) == pin["path"], "S20_IMMUTABLE_ARCHIVE_VERIFIER")
+        if reviewed:
+            verified = checked_probe if checked_probe is not None else reviewed_change_probe(pin)
+            need(verified == amendment["reviewed_change_probe"], "S20_EXACT_REVIEWED_CHANGE_PROBE_RECHECK")
 
 
 def backing_path(owner, root):
