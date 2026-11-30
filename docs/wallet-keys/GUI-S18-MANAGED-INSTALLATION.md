@@ -13,9 +13,13 @@ Create, protected open and historical installed reads remain inert.
 Supply `public-retained/installation.json` at the exact native-selected run
 root and pass its SHA-256 from the trusted installer. Use schema
 `cec-isolated-linux-managed-installation-v2` for a new installation. It
-selects a one-hour original term and requires authenticated reduced receiver
-evidence before Start. Existing version 1 selections keep their historical
-scope. Select the independent admission
+requires authenticated reduced receiver evidence before Start. An unmarked
+version 2 selection has a 3,600-second original action term. The fresh
+isolated S20 selection can explicitly select the 1,800-second term with
+`"initial_action_seconds": 1800`. When supplied, the field must be that
+integer in a managed version 2 selection. In both cases, `funded_until`
+must equal `clock_seconds` plus the selected action term. Existing version
+1 selections keep their historical scope. Select the independent admission
 public key, bootstrap authorization digest, signed H10 manifest digest and
 tip hash, pinned observer, funding origin `clock_seconds` and exact
 `funded_until`. The initial purpose-bound authorization uses
@@ -44,7 +48,10 @@ Use raw SHA-256 digests and the raw 32-byte owner. Only the bootstrap q
 owner key changes in the canonical permit. The runtime selects the same
 original account and context, the permit-pinned loopback release address,
 the admitted provider endpoints, and exact installer workers and funding
-term. It selects the independently owned p payment route and the r
+term. This signature covers the initial action timing through the
+installation and runtime digests. The native runtime check requires
+`services.required_until` to equal the installed `funded_until`.
+The runtime selects the independently owned p payment route and the r
 enrollment required by the coordinator's original protection. The q
 own-receive arrangement uses the separate receive-enrollment and discovery
 bindings. Role r requires no desktop access or payment effects.

@@ -57,6 +57,7 @@ const SCHEMA: &str = "cec-isolated-linux-setup-installation-v1";
 const MANAGED_SCHEMA: &str = "cec-isolated-linux-managed-installation-v1";
 const MANAGED_INITIAL_RECEIVER_SCHEMA: &str = "cec-isolated-linux-managed-installation-v2";
 const MANAGED_ORIGINAL_TERM_SECONDS: u64 = 3600;
+const S20_INITIAL_ACTION_SECONDS: u64 = 1800;
 
 /// The native password slot selected by the ordinary Linux installation.
 pub const INSTALLED_PASSWORD_SLOT: [u8; 16] = *b"CECGUI-S13-PASS!";
@@ -73,6 +74,46 @@ struct Selection {
     clock_seconds: u64,
     #[serde(default)]
     funded_until: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_initial_action_seconds")]
+    initial_action_seconds: Option<u64>,
+}
+
+fn deserialize_initial_action_seconds<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    u64::deserialize(deserializer).map(Some)
+}
+
+impl Selection {
+    fn managed_selection(&self, is_managed: bool, run: &Path) -> Result<Option<ManagedSelection>> {
+        let schema = self.schema.as_str();
+        let term_seconds = match (is_managed, schema, self.initial_action_seconds) {
+            (false, SCHEMA, None) if self.funded_until.is_none() => return Ok(None),
+            (true, MANAGED_SCHEMA, None) => None,
+            (true, MANAGED_INITIAL_RECEIVER_SCHEMA, None) => Some(MANAGED_ORIGINAL_TERM_SECONDS),
+            (true, MANAGED_INITIAL_RECEIVER_SCHEMA, Some(S20_INITIAL_ACTION_SECONDS)) => {
+                Some(S20_INITIAL_ACTION_SECONDS)
+            }
+            _ => return Err(WalletError::Artifact),
+        };
+        let funded_until = self
+            .funded_until
+            .filter(|until| self.clock_seconds != 0 && *until > self.clock_seconds)
+            .ok_or(WalletError::Artifact)?;
+        if term_seconds
+            .is_some_and(|seconds| self.clock_seconds.checked_add(seconds) != Some(funded_until))
+        {
+            return Err(WalletError::Artifact);
+        }
+        Ok(Some(ManagedSelection {
+            live_history: run.join("history"),
+            funded_until,
+            require_initial_receiver_discovery: schema == MANAGED_INITIAL_RECEIVER_SCHEMA,
+        }))
+    }
 }
 
 struct ManagedSelection {
@@ -173,6 +214,29 @@ fn digest(bytes: &[u8]) -> Id {
     Sha256::digest(bytes).into()
 }
 
+fn admission_message(
+    selection: Id,
+    owner: Id,
+    original_sha256: Id,
+    history_sha256: Id,
+    runtime_sha256: Option<Id>,
+) -> Vec<u8> {
+    let mut message = if runtime_sha256.is_some() {
+        MANAGED_ADMISSION_TAG
+    } else {
+        ADMISSION_TAG
+    }
+    .to_vec();
+    message.extend(selection);
+    message.extend(owner);
+    message.extend(original_sha256);
+    message.extend(history_sha256);
+    if let Some(runtime_sha256) = runtime_sha256 {
+        message.extend(runtime_sha256);
+    }
+    message
+}
+
 fn id(value: &str) -> Result<Id> {
     let bytes: Id = hex::decode(value)
         .map_err(|_| WalletError::Artifact)?
@@ -266,27 +330,7 @@ impl InstalledSetup {
         }
         let selected: Selection =
             serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
-        let managed_selection = match (is_managed, selected.schema.as_str(), selected.funded_until)
-        {
-            (false, SCHEMA, None) => None,
-            (true, MANAGED_SCHEMA | MANAGED_INITIAL_RECEIVER_SCHEMA, Some(funded_until))
-                if selected.clock_seconds != 0
-                    && funded_until > selected.clock_seconds
-                    && (selected.schema == MANAGED_SCHEMA
-                        || selected
-                            .clock_seconds
-                            .checked_add(MANAGED_ORIGINAL_TERM_SECONDS)
-                            == Some(funded_until)) =>
-            {
-                Some(ManagedSelection {
-                    live_history: run.join("history"),
-                    funded_until,
-                    require_initial_receiver_discovery: selected.schema
-                        == MANAGED_INITIAL_RECEIVER_SCHEMA,
-                })
-            }
-            _ => return Err(WalletError::Artifact),
-        };
+        let managed_selection = selected.managed_selection(is_managed, &run)?;
         let signer = VerifyingKey::from_bytes(&id(&selected.admission_public_key)?)
             .map_err(|_| WalletError::Artifact)?;
         let authorization = setup::read(&public.join("pndr-local-authorization.json"), MAX_PUBLIC)?;
@@ -424,15 +468,23 @@ impl InstalledSetup {
         self.managed.is_some()
     }
 
+    /// The exact initial payment interval selected by the trusted installer.
+    pub fn initial_managed_interval(&self) -> Option<(u64, u64)> {
+        self.managed
+            .as_ref()
+            .map(|live| (self.clock_seconds, live.funded_until))
+    }
+
     /// Whether the authenticated installation's initial payment term elapsed.
     /// This local status neither authenticates a renewal nor opens a service.
     pub fn initial_managed_term_expired(&self) -> bool {
-        self.managed.as_ref().is_some_and(|live| {
-            matches!(
-                managed_deadline(live.funded_until, self.clock_seconds),
-                Err(WalletError::RecoveryGuarded)
-            )
-        })
+        self.initial_managed_interval()
+            .is_some_and(|(origin, end)| {
+                matches!(
+                    managed_deadline(end, origin),
+                    Err(WalletError::RecoveryGuarded)
+                )
+            })
     }
 
     fn owner_index(&self) -> usize {
@@ -710,20 +762,14 @@ impl InstalledSetup {
             .as_slice()
             .try_into()
             .map_err(|_| WalletError::Artifact)?;
-        let mut message = if self.supports_managed() {
-            MANAGED_ADMISSION_TAG
-        } else {
-            ADMISSION_TAG
-        }
-        .to_vec();
-        message.extend(self.selection);
-        message.extend(owner);
-        message.extend(original_sha256);
-        message.extend(digest(&raw));
         let runtime_sha256 = runtime.as_ref().map(|bytes| digest(bytes));
-        if let Some(runtime_sha256) = runtime_sha256 {
-            message.extend(runtime_sha256);
-        }
+        let message = admission_message(
+            self.selection,
+            owner,
+            original_sha256,
+            digest(&raw),
+            runtime_sha256,
+        );
         self.signer
             .verify_strict(&message, &Signature::from_bytes(&signature))
             .map_err(|_| WalletError::Network)?;
@@ -1464,6 +1510,112 @@ fn managed_deadline(funded_until: u64, clock: u64) -> Result<Instant> {
     Instant::now()
         .checked_add(remaining)
         .ok_or(WalletError::Limit)
+}
+
+#[cfg(test)]
+fn initial_managed_term_selection() -> Value {
+    serde_json::json!({
+        "schema": MANAGED_INITIAL_RECEIVER_SCHEMA,
+        "bootstrap_permit_sha256": "bootstrap",
+        "history_manifest_sha256": "manifest",
+        "history_tip_hash": "history",
+        "history_helper": {"path": "/observer", "sha256_hex": "observer"},
+        "admission_public_key": "issuer",
+        "clock_seconds": 10_000,
+        "funded_until": 13_600
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn initial_managed_term_requires_exact_scoped_deadline() {
+    use serde_json::json;
+
+    let select = |value: Value, is_managed| {
+        serde_json::from_value::<Selection>(value)
+            .map_err(|_| WalletError::Artifact)?
+            .managed_selection(is_managed, Path::new(managed::GUI_S18_R1_ROOT))
+    };
+    let ordinary = initial_managed_term_selection();
+    let historical = select(ordinary.clone(), true).unwrap().unwrap();
+    assert_eq!(historical.funded_until, 13_600);
+    assert!(historical.require_initial_receiver_discovery);
+
+    let mut scoped = ordinary.clone();
+    scoped["initial_action_seconds"] = json!(1800);
+    scoped["funded_until"] = json!(11_800);
+    let s20 = select(scoped.clone(), true).unwrap().unwrap();
+    assert_eq!(s20.funded_until, 11_800);
+    assert!(s20.require_initial_receiver_discovery);
+
+    let mut missing_marker = ordinary;
+    missing_marker["funded_until"] = json!(11_800);
+    assert!(matches!(
+        select(missing_marker, true),
+        Err(WalletError::Artifact)
+    ));
+    assert!(matches!(
+        select(scoped.clone(), false),
+        Err(WalletError::Artifact)
+    ));
+    for (field, changed) in [
+        ("initial_action_seconds", Value::Null),
+        ("initial_action_seconds", json!(1800.0)),
+        ("initial_action_seconds", json!(1799)),
+        ("initial_action_seconds", json!(3600)),
+        ("funded_until", json!(11_799)),
+        ("funded_until", json!(11_801)),
+        ("funded_until", json!(13_600)),
+        ("clock_seconds", json!(u64::MAX - 100)),
+        ("schema", json!(MANAGED_SCHEMA)),
+        ("schema", json!(SCHEMA)),
+    ] {
+        let mut wrong = scoped.clone();
+        wrong[field] = changed;
+        assert!(
+            matches!(select(wrong, true), Err(WalletError::Artifact)),
+            "{field}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn initial_managed_term_signature_binds_scoped_installation_and_runtime() {
+    use ed25519_dalek::{Signer, SigningKey};
+    use serde_json::json;
+
+    let historical = initial_managed_term_selection();
+    let mut scoped = historical.clone();
+    scoped["initial_action_seconds"] = json!(1800);
+    scoped["funded_until"] = json!(11_800);
+    let owner = [7; 32];
+    let original = [8; 32];
+    let history = [9; 32];
+    let historical_runtime = digest(br#"{"services":{"required_until":13600}}"#);
+    let scoped_runtime = digest(br#"{"services":{"required_until":11800}}"#);
+    let historical_selection = digest(&serde_json::to_vec(&historical).unwrap());
+    let scoped_selection = digest(&serde_json::to_vec(&scoped).unwrap());
+    let issuer = SigningKey::from_bytes(&[6; 32]);
+    let selected_message = [
+        MANAGED_ADMISSION_TAG,
+        scoped_selection.as_slice(),
+        owner.as_slice(),
+        original.as_slice(),
+        history.as_slice(),
+        scoped_runtime.as_slice(),
+    ]
+    .concat();
+    let signature = issuer.sign(&selected_message);
+    let verify = |selection, runtime| {
+        issuer.verifying_key().verify_strict(
+            &admission_message(selection, owner, original, history, Some(runtime)),
+            &signature,
+        )
+    };
+    assert!(verify(scoped_selection, scoped_runtime).is_ok());
+    assert!(verify(historical_selection, scoped_runtime).is_err());
+    assert!(verify(scoped_selection, historical_runtime).is_err());
 }
 
 #[cfg(test)]
