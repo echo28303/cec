@@ -445,6 +445,38 @@ impl PresentationOwner {
         selection.check(network, wallet, session, account)
     }
 
+    /// Commit the protected privacy preference and retire the former token.
+    /// On a checked privacy-only successor, keep the last successful ordinary
+    /// managed Assets observation at its original cut. The caller otherwise
+    /// acquires normally. Activity and detail remain tied to the old token.
+    pub fn set_privacy_and_select(
+        &mut self,
+        previous: &PresentationToken,
+        network: &mut NativeNetwork,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        client: &RuntimeClient,
+        operation: Id,
+        hide: bool,
+    ) -> Result<(PresentationToken, bool)> {
+        let active = network.token()?;
+        with_presentation_scope(network, wallet, session, account, &active, |_| Ok(()))?;
+        let prior = self.selected.take().filter(|prior| {
+            &prior.token == previous && prior.check(network, wallet, session, account).is_ok()
+        });
+        network.set_hide_amounts(operation, hide)?;
+        let token = self.select(network, wallet, session, account, None)?;
+        let reused = if let Some(mut prior) = prior {
+            self.selection_mut(&token)?
+                .reuse_privacy_assets(&mut prior, network, wallet, session, account, client)
+                .is_ok()
+        } else {
+            false
+        };
+        Ok((token, reused))
+    }
+
     pub fn acquire_retained_assets(
         &mut self,
         token: &PresentationToken,
@@ -652,6 +684,72 @@ impl PresentationOwner {
 }
 
 impl Selection {
+    fn reuse_privacy_assets(
+        &mut self,
+        prior: &mut Self,
+        network: &NativeNetwork,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        client: &RuntimeClient,
+    ) -> Result<()> {
+        require(
+            prior.network.instance == self.network.instance
+                && prior.network.generation.checked_add(1) == Some(self.network.generation)
+                && prior.network.selection == self.network.selection
+                && prior.grants == self.grants
+                && prior.chain_epoch == self.chain_epoch
+                && prior.latest_acquisition == BalanceAcquisition::Succeeded,
+        )?;
+        self.check(network, wallet, session, account)?;
+        wallet.check_managed_client(session, client)?;
+        let Some(AssetSource::Managed {
+            chain_epoch,
+            keyring,
+            head,
+        }) = prior.source.as_ref()
+        else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        require(
+            self.chain_epoch == Some(*chain_epoch)
+                && wallet.selected(session)?.financial_keyring() == *keyring,
+        )?;
+        let _head =
+            cec_abci::joint_head::lease_retained_publication(keyring, *head).map_err(refused)?;
+        let cache = self.assets.as_mut().ok_or(WalletError::RecoveryGuarded)?;
+        let prior_cache = prior.assets.as_mut().ok_or(WalletError::RecoveryGuarded)?;
+        cache.reuse_privacy_snapshot(
+            prior_cache,
+            network,
+            wallet,
+            session,
+            account,
+            client,
+            |snapshot| {
+                let cut = snapshot
+                    .balances
+                    .cut
+                    .as_ref()
+                    .ok_or(WalletError::RecoveryGuarded)?;
+                require(
+                    cut.private_scan_height == cut.verified_height
+                        && snapshot.balances.coverage.scan_coherent
+                        && snapshot.balances.coverage.local_enumeration_complete,
+                )?;
+                check_managed_balance_cut(
+                    wallet,
+                    cut,
+                    snapshot.nam_context,
+                    snapshot.owner_checkpoint.as_ref(),
+                )
+            },
+        )?;
+        self.source = prior.source.take();
+        self.latest_acquisition = BalanceAcquisition::Succeeded;
+        Ok(())
+    }
+
     fn check(
         &self,
         network: &NativeNetwork,
@@ -791,17 +889,12 @@ impl Selection {
                         .cut
                         .as_ref()
                         .ok_or(WalletError::RecoveryGuarded)?;
-                    let checkpoint = snapshot
-                        .owner_checkpoint
-                        .as_ref()
-                        .ok_or(WalletError::RecoveryGuarded)?;
-                    wallet
-                        .authority
-                        .chain_trust()
-                        .map_err(refused)?
-                        .ok_or(WalletError::RecoveryGuarded)?
-                        .check_presentation_balance_cut(cut, snapshot.nam_context, checkpoint)
-                        .map_err(refused)?;
+                    check_managed_balance_cut(
+                        wallet,
+                        cut,
+                        snapshot.nam_context,
+                        snapshot.owner_checkpoint.as_ref(),
+                    )?;
                 }
                 Ok(Some(BalancePublicationLease::Managed { _head: head }))
             }
@@ -844,6 +937,25 @@ impl Selection {
             hide_amounts: network.state.hide_amounts,
         }
     }
+}
+
+fn check_managed_balance_cut(
+    wallet: &NativeWallet,
+    cut: &OrdinaryBalanceCut,
+    nam_context: Id,
+    checkpoint: Option<&FeeCut>,
+) -> Result<()> {
+    wallet
+        .authority
+        .chain_trust()
+        .map_err(refused)?
+        .ok_or(WalletError::RecoveryGuarded)?
+        .check_presentation_balance_cut(
+            cut,
+            nam_context,
+            checkpoint.ok_or(WalletError::RecoveryGuarded)?,
+        )
+        .map_err(refused)
 }
 
 fn with_presentation_scope<T>(

@@ -249,6 +249,52 @@ impl NativeAssetCache {
         }
         Ok(identity)
     }
+
+    /// Move the ordinary managed read within the native owner after the caller
+    /// proves a privacy-only successor. Check the captured DATA under the
+    /// caller's held private head lease before modifying either cache.
+    pub(crate) fn reuse_privacy_snapshot(
+        &mut self,
+        prior: &mut Self,
+        network: &NativeNetwork,
+        wallet: &NativeWallet,
+        session: &Session,
+        account: &AccountRoute,
+        client: &RuntimeClient,
+        validate_cut: impl FnOnce(&AssetSnapshot) -> Result<()>,
+    ) -> Result<()> {
+        let identity = self.capture_matches(network, wallet, session, account, client)?;
+        client
+            .check_managed_session(&prior.authority, &prior.session)
+            .map_err(refused)?;
+        if !Arc::ptr_eq(&self.authority, &prior.authority)
+            || prior.client != Some(identity)
+            || self.account != prior.account
+            || self.wallet != prior.wallet
+            || self.context != prior.context
+            || self.selection != prior.selection
+            || self.selection.detail.is_some()
+            || self.selection.issuer_request.is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let mut previous = prior.state.lock().map_err(refused)?;
+        if previous.latest != Some(BalanceAcquisition::Succeeded) || previous.retained.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        validate_cut(
+            previous
+                .successful
+                .as_ref()
+                .ok_or(WalletError::RecoveryGuarded)?,
+        )?;
+        let mut current = self.state.lock().map_err(refused)?;
+        current.successful = previous.successful.take();
+        current.latest = Some(BalanceAcquisition::Succeeded);
+        self.client = Some(identity);
+        Ok(())
+    }
+
     /// Explicit bounded read through the selected existing managed client.
     /// Creates no financial original, discovery, signing, proof or reservation.
     pub fn acquire(
