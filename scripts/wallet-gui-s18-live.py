@@ -61,8 +61,12 @@ PAID_FRESH_RESTART = "continuation-07"
 PAID_REVIEW_RESTART = "continuation-08"
 PAID_RESTARTS = (PAID_RESTART, PAID_FRESH_RESTART, PAID_REVIEW_RESTART)
 PAID_RUNS = (PAID_CONTINUATION, *PAID_RESTARTS)
-INITIAL_PAID = "run05-paid-continuation-01"
-CONTINUATIONS = ("continuation-01", "continuation-02", "continuation-03", "continuation-04", *PAID_RUNS, INITIAL_PAID)
+INITIAL_PAID_SCOPES = {
+    "gui-s18-r1-05": ("run05-paid-continuation-01", 43, "main/independent-funding-h43-h44-v1.log"),
+    "gui-s18-r1-06": ("run06-paid-continuation-01", 44, "p-public-only-h44-h45-replay.json"),
+}
+INITIAL_PAID_RUNS = tuple(scope[0] for scope in INITIAL_PAID_SCOPES.values())
+CONTINUATIONS = ("continuation-01", "continuation-02", "continuation-03", "continuation-04", *PAID_RUNS, *INITIAL_PAID_RUNS)
 ADMISSION_FILES = ("history-trust", "runtime.json", "live-authorization.json", "signature")
 s13 = __import__("wallet-w21-w27-s13")
 s07 = __import__("wallet-w16-w20-s07")
@@ -873,7 +877,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
     need((retained is None) == (continuation is None), "S18_EXACT_CONTINUATION_RECORD")
     record = ROOT if continuation is None else ROOT / continuation
     paid = continuation in PAID_RUNS
-    initial_paid = continuation == INITIAL_PAID
+    initial_paid = continuation in INITIAL_PAID_RUNS
     paid_restart = continuation in PAID_RESTARTS
     term_pin = None
     write_json(record / "namespace-resources.json", {
@@ -1975,12 +1979,14 @@ def start_paid_native(args):
 
 def resume_initial_paid(args):
     root = args.backing.resolve(strict=True)
-    need(root == SOURCE / ".local/gui-s18-r1-05", "S18_DISTINCT_RUN05_INITIAL_TERM")
+    need(root.parent == SOURCE / ".local" and root.name in INITIAL_PAID_SCOPES,
+         "S18_DISTINCT_SELECTED_VIRGIN_INITIAL_TERM")
+    continuation, inclusion_height, replay_relative = INITIAL_PAID_SCOPES[root.name]
     maps = read_json(root / "backing.json")
     main, memory = Path(maps["main"]), Path(maps["memory"])
-    record = main / INITIAL_PAID
-    need(main == root / "main" and memory == Path("/dev/shm/cec-gui-s18-r1-05")
-         and not os.path.lexists(record), "S18_EXACT_RUN05_RETAINED_BACKING")
+    record = main / continuation
+    need(main == root / "main" and memory == Path("/dev/shm") / f"cec-{root.name}"
+         and not os.path.lexists(record), "S18_EXACT_VIRGIN_RETAINED_BACKING")
     retired_namespace(root / "namespace.json")
     stop = main / "native-stop.log"
     stopped = read_json(stop)
@@ -1994,7 +2000,7 @@ def resume_initial_paid(args):
          and processes["manifest_sha256"] == digest(manifest) and stopped["process_records"] == len(rows) == 8
          and all(row["terminal"] == "STOPPED_PIDFD_EXIT_OBSERVED" for row in rows)
          and read_json(main / "monetary-counters-after.json") == s07.expected_counters(1),
-         "S18_EXACT_STOPPED_RUN05_WITH_ONE_ADMISSION")
+         "S18_EXACT_STOPPED_VIRGIN_RUN_WITH_ONE_ADMISSION")
     warm = root / "desktop-warm-01/journey.json"
     warm_owner = warm.parent / "host-stopped-owner-readback-v1.json"
     host = read_json(warm_owner)
@@ -2030,7 +2036,7 @@ def resume_initial_paid(args):
     payment = read_json(audit)
     obs = read_json(observed)
     original_p = read_json(main / "peer-incoming-original.json")
-    replay_path = main / "independent-funding-h43-h44-v1.log"
+    replay_path = root / replay_relative
     replay = read_json(replay_path)
     stop_replay_path = main / "independent-stopped-initial-paid-cut-v1.log"
     stopped_replay = read_json(stop_replay_path)
@@ -2049,8 +2055,8 @@ def resume_initial_paid(args):
          and obs["recipient_package_sha256"] == package_sha == original_p["recipient_package_sha256"]
          and obs["candidate"] == payment["candidate"] == effect["transaction"]
          and obs["principal"] == 50 and obs["fee"] == effect["fee"] == 1
-         and effect["height"] == payment["height"] == signed["height"] == 43
-         and effect["index"] == 0 and signed["signed_follow_on_height"] == payment["signed_successor"] == 44
+         and effect["height"] == payment["height"] == signed["height"] == inclusion_height
+         and effect["index"] == 0 and signed["signed_follow_on_height"] == payment["signed_successor"] == inclusion_height + 1
          and digest(stop_replay_path) == args.stopped_replay_sha256
          and stopped_replay["status"] == "VERIFIED_SIGNED_FULL_REPLAY" and stopped_replay["operation_count"] == 1
          and stopped_replay["monetary_records"] == [effect]
@@ -2082,11 +2088,25 @@ def resume_initial_paid(args):
          and read_json(initial_discovery)["evidence_sha256"] == digest(initial_evidence)
          and read_json(main / "installed-admission.json")["setup_sha256"] == setup["setup-admission"],
          "S18_CURRENT_UNCHANGED_ORIGINAL_TERM_PROTECTION_AND_PEER_PACKAGE")
+    if root.name == "gui-s18-r1-06":
+        independent = root / "independent-initial-admission-v1.json"
+        facts = read_json(independent)
+        need(facts["schema"] == "cec-wallet-gui-s18-independent-initial-admission-v1"
+             and facts["installed_selection_sha256"] == digest(install)
+             and facts["setup_sha256"] == setup["setup-admission"]
+             and facts["runtime_sha256"] == checked["runtime.json"]
+             and facts["history_sha256"] == checked["history-trust"]
+             and facts["live_permit_sha256"] == checked["live-authorization.json"]
+             and facts["admission_signature_sha256"] == checked["signature"]
+             and facts["discovery_sidecar_sha256"] == digest(initial_discovery)
+             and facts["private_read_evidence_sha256"] == digest(initial_evidence)
+             and facts["initial_authority_until"] == installation["funded_until"],
+             "S18_RUN06_EXACT_INDEPENDENT_ORIGINAL_ADMISSION_AND_DISCOVERY")
     funding = {"candidate": effect["transaction"], "height": effect["height"], "output_index": 0,
         "original": obs["original"], "request_sha256": obs["request_sha256"],
         "principal": 50, "fee": 1, "change": 949, "recipient_commitment": recipient,
         "change_commitment": change, "nullifier": nullifier, "initial_protection": obs["initial_protection"],
-        "signed_successor": 44, "signed_successor_hash": signed["signed_follow_on_block_hash_hex"],
+        "signed_successor": inclusion_height + 1, "signed_successor_hash": signed["signed_follow_on_block_hash_hex"],
         "stopped_owner_observation_sha256": digest(observed), "independent_replay_sha256": digest(replay_path)}
     paid = {"schema": "cec-wallet-gui-s18-paid-original-initial-term-continuation-v1",
         "prior_namespace_sha256": digest(root / "namespace.json"), "prior_warm_sha256": args.warm_sha256,
@@ -2303,7 +2323,7 @@ def plans(args):
             **({"prior_correction_sha256": selection["prior_correction_sha256"]}
                if "prior_correction_sha256" in selection else {}),
             **({name: selection[name] for name in ("prior_warm_stopped_sha256", "funding_audit_sha256", "initial_installed_share_sha256")}
-               if args.retained == INITIAL_PAID else {}),
+               if args.retained in INITIAL_PAID_RUNS else {}),
             **({"approval_enabled_protocol": APPROVAL_ENABLED, "approval_pause_sha256": digest(approval_pause)}
                if args.retained in PAID_RESTARTS and args.lane == "create" else {}),
             **{name: selection[name] for name in ("prior_namespace_sha256", "installation_sha256",
@@ -2328,7 +2348,7 @@ def plans(args):
 
 def authorize_peer_protection(args):
     root = args.backing
-    need(args.continuation not in (*PAID_RUNS, INITIAL_PAID), "S18_PAID_PEER_PROTECTION_ALREADY_ESTABLISHED")
+    need(args.continuation not in (*PAID_RUNS, *INITIAL_PAID_RUNS), "S18_PAID_PEER_PROTECTION_ALREADY_ESTABLISHED")
     maps = read_json(root / "backing.json")
     main = Path(maps["main"])
     record = main / args.continuation if args.continuation else main
