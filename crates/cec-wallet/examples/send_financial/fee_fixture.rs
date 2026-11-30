@@ -43,6 +43,8 @@ const PRINCIPAL: u64 = 750;
 const TARGET_FEE: u64 = 1;
 const CONTRIBUTION_FEE: u64 = 9;
 const FUNDED_SECONDS: u64 = 1800;
+const WAIT_TIMEOUT: Duration = Duration::from_secs(1200);
+const WAIT_POLL: Duration = Duration::from_secs(4);
 
 fn save(name: &str, value: &impl serde::Serialize) {
     save_at(&root().join(name), value);
@@ -57,13 +59,13 @@ fn load<T: serde::de::DeserializeOwned>(name: &str) -> T {
 }
 
 fn wait<T>(label: &str, mut sample: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(1200);
+    let deadline = Instant::now() + WAIT_TIMEOUT;
     loop {
         if let Some(result) = sample() {
             return result;
         }
         assert!(Instant::now() < deadline, "{label}");
-        std::thread::sleep(Duration::from_secs(4));
+        std::thread::sleep(WAIT_POLL);
     }
 }
 
@@ -367,39 +369,77 @@ fn display(
 }
 
 fn sync(owner: &Owner, client: &RuntimeClient, env: &SetupEnvironment<'_>) {
-    let previous = client.status_details().unwrap().verified_height;
+    use cec_wallet::runtime_ipc::ResponseCode;
+
+    let before = client.status_details().unwrap();
+    let previous = before.verified_height;
+    let acquire_history = || {
+        let request = client.sync().unwrap();
+        let preview = owner
+            .wallet
+            .preview_command(&owner.session, request.command())
+            .unwrap();
+        let grant = owner.wallet.approve(&owner.session, &preview).unwrap();
+        let response = client.deliver_once_authorized(&request, &grant).unwrap();
+        if response.error_code == Some(ResponseCode::TransportBusy) {
+            return None;
+        }
+        assert!(
+            matches!(
+                response.status,
+                ResponseStatus::Accepted | ResponseStatus::Unknown
+            ),
+            "signed owner history intake: {}",
+            serde_json::to_string(&response.error_code).unwrap()
+        );
+        Some(response.status)
+    };
     let height = if env
         .history_blocks
         .join(format!("commit-{}.json", previous + 2))
         .is_file()
     {
-        wait("own signed history intake", || {
-            let request = client.sync().unwrap();
-            let preview = owner
-                .wallet
-                .preview_command(&owner.session, request.command())
-                .unwrap();
-            let grant = owner.wallet.approve(&owner.session, &preview).unwrap();
-            let response = client.deliver_once_authorized(&request, &grant).unwrap();
-            if response.error_code == Some(cec_wallet::runtime_ipc::ResponseCode::TransportBusy) {
-                return None;
+        if fixture() == Fixture::GuiS18 {
+            let deadline = Instant::now() + WAIT_TIMEOUT;
+            let mut observe_only = false;
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "S18 signed peer history and private scan"
+                );
+                // A managed Status is evaluated on the same control lane as
+                // Sync. Require an actual observation after a lost reply.
+                if let Ok(status) = client.status_details() {
+                    assert!(
+                        status.verified_height >= previous
+                            && status.private_scan_height >= before.private_scan_height,
+                        "S18 peer history regressed"
+                    );
+                    let advanced = status.verified_height > previous
+                        || status.private_scan_height > before.private_scan_height;
+                    if advanced && status.private_scan_height == status.verified_height {
+                        break status.verified_height;
+                    }
+                    observe_only |= advanced;
+                    if !observe_only && Instant::now() < deadline {
+                        // Only reacquire nonfinancial history on an unchanged
+                        // cut. Each attempt has its own native grant and receipt.
+                        observe_only = acquire_history() == Some(ResponseStatus::Accepted);
+                    }
+                }
+                std::thread::sleep(
+                    WAIT_POLL.min(deadline.saturating_duration_since(Instant::now())),
+                );
             }
-            assert!(
-                matches!(
-                    response.status,
-                    ResponseStatus::Accepted | ResponseStatus::Unknown
-                ),
-                "signed owner history intake: {}",
-                serde_json::to_string(&response.error_code).unwrap()
-            );
-            Some(())
-        });
-        wait("signed owner history observation", || {
-            let status = client.status_details().ok()?;
-            (status.verified_height > previous
-                && status.private_scan_height == status.verified_height)
-                .then_some(status.verified_height)
-        })
+        } else {
+            wait("own signed history intake", acquire_history);
+            wait("signed owner history observation", || {
+                let status = client.status_details().ok()?;
+                (status.verified_height > previous
+                    && status.private_scan_height == status.verified_height)
+                    .then_some(status.verified_height)
+            })
+        }
     } else {
         previous
     };
