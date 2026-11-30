@@ -51,7 +51,36 @@ pub(super) fn run(
             read_peer_original(env, original, digest);
         }
         [flag, name, review, approval] if flag == "--phase" && name == "gui-s18-renew-peer" => {
-            renew_peer(env, review, approval);
+            let path = root().join("continuation-05/peer-renewal-approved.json");
+            renew_peer(
+                env,
+                review,
+                approval,
+                "cec-wallet-gui-s18-peer-renewal-approved-v1",
+                || fs::read(&path).ok(),
+            );
+        }
+        [flag, name, review, approval_path, approval_sha256]
+            if flag == "--phase" && name == "gui-s20-renew-peer" =>
+        {
+            let path = root().join("s20-renewed-01/peer-renewal-approved.json");
+            assert!(
+                Path::new(approval_path).as_os_str() == path.as_os_str(),
+                "expected the exact S20 peer renewal approval path"
+            );
+            renew_peer(
+                env,
+                review,
+                approval_sha256,
+                "cec-wallet-gui-s20-peer-renewal-approved-v1",
+                || {
+                    let canonical = path.canonicalize().ok()?;
+                    if canonical.as_os_str() != path.as_os_str() {
+                        return None;
+                    }
+                    fs::read(&path).ok()
+                },
+            );
         }
         [flag, name, original, digest]
             if flag == "--phase" && name == "gui-s18-installed-audit" =>
@@ -77,20 +106,29 @@ fn peer_installation() -> InstalledSetup {
     InstalledSetup::load(&descriptor, sha(&descriptor)).unwrap()
 }
 
-fn renew_peer(env: &SetupEnvironment<'_>, proposal_sha256: &str, approval_sha256: &str) {
-    let path = root().join("continuation-05/peer-renewal-approved.json");
-    let selected = fs::read(&path).unwrap();
-    assert_eq!(hex::encode(Sha256::digest(&selected)), approval_sha256);
+fn renew_peer(
+    env: &SetupEnvironment<'_>,
+    proposal_sha256: &str,
+    approval_sha256: &str,
+    approval_schema: &str,
+    read_approval: impl Fn() -> Option<Vec<u8>>,
+) {
+    let selected = read_approval().expect("read the exact peer renewal approval");
+    assert!(
+        hex::encode(Sha256::digest(&selected)) == approval_sha256,
+        "peer renewal approval digest changed"
+    );
     let approved: Value = serde_json::from_slice(&selected).unwrap();
-    assert_eq!(approved["schema"], "cec-wallet-gui-s18-peer-renewal-approved-v1");
-    assert_eq!(approved["term_proposal_sha256"], proposal_sha256);
+    assert!(approved["schema"].as_str() == Some(approval_schema));
+    assert!(approved["term_proposal_sha256"].as_str() == Some(proposal_sha256));
     let mut owner = open_retained_owner(env);
     let install = peer_installation();
     let review = install.review_managed_peer_term(&owner.wallet, &owner.session).unwrap();
     let terms = review.successor();
     assert_eq!(hex::encode(terms.proposal_sha256), proposal_sha256);
-    assert_eq!(approved["valid_until"], terms.valid_until);
-    assert_eq!(approved["settled_candidate"], hex::encode(terms.settled_candidate));
+    assert!(approved["valid_until"].as_u64() == Some(terms.valid_until));
+    let settled_candidate = hex::encode(terms.settled_candidate);
+    assert!(approved["settled_candidate"].as_str() == Some(settled_candidate.as_str()));
     let valid_until = terms.valid_until;
     let original: Value = load("peer-receiving.json");
     let contact = cec_api::id(original["contact_root"].as_str().unwrap()).unwrap();
@@ -99,7 +137,7 @@ fn renew_peer(env: &SetupEnvironment<'_>, proposal_sha256: &str, approval_sha256
         &owner.session,
         &install,
         review,
-        || fs::read(&path).is_ok_and(|current| current == selected),
+        || read_approval().is_some_and(|current| current == selected),
     ).unwrap();
     let policy = ReceivingPackage::verify(
         &bytes,

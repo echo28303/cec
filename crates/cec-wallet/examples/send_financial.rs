@@ -523,12 +523,45 @@ fn configuration(context: AccountContext) -> NetworkConfiguration {
     )
     .unwrap()
 }
-fn main() {
-    let config = PathBuf::from(
-        std::env::args_os()
-            .nth(1)
-            .expect("private selected worker JSON"),
+fn gui_s20_provider_horizon() {
+    use cec_core::{
+        pndr_publication::Capacity,
+        pndr_s28_grant::{WALLET_GUI_S18_R1_ROOT, verify_local_endpoint_files},
+    };
+
+    // The S20 controller mounts its owned backing at this exact logical root.
+    // The verifier authenticates retained funding without opening live services.
+    let root = Path::new(WALLET_GUI_S18_R1_ROOT);
+    let capacity = Capacity::DposI5LocalV1.identity();
+    let p = verify_local_endpoint_files(&root.join("p/c.sock"), capacity)
+        .expect("authenticate p provider funding");
+    let q = verify_local_endpoint_files(&root.join("q/c.sock"), capacity)
+        .expect("authenticate q provider funding");
+    assert_eq!(
+        p.origin, q.origin,
+        "p and q provider funding origins differ"
     );
+    println!(
+        "{}",
+        json!({
+            "schema": "cec-wallet-gui-s20-provider-horizon-v1",
+            "capacity_id_hex": hex::encode(capacity),
+            "origin": p.origin,
+            "min_max_funded_until": p.max_funded_until.min(q.max_funded_until),
+            "p": {"max_funded_until": p.max_funded_until, "prepaid": p.prepaid},
+            "q": {"max_funded_until": q.max_funded_until, "prepaid": q.prepaid},
+        })
+    );
+}
+
+fn main() {
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next().expect("private selected worker JSON");
+    if first == "--gui-s20-provider-horizon" {
+        assert!(args.next().is_none(), "unexpected provider horizon argument");
+        return gui_s20_provider_horizon();
+    }
+    let config = PathBuf::from(first);
     let selected: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
     let kind = [
         Fixture::S05Atomic,
