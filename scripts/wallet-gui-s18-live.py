@@ -1295,12 +1295,13 @@ def run_inside(selection, expected, retained=None, continuation=None):
                     need(result == 0, "S19_ORIGINAL_FUNDING_ACTOR_FAILED")
                     funding = ROOT / "peer-incoming-settlement.json"
                     observed = read_json(funding)
-                    writer = ROOT / "custody/p/keyring/writer.lock"
+                    account = ROOT / "custody/p/account"
                     # The ordinary installed wallet does not see the funding
                     # handoff until the separate payer has released custody.
-                    with writer.open("rb") as lock:
+                    with (account / "keyring/writer.lock").open("rb") as lock:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    need(observed["principal"] == 50 and observed["fee"] == 1
+                    need(not (account / "actor.sock").exists()
+                         and observed["principal"] == 50 and observed["fee"] == 1
                          and observed["signed_successor"] == observed["height"] + 1
                          and history.monetary_counts() == s07.expected_counters(1),
                          "S19_ONE_SIGNED_SETUP_PAYMENT")
