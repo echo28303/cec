@@ -1491,9 +1491,14 @@ def select_build(selection, expected, *, retained=False):
     store = Store(selected["artifact_export"], create=False)
     _, build = store.select(selected["artifact_build"])
     qualification = selected.get("qualification")
+    workers = selected["workers"]
     if qualification and qualification["schema"] == s20.SELECTION:
         need(not retained, "S20_OWN_PHASE_CONTROL_ONLY")
         s20.check_selection(sys.modules[__name__], selected, build)
+        if "archive_verifier" in qualification:
+            # The S20 amendment was verified in its own immutable store.
+            # The base catalog and all its other roles retain their pins.
+            workers = {role: pin for role, pin in workers.items() if role != "verifier"}
     elif qualification:
         need(not retained and qualification["schema"] in S19_SELECTIONS
              and selected["artifact_build"] == qualification["role_catalog"] == S19_BASE_BUILD
@@ -1517,7 +1522,7 @@ def select_build(selection, expected, *, retained=False):
         need(build["provenance"]["source"] == selected["source"], "S18_BUILD_SOURCE")
         setup = selected["executable"]
         need(str(store.verify(setup["sha256_hex"])) == setup["path"], "S18_EXACT_SETUP_EXECUTABLE_PIN")
-    for row in (selected["wallet"], selected["history_helper"], *selected["workers"].values()):
+    for row in (selected["wallet"], selected["history_helper"], *workers.values()):
         need(str(store.verify(row["sha256_hex"])) == row["path"], "S18_EXACT_EXECUTABLE_PIN")
     receiver = selected.get("initial_receiver_worker")
     if receiver:
