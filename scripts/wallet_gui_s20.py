@@ -329,8 +329,22 @@ def exchange(owner, args):
             from_path = source / name
             output_name = "funded.json" if name == "funded-initial.json" else name
             to_path = destination / output_name
-            if from_path.is_file() and not os.path.lexists(to_path):
-                owner.publish(to_path, owner.owner_file(from_path, maximum))
+            if not from_path.is_file():
+                continue
+            if name == "receiving-share.bin":
+                journey = source / "journey.json"
+                checked = read_json(journey)["checks"].get("checked_receiving") if journey.is_file() else None
+                if checked is None:
+                    continue
+                need(checked["filename"] == name, "S20_EXACT_DESKTOP_SHARE_NAME")
+            raw = owner.owner_file(from_path, maximum)
+            if name == "receiving-share.bin":
+                need(hashlib.sha256(raw).hexdigest() == checked["public_share_sha256"],
+                     "S20_COMPLETE_DESKTOP_SHARE")
+            if os.path.lexists(to_path):
+                need(owner.owner_file(to_path, maximum) == raw, "S20_IDENTICAL_EXCHANGE_COPY")
+            else:
+                owner.publish(to_path, raw)
         if (lane / ("funded.json" if args.lane == "initial" else "onward-observed.json")).is_file():
             return
         time.sleep(SOCKET_WAIT)
@@ -825,8 +839,11 @@ class Journey:
             "candidate": onward["candidate"], "height": onward["height"]})
         request = self.expect(self.record / "cold-audit-request.json", tick)
         desktop = self.verify_handshake(request)
-        self.join_actor(self.peer_job("installed-audit", observed["original_id"], observed["request_sha256"],
-                                     custody="installed"), "installed-audit", self.peer, tick)
+        actor = self.owner.isolated_child(
+            [self.helper, self.root / "selection.json", "--phase", "gui-s18-installed-audit",
+             observed["original_id"], observed["request_sha256"]],
+            "peer-installed-audit", custody="installed")
+        self.join_actor(actor, "installed-audit", self.helper, tick)
         self.check_writer(self.root / "desktop/source/account")
         self.check_original_provider(cutoff)
         counters = self.history.monetary_counts()
