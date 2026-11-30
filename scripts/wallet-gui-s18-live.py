@@ -43,6 +43,18 @@ DISCOVERY_TAG = b"CEC-GUI-S18-RECEIVER-DISCOVERY\x01"
 INITIAL_DISCOVERY_TAG = b"CEC-GUI-S18-INITIAL-RECEIVER-DISCOVERY\x01"
 INITIAL_INSTALLATION_SCHEMA = "cec-isolated-linux-managed-installation-v2"
 INITIAL_RECEIVER_ONLY_SOURCE = "6a7c7f52bfdce442999429be433cf5d40cfeab68"
+S19_SELECTION = "cec-wallet-gui-s19-fresh-v2-fixture-v1"
+S19_BACKING = re.compile(r"gui-s19-r1-[0-9]{2}")
+S19_BASE_SELECTION = "0b66c8314d44b4f12f734da0683d6c776ca05e80a6b1a5d19aa1a527a93d29d7"
+S19_BASE_BUILD = "3f46b58575b40261abdb32e00ec80934c9ad239129b8bf0a5619c9fa44ac0695"
+S19_SETUP_HEAD = "cb44b5d64016ee88dd4a3d63539f2f2874541855"
+S19_SETUP_TREE = "ef1a25f1d933ed214e003a5728c40e01115bd85e"
+S19_SETUP_INPUT_ROOT = CEC.parent / "cec_subagents/tauri-gui-s18/cec"
+S19_SETUP_PINS = {
+    "send_financial": "c75f3cc4e954c6e2996e936d3faa6ed76dbe8f45685e95bb466de127db169471",
+    "send_financial.d": "95f419b717bed409df69b802595bf08a345631b24a813c4791b950aa7b8ed504",
+    "compiler.jsonl": "de179733e327c53ec6550e89280d20fba8f89fd545d9e25e03b594dd9eb1b5b2",
+}
 REVIEW_STAGED = "cec-wallet-gui-s18-onward-review-staged-v1"
 APPROVAL_ENABLED = "cec-wallet-gui-s18-onward-approval-enabled-v1"
 S02_BUILD = "d9e155c6e6c0df5a689eef1f8dd0d537351fb1c2c8e9075abfb5f3accf0c5a99"
@@ -91,7 +103,7 @@ def file_pin(path):
     return {"path": str(path), "sha256_hex": digest(path)}
 
 
-def build_roles(store, rows, directory, names, *, fixture=False):
+def build_roles(store, rows, directory, names, *, fixture=False, historic_source=None):
     found = {}
     for name, role in names.items():
         raw = rows.read_bytes()
@@ -117,11 +129,18 @@ def build_roles(store, rows, directory, names, *, fixture=False):
         dep_time = depfile.stat().st_mtime_ns
         dependencies = shlex.split(depfile.read_text().split(": ", 1)[1].splitlines()[0])
         inputs = {}
+        input_root = S19_SETUP_INPUT_ROOT if historic_source else SOURCE
         for value in dependencies:
-            path = Path(value).resolve(strict=True)
-            if path.is_relative_to(SOURCE) and not path.is_relative_to(SOURCE / "target"):
-                need(path.stat().st_mtime_ns <= dep_time, f"S18_INPUT_CHANGED_AFTER_BUILD {role} {path.name}")
-                inputs[str(path.relative_to(SOURCE))] = digest(path)
+            path = Path(os.path.normpath(value)) if historic_source else Path(value).resolve(strict=True)
+            if path.is_relative_to(input_root) and not path.is_relative_to(input_root / "target"):
+                relative = str(path.relative_to(input_root))
+                if historic_source:
+                    inputs[relative] = digest(SOURCE / relative)
+                    need(inputs[relative] == git_file_digest(historic_source, relative),
+                         f"S19_SETUP_COMPILER_INPUT {relative}")
+                else:
+                    need(path.stat().st_mtime_ns <= dep_time, f"S18_INPUT_CHANGED_AFTER_BUILD {role} {path.name}")
+                    inputs[relative] = digest(path)
         need(inputs, f"S18_SELECTED_SOURCE_INPUTS {role}")
         sha = store.import_file(image)
         if role in ("node", "wallet", "coordinator", "archive", "setup"):
@@ -135,6 +154,11 @@ def build_roles(store, rows, directory, names, *, fixture=False):
             "depfile_sha256": digest(depfile), "inputs": inputs, "artifact": matching[0],
         }
     return found
+
+
+def git_file_digest(head, path):
+    raw = subprocess.check_output(["git", "show", f"{head}:{path}"], cwd=SOURCE)
+    return hashlib.sha256(raw).hexdigest()
 
 
 def retain_provider_role(store, selection, selected_sha256):
@@ -233,6 +257,68 @@ def seal(args):
         selection.update(installation_schema=INITIAL_INSTALLATION_SCHEMA, initial_receiver_worker=receiver)
     write_json(args.output, selection)
     print(digest(args.output), flush=True)
+
+
+def seal_s19(args):
+    output = args.output.resolve()
+    need(output.parent == SOURCE / ".local/s19-selections" and not os.path.lexists(output),
+         "S19_NEW_OWNED_SELECTION")
+    retained, build, _ = select_build(args.retained_selection, S19_BASE_SELECTION, retained=True)
+    need(retained["artifact_build"] == S19_BASE_BUILD
+         and retained["installation_schema"] == INITIAL_INSTALLATION_SCHEMA
+         and retained["artifact_export"] == str(CEC / ".local/artifact-store"), "S19_IMMUTABLE_ROLE_CATALOG")
+    provenance = build["provenance"]
+    need(digest(RESOURCE) == RESOURCE_SHA == provenance["resource_policy_sha256"]
+         and digest(GUARD) == provenance["guard_candidate_sha256"], "S19_REVIEWED_GUARD_AND_RESOURCES")
+    need(git("merge-base", s13.PROVIDER_BASELINE, "HEAD") == s13.PROVIDER_BASELINE
+         and git("merge-base", S19_SETUP_HEAD, "HEAD") == S19_SETUP_HEAD
+         and git("rev-parse", S19_SETUP_HEAD + "^{tree}") == S19_SETUP_TREE, "S19_ROLE_SOURCE_ANCESTRY")
+    delta = {f"experiments/pndr-mailbox/src/bin/s17_coordinator/{name}" for name in ("delivery.rs", "mod.rs")}
+    coordinator = provenance["frozen_roles"]["coordinator"]
+    daemon = coordinator["retained_daemon_source"]
+    need(daemon["dirty_tree"] == [] and git("rev-parse", daemon["head"] + "^{tree}") == daemon["tree"]
+         and git("merge-base", s13.PROVIDER_BASELINE, daemon["head"]) == s13.PROVIDER_BASELINE
+         and git("merge-base", daemon["head"], "HEAD") == daemon["head"]
+         and coordinator["discovery_only_source"] == INITIAL_RECEIVER_ONLY_SOURCE
+         and set(coordinator["discovery_only_inputs"]) == delta
+         and git("merge-base", INITIAL_RECEIVER_ONLY_SOURCE, "HEAD") == INITIAL_RECEIVER_ONLY_SOURCE
+         and not git("diff", "--name-only", INITIAL_RECEIVER_ONLY_SOURCE, "HEAD", "--", *sorted(delta)),
+         "S19_EXACT_PROVIDER_READER_SOURCE_SUCCESSION")
+    for role, row in provenance["frozen_roles"].items():
+        if role == "setup":
+            continue
+        head = daemon["head"] if role == "coordinator" else retained["source"]["head"]
+        need(not row["artifact"]["profile"]["test"] and int(row["artifact"]["profile"]["opt_level"]) > 0,
+             f"S19_OPTIMIZED_ROLE {role}")
+        mismatches = set()
+        for path, expected in row["inputs"].items():
+            need(git_file_digest(head, path) == expected, f"S19_EXACT_HISTORICAL_ROLE_INPUT {role} {path}")
+            if digest(SOURCE / path) != expected:
+                mismatches.add(path)
+        need(mismatches == (delta if role == "coordinator" else set()), f"S19_COMPATIBLE_ROLE_INPUTS {role}")
+    inherited = retained["source"]["head"]
+    need(not git("diff", "--name-only", inherited, "HEAD", "--", "crates/cec-crypto", "crates/cec-nam",
+                 "experiments/pndr-private/Cargo.lock"), "S19_INHERITED_WORKERS_COMPATIBLE")
+    for role, path in (("driver", "scripts/cec-lab"), ("artifact_helper", "scripts/cec_artifacts.py")):
+        need(digest(SOURCE / path) == build["roles"][role]["sha256"], f"S19_EXACT_EXECUTION_DRIVER {role}")
+    for file, expected in S19_SETUP_PINS.items():
+        need(digest(args.peer_build / file) == expected, f"S19_EXACT_SETUP_BUILD {file}")
+    local_store = Store(SOURCE / ".local/s19-role-store")
+    setup = build_roles(local_store, args.peer_build / "compiler.jsonl", args.peer_build,
+                        {"send_financial": "setup"}, fixture=True, historic_source=S19_SETUP_HEAD)["setup"]
+    need(setup["binary_sha256"] == S19_SETUP_PINS["send_financial"] and len(setup["inputs"]) == 626,
+         "S19_FROZEN_SETUP_ARTIFACT")
+    source = {"head": git("rev-parse", "HEAD"), "tree": git("rev-parse", "HEAD^{tree}"), "dirty_tree": []}
+    selected = {**retained, "source": source, "script_sha256": digest(Path(__file__)),
+                "executable": file_pin(local_store.object(setup["binary_sha256"])),
+                "qualification": {"schema": S19_SELECTION, "role_catalog": S19_BASE_BUILD,
+                                  "historical_selection_sha256": S19_BASE_SELECTION,
+                                  "catalog_source": retained["source"],
+                                  "setup_source": {"head": S19_SETUP_HEAD, "tree": S19_SETUP_TREE},
+                                  "setup_store": str(local_store.root), "setup_role": setup}}
+    output.parent.mkdir(mode=0o700, exist_ok=True)
+    write_json(output, selected)
+    print(digest(output), flush=True)
 
 
 def append_history(src, target, through):
@@ -889,6 +975,8 @@ def run_inside(selection, expected, retained=None, continuation=None):
         "online_logical_cpus": len(envelope["root_cpus"]),
     })
     selected = read_json(selection)
+    fresh_s19 = selected.get("qualification", {}).get("schema") == S19_SELECTION
+    need(not fresh_s19 or retained is None, "S19_FRESH_INSTALLATION_ONLY")
     lab = s13.load("gui_s18_inner_lab", SOURCE / "scripts/cec-lab")
     ctl = s07.load_controller()
     ctl.ROOT, ctl.NATIVE, ctl.HISTORY, ctl.RECORD, ctl.PRIOR_REPLAY = ROOT, NATIVE, HISTORY, record, None
@@ -1203,6 +1291,23 @@ def run_inside(selection, expected, retained=None, continuation=None):
                     })
                     if ok:
                         publish_unchanged_funding(retained, read_json(package), exchange)
+                elif fresh_s19 and phase == "fund-installed":
+                    need(result == 0, "S19_ORIGINAL_FUNDING_ACTOR_FAILED")
+                    funding = ROOT / "peer-incoming-settlement.json"
+                    observed = read_json(funding)
+                    writer = ROOT / "custody/p/keyring/writer.lock"
+                    # The ordinary installed wallet does not see the funding
+                    # handoff until the separate payer has released custody.
+                    with writer.open("rb") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    need(observed["principal"] == 50 and observed["fee"] == 1
+                         and observed["signed_successor"] == observed["height"] + 1
+                         and history.monetary_counts() == s07.expected_counters(1),
+                         "S19_ONE_SIGNED_SETUP_PAYMENT")
+                    write_json(ROOT / "s19-funding-joined.json", {
+                        "funding_sha256": digest(funding), "proofs": 1, "principal_atoms": 50,
+                        "fee_atoms": 1, "payer_writer_released": True,
+                    })
                 else:
                     need(result == 0, f"S18_{phase.upper()}_FAILED")
                 if phase == "audit":
@@ -1245,6 +1350,10 @@ def run_inside(selection, expected, retained=None, continuation=None):
                                       custody="peer-intake" if reduced_intake else "peer")
                     phase = "intake"
             if not active:
+                if fresh_s19:
+                    need(not any((exchange / name).exists() for name in
+                                 ("onward-review-staged.json", "held-acknowledgement.json", "installed-audit.json")),
+                         "S19_NO_INSTALLED_FINANCIAL_REQUEST")
                 if paid and not paid_restart and renewal_request.exists() and not os.path.lexists(renewal_log):
                     approval = read_json(renewal_request)
                     need(approval == peer_renewal_request(record, peer, term_pin.hex()),
@@ -1336,8 +1445,23 @@ def select_build(selection, expected, *, retained=False):
              and selected["script_sha256"] == digest(Path(__file__)), "S18_FRESH_SELECTION_SOURCE")
     store = Store(selected["artifact_export"], create=False)
     _, build = store.select(selected["artifact_build"])
-    need(build["provenance"]["source"] == selected["source"], "S18_BUILD_SOURCE")
-    for row in (selected["executable"], selected["wallet"], selected["history_helper"], *selected["workers"].values()):
+    qualification = selected.get("qualification")
+    if qualification:
+        need(not retained and qualification["schema"] == S19_SELECTION
+             and selected["artifact_build"] == qualification["role_catalog"] == S19_BASE_BUILD
+             and qualification["historical_selection_sha256"] == S19_BASE_SELECTION
+             and build["provenance"]["source"] == qualification["catalog_source"]
+             and qualification["setup_store"] == str(SOURCE / ".local/s19-role-store"),
+             "S19_EXACT_FRESH_ROLE_SELECTION")
+        setup = selected["executable"]
+        local = Store(qualification["setup_store"], create=False)
+        need(setup["sha256_hex"] == qualification["setup_role"]["binary_sha256"] == S19_SETUP_PINS["send_financial"]
+             and str(local.verify(setup["sha256_hex"])) == setup["path"], "S19_EXACT_SETUP_EXECUTABLE_PIN")
+    else:
+        need(build["provenance"]["source"] == selected["source"], "S18_BUILD_SOURCE")
+        setup = selected["executable"]
+        need(str(store.verify(setup["sha256_hex"])) == setup["path"], "S18_EXACT_SETUP_EXECUTABLE_PIN")
+    for row in (selected["wallet"], selected["history_helper"], *selected["workers"].values()):
         need(str(store.verify(row["sha256_hex"])) == row["path"], "S18_EXACT_EXECUTABLE_PIN")
     receiver = selected.get("initial_receiver_worker")
     if receiver:
@@ -1353,11 +1477,13 @@ def launch(args):
     selection = args.selection.resolve(strict=True)
     selected, build, artifact_source = select_build(selection, args.sha256)
     root = args.backing
+    fresh_s19 = selected.get("qualification", {}).get("schema") == S19_SELECTION
+    backing_name = S19_BACKING if fresh_s19 else re.compile(r"gui-s18-r1-[a-z0-9-]+")
     need(root.is_absolute() and str(root) == str(root.resolve()) and root.parent == SOURCE / ".local"
-         and re.fullmatch("gui-s18-r1-[a-z0-9-]+", root.name) and not os.path.lexists(root),
+         and backing_name.fullmatch(root.name) and not os.path.lexists(root),
          "S18_FRESH_DISK_BACKING")
-    virgin_v2 = ("gui-s18-r1-05", "gui-s18-r1-06")
-    need((root.name in virgin_v2) == (selected.get("installation_schema") == INITIAL_INSTALLATION_SCHEMA),
+    virgin_v2 = fresh_s19 or root.name in ("gui-s18-r1-05", "gui-s18-r1-06")
+    need(virgin_v2 == (selected.get("installation_schema") == INITIAL_INSTALLATION_SCHEMA),
          "S18_NEW_V2_INSTALLATION_HAS_DISTINCT_VIRGIN_CUSTODY")
     # tmpfs is required only for protected service inputs and original wallet.
     # Node databases and the artifact stage need the disk's emergency reserve.
@@ -2625,13 +2751,23 @@ def exchange(args):
     inbox = args.backing / "main/exchange"
     lane = args.evidence
     need(inbox.is_dir() and lane.is_dir(), "S18_EXISTING_HANDOFF_DIRECTORIES")
-    pairs = [(lane, inbox, "receiving-share.bin", 32768), (inbox, lane, "funded.json", 65536),
-             (lane, inbox, "onward-review-staged.json", 8192), (inbox, lane, "onward-approval-enabled.json", 8192),
-             (lane, inbox, "held-acknowledgement.json", 65536), (inbox, lane, "onward-observed.json", 65536)]
+    fresh_s19 = S19_BACKING.fullmatch(args.backing.name)
+    pairs = [(lane, inbox, "receiving-share.bin", 32768)]
+    if not fresh_s19:
+        pairs += [
+            (inbox, lane, "funded.json", 65536),
+            (lane, inbox, "onward-review-staged.json", 8192), (inbox, lane, "onward-approval-enabled.json", 8192),
+            (lane, inbox, "held-acknowledgement.json", 65536), (inbox, lane, "onward-observed.json", 65536),
+        ]
     while True:
         for source, destination, name, maximum in pairs:
             if (source / name).exists() and not (destination / name).exists():
                 publish(destination / name, owner_file(source / name, maximum))
+        if fresh_s19 and (inbox.parent / "s19-funding-joined.json").is_file():
+            funded = lane / "funded.json"
+            if not funded.exists():
+                publish(funded, owner_file(inbox / "funded.json", 65536))
+            return
         if (lane / "onward-observed.json").exists() or (inbox / "stop").exists():
             return
         time.sleep(0.2)
@@ -2647,6 +2783,9 @@ def main():
     seal_parser.add_argument("--initial-receiver", type=Path)
     seal_parser.add_argument("--retained-provider", type=Path)
     seal_parser.add_argument("--retained-provider-sha256")
+    s19_seal = commands.add_parser("seal-s19")
+    for flag in ("retained-selection", "peer-build", "output"):
+        s19_seal.add_argument("--" + flag, type=Path, required=True)
     for name in ("launch", "inside"):
         group = commands.add_parser(name)
         group.add_argument("selection", type=Path)
@@ -2725,7 +2864,8 @@ def main():
         return run_inside(args.selection, args.sha256, args.retained, args.continuation)
     if args.action == "stop":
         return publish(args.backing / "main/exchange/stop", b"join\n")
-    return {"seal": seal, "launch": launch, "plans": plans, "exchange": exchange, "resume": resume, "resume-paid": resume_paid,
+    return {"seal": seal, "seal-s19": seal_s19, "launch": launch, "plans": plans,
+            "exchange": exchange, "resume": resume, "resume-paid": resume_paid,
             "restart-paid": restart_paid, "start-paid-native": start_paid_native,
             "resume-initial-paid": resume_initial_paid, "resume-settled-observation": resume_settled_observation,
             "settled-peer-intake": authorize_settled_intake, "peer-protect": authorize_peer_protection,
