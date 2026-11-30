@@ -92,6 +92,17 @@ issuer's secret. Configure the necessary encrypted receive ciphers
 on the two exact enrolled paths. Observe settlement, protection, recipient
 availability and reconciled original independently at their verified cuts.
 
+## Direct release readiness
+
+The installed payment release reads financial readiness from the admitted
+loopback node. A DPoS handover can hold submissions while consensus advances.
+The native owner waits inside the original HTTP allowance and caller deadline,
+while checking its active session and the selected configuration and profile.
+Every payment write uses the existing protection, ESCAPE and native admission
+checks. The existing bounded retry takes only a decoded prequeue `NotReady`
+with empty data and uses the same candidate bytes. An uncertain transport
+result leaves the original guarded for readback.
+
 ## Same-term qualification and exact-original readback
 
 After the funding peer's approved original settles, preserve its native
@@ -109,6 +120,17 @@ The `plans --lane create` and `plans --lane cold --warm` subcommands select
 the relevant desktop mount and exclusion scopes. Use `stop` only after owned
 wallet observations and audits have joined. Keep native process, socket and
 writer-lock cleanup records with the original signed history.
+
+The retained Run06 observation uses `resume-settled-observation` after both
+exact originals have signed inclusions and successors. Its `--check-only`
+preflight validates the stopped warm app, held original, original service
+term, signed cuts, provider and writer histories. Generate the separate cold
+mount plan with `plans --lane cold --retained run06-settled-observation-01
+--warm` and the exact joined warm directory. Independently schedule
+`settled-peer-intake` for the receiving peer's one owning acquisition. The
+controller records the peer result while the ordinary cold app reads its
+own original. A final detached owner audit reads the signed originals, fee,
+selected input and resulting asset balance after all writers join.
 
 ## Continue the same installed owner after the original term
 
