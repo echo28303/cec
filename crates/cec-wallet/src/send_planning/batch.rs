@@ -50,6 +50,7 @@ impl BatchSendPlanRequest {
             && self.previous_quote.as_ref().is_none_or(|quote| {
                 let end = quote.legs.len();
                 quote.valid()
+                    && quote.reviewed_changes.is_none()
                     && self
                         .fixed_parts
                         .as_ref()
@@ -362,6 +363,7 @@ impl BatchSendPlanData {
         };
         let quoted = &self.recipients[part.start..part.end];
         quote.valid()
+            && quote.reviewed_changes.is_none()
             && digest_quote(quote).is_ok_and(|digest| digest == quote.quote_id)
             && quote.legs.iter().eq(quoted.iter().map(|r| &r.recipient))
             && quote.fee.to_string() == fee.atoms

@@ -133,6 +133,7 @@ fn quote(fee: u64) -> crate::pndr_api::Quote {
         admission: None,
         quote_id: "11".repeat(32),
         legs: vec![],
+        reviewed_changes: None,
         sender_bundle_id_hex: "22".repeat(32),
         sender_policy_commitment_hex: "33".repeat(32),
         sender_bundle_generation: 1,

@@ -159,8 +159,8 @@ impl FinancialReviewView {
         {
             return Err(WalletError::Request);
         }
-        // SendPlanData::valid owns quote hash, leg/policy, exact fee/admission,
-        // context/cut, selected input counts, resource and expiry consistency.
+        // SendPlanData::valid matches the projected change to the quote and
+        // checks its hash, terms, context, resource and expiry consistency.
         let quote = plan.quote.as_ref().ok_or(WalletError::Request)?;
         if quote.request_id.is_some() != plan.request_valid_until.is_some() {
             return Err(WalletError::Request);
@@ -190,8 +190,10 @@ impl FinancialReviewView {
         } else {
             u128::from(quote.fee)
         };
-        let changes = plan
-            .changes
+        let changes = quote
+            .reviewed_changes
+            .as_ref()
+            .ok_or(WalletError::Request)?
             .iter()
             .map(|change| {
                 let precision = if change.asset_hex == cec {
@@ -465,6 +467,7 @@ impl BatchFinancialReviewView {
         .contains(&[0; 32])
             || !crate::pndr_api::hex_id(command_id, 32)
             || !quote.valid()
+            || quote.reviewed_changes.is_some()
             || crate::pndr_contact_runtime::digest_quote(quote)? != quote.quote_id
             || quote.request_id.is_some()
             || quote.network_hex != hex::encode(cut.network)
@@ -824,6 +827,7 @@ fn render_amount(text: &mut String, label: &str, amount: &ReviewAmount) {
 mod tests {
     use super::*;
     use crate::{
+        fee_estimator::AssetAmount,
         pndr_api::{PaymentLeg, Quote, QuoteLeg},
         send_plan_policy::{Availability, SelectedAdmission, SelectedFee},
     };
@@ -841,6 +845,10 @@ mod tests {
             policy_commitment_hex: hex::encode([9; 32]),
             bundle_generation: 3,
         };
+        let changes = vec![AssetAmount {
+            asset_hex: hex::encode(asset),
+            amount: "2345".into(),
+        }];
         let mut quote = Quote {
             admission: Some(WalletAdmissionPolicy::NoExpiration),
             quote_id: hex::encode([1; 32]),
@@ -857,6 +865,7 @@ mod tests {
             request_id: None,
             valid_until: 1300,
             service_allowance: ServiceAllowance::Covered,
+            reviewed_changes: Some(changes.clone()),
         };
         quote.quote_id = crate::pndr_contact_runtime::digest_quote(&quote).unwrap();
         SendPlanData {
@@ -905,10 +914,7 @@ mod tests {
             cec_fee_advice: None,
             input_count: Some(2),
             change_output_count: Some(1),
-            changes: vec![crate::fee_estimator::AssetAmount {
-                asset_hex: hex::encode(asset),
-                amount: "2345".into(),
-            }],
+            changes,
             constraints: vec![PlanningConstraint::RequiresCurrentSpendingReview],
         }
     }
@@ -974,7 +980,7 @@ mod tests {
         assert!(review(&changed).is_err());
         changed = original.clone();
         changed.changes[0].amount = "2346".into();
-        assert!(changed.valid());
+        assert!(review(&changed).is_err());
         assert!(!original.same_fixed_plan(&changed));
         changed.changes[0].amount = "0".into();
         assert!(review(&changed).is_err());
@@ -984,6 +990,101 @@ mod tests {
         changed = original;
         changed.precision = 1;
         assert!(review(&changed).is_err());
+    }
+
+    #[test]
+    fn recapture_requires_exact_change_and_canonical_quote_hash() {
+        let original = plan(cec_nam::note::NATIVE, 0);
+        let mut request = crate::send_planning::SendPlanRequest {
+            leg: original.requested_leg.clone(),
+            memo: original.quote.as_ref().unwrap().memo.clone(),
+            request_id: None,
+            fee_choice: original.fee_choice.clone(),
+            deadline_choice: original.deadline_choice.clone(),
+            maximum: false,
+            expected_cut: Some(original.cut.clone()),
+            previous_quote: original.quote.clone(),
+        };
+        assert!(original.valid_for(&request));
+
+        let mut changed = original.clone();
+        changed.changes[0].amount = "2346".into();
+        let quote = changed.quote.as_mut().unwrap();
+        quote.reviewed_changes = Some(changed.changes.clone());
+        assert!(!changed.valid());
+        let quote = changed.quote.as_mut().unwrap();
+        quote.quote_id = crate::pndr_contact_runtime::digest_quote(quote).unwrap();
+        assert!(changed.valid());
+        assert!(!changed.valid_for(&request));
+
+        let old = request.previous_quote.as_mut().unwrap();
+        old.reviewed_changes = None;
+        old.quote_id = crate::pndr_contact_runtime::digest_quote(old).unwrap();
+        assert!(!request.valid());
+    }
+
+    #[test]
+    fn reviewed_change_wire_distinguishes_zero_from_historical_absence() {
+        let original = plan([18; 32], 5);
+        let mut quote = original.quote.unwrap();
+        quote.admission = None;
+        quote.reviewed_changes = None;
+        quote.quote_id = crate::pndr_contact_runtime::digest_quote(&quote).unwrap();
+        assert_eq!(
+            quote.quote_id,
+            "4ec44b2ffee07fc277ac7b8ed205bb5230e538c51c3c0ee16f825f023fea202c"
+        );
+        let legacy = serde_json::to_vec(&quote).unwrap();
+        let recovered: Quote = serde_json::from_slice(&legacy).unwrap();
+        assert!(recovered == quote && recovered.valid());
+        assert_eq!(serde_json::to_vec(&recovered).unwrap(), legacy);
+        assert!(
+            serde_json::to_value(&recovered)
+                .unwrap()
+                .get("reviewed_changes")
+                .is_none()
+        );
+
+        quote.reviewed_changes = Some(Vec::new());
+        assert!(quote.valid());
+        assert_eq!(
+            serde_json::to_value(&quote).unwrap()["reviewed_changes"],
+            serde_json::json!([])
+        );
+        assert_ne!(
+            crate::pndr_contact_runtime::digest_quote(&quote).unwrap(),
+            recovered.quote_id
+        );
+    }
+
+    #[test]
+    fn reviewed_change_requires_ordered_positive_atoms_for_permitted_assets() {
+        let original = plan([18; 32], 5);
+        let mut quote = original.quote.unwrap();
+        let change = AssetAmount {
+            asset_hex: hex::encode(cec_nam::note::NATIVE),
+            amount: u64::MAX.to_string(),
+        };
+        quote.reviewed_changes.as_mut().unwrap().insert(0, change);
+        assert!(quote.valid());
+        let mut changed = quote.clone();
+        changed.fee = 0;
+        assert!(!changed.valid());
+        let mut changed = quote.clone();
+        changed.reviewed_changes.as_mut().unwrap().reverse();
+        assert!(!changed.valid());
+        let mut changed = quote.clone();
+        changed.reviewed_changes.as_mut().unwrap()[1].asset_hex =
+            hex::encode(cec_nam::note::NATIVE);
+        assert!(!changed.valid());
+        let mut changed = quote.clone();
+        changed.reviewed_changes.as_mut().unwrap()[1].asset_hex = hex::encode([19; 32]);
+        assert!(!changed.valid());
+        for amount in ["0", "01", "18446744073709551616"] {
+            let mut changed = quote.clone();
+            changed.reviewed_changes.as_mut().unwrap()[1].amount = amount.into();
+            assert!(!changed.valid());
+        }
     }
 
     #[test]
@@ -1021,6 +1122,7 @@ mod tests {
     fn mixed_quote() -> (SendPlanData, Quote) {
         let plan = plan(cec_nam::note::NATIVE, 0);
         let mut quote = plan.quote.clone().unwrap();
+        quote.reviewed_changes = None;
         let mut token = quote.legs[0].clone();
         token.payment.root_hex = hex::encode([21; 32]);
         token.payment.asset_hex = hex::encode([18; 32]);

@@ -6795,6 +6795,79 @@ pub(crate) mod tests {
             assert!(contact_recovery_target(raw).is_err());
         }
     }
+    #[test]
+    fn reviewed_change_refuses_drift_before_native_reservation() {
+        use cec_nam::note::NATIVE;
+
+        let (old_directory, original, context, wallet) = recovery_audit_snapshot(true);
+        let metadata = encode(&original.metadata).unwrap();
+        drop(original);
+        std::fs::remove_dir_all(old_directory).unwrap();
+
+        let (_, mut operation, mut request, mut intent, _) = contact_scope_fixture();
+        intent.witnesses = vec![WitnessData {
+            position: 0,
+            siblings: vec![[0; 32]; 32],
+        }];
+        let native = operation.native_command;
+        let command = operation.command;
+        let WorkflowIntent::Payment(quote) = &mut operation.intent else {
+            unreachable!()
+        };
+        quote.network_hex = hex::encode(context.network);
+        quote.config_hex = hex::encode(context.config);
+        quote.profile_hex = hex::encode(context.profile);
+        quote.genesis_hex = hex::encode(context.genesis);
+        quote.reviewed_changes = Some(vec![crate::fee_estimator::AssetAmount {
+            asset_hex: hex::encode(NATIVE),
+            amount: "10".into(),
+        }]);
+        quote.quote_id = crate::pndr_contact_runtime::digest_quote(quote).unwrap();
+
+        let mut rows = Vec::new();
+        for (current, raw, retained) in [
+            (
+                command_key(OPERATION, &command).unwrap(),
+                encode(&operation).unwrap(),
+                retained_key(&operation).unwrap(),
+            ),
+            (
+                current_key(NATIVE, &native).unwrap(),
+                encode(&command).unwrap(),
+                retained_key(&command).unwrap(),
+            ),
+        ] {
+            rows.push((retained, raw.to_vec()));
+            rows.push((current.as_bytes().to_vec(), raw.to_vec()));
+        }
+        let (directory, engine) = indexed_store::tests::workflow_audit_snapshot(
+            metadata.to_vec(),
+            wallet,
+            Sha256::digest(serde_json::to_vec(&context).unwrap()).into(),
+            rows,
+        );
+        let mut store = super::super::pndr_recovery::retained_projection_store(engine).unwrap();
+        let generation = store.generation();
+        for changes in [vec![], vec![(NATIVE, 11)], vec![([1; 32], 10)]] {
+            request.changes = changes;
+            assert!(matches!(
+                store.pndr_reserve_send(intent.clone(), &request, 32768),
+                Err(WalletError::Request)
+            ));
+            assert_eq!(store.generation(), generation);
+            assert!(store.lock_data(&intent.inputs[0]).unwrap().is_none());
+            assert!(store.intent_state(&native).unwrap().is_none());
+            assert!(store.pndr_send_request(&native).unwrap().is_none());
+            assert!(!store.pndr_workflow_proof_dispatched(&native).unwrap());
+        }
+        // The matching prepared request passes this same owning join. The
+        // encrypted fixture is a cold reader and supplies no live write lease.
+        request.changes = vec![(NATIVE, 10)];
+        store.pndr_check_admission_workflow(&request).unwrap();
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     // This is immutable Transfer preparation DATA only. No signed policy,
     // current unspent view, publication authority or consumable permit is made.
     fn contact_scope_fixture() -> (
@@ -6822,6 +6895,7 @@ pub(crate) mod tests {
                 policy_commitment_hex: "58".repeat(32),
                 bundle_generation: 1,
             }],
+            reviewed_changes: None,
             sender_bundle_id_hex: "59".repeat(32),
             sender_policy_commitment_hex: "5a".repeat(32),
             sender_bundle_generation: 1,
@@ -10565,6 +10639,7 @@ pub(crate) mod tests {
                     policy_commitment_hex: "77".repeat(32),
                     bundle_generation: 1,
                 }],
+                reviewed_changes: None,
                 sender_bundle_id_hex: "88".repeat(32),
                 sender_policy_commitment_hex: "99".repeat(32),
                 sender_bundle_generation: 1,
@@ -11003,6 +11078,7 @@ pub(crate) mod tests {
                 policy_commitment_hex: hex::encode(body.receiving_policy_commitment),
                 bundle_generation: body.receiving_bundle_generation,
             }],
+            reviewed_changes: None,
             sender_bundle_id_hex: "11".repeat(32),
             sender_policy_commitment_hex: "22".repeat(32),
             sender_bundle_generation: 1,

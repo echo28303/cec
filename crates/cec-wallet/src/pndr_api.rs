@@ -1,6 +1,7 @@
 //! Owner-private contact payment DTOs. These values carry data, never signing,
 //! finality, recipient identity, or spending authority. Only the durable actor
 //! authenticates the evidence from which a response is projected.
+use crate::{fee_estimator::AssetAmount, native_amounts::Amount};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_ACTIVITY: u16 = 32;
@@ -1521,6 +1522,7 @@ impl SupplyApproval {
                     && self.request.admission() == crate::WalletAdmissionPolicy::NoExpiration))
             && hex_id(&self.signer_hex, 64)
             && self.delivery.valid_context()
+            && self.delivery.reviewed_changes.is_none()
             && self.delivery.payments() == self.request.payments()
             && self.delivery.fee == self.request.fee()
             && self.delivery.memo.is_empty()
@@ -1599,6 +1601,10 @@ pub struct Quote {
     pub request_id: Option<String>,
     pub valid_until: u64,
     pub service_allowance: ServiceAllowance,
+    /// Exact change selected for a single-send review. An empty list records
+    /// zero change. Absence preserves the identity of historical and other quotes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_changes: Option<Vec<AssetAmount>>,
 }
 impl Quote {
     /// Select an explicit admission policy before normal Confirm approval.
@@ -1642,6 +1648,10 @@ impl Quote {
             && self.sender_bundle_generation > 0
             && self.legs.len() <= cec_nam::note::OUTPUTS
             && (self.legs.is_empty() || legs_valid(&self.payments()))
+            && self.reviewed_changes.as_deref().is_none_or(|changes| {
+                matches!(self.legs.as_slice(), [leg]
+                    if single_send_changes_valid(&leg.payment.asset_hex, self.fee, changes))
+            })
             && self.legs.iter().all(|l| {
                 hex_id(&l.bundle_id_hex, 64)
                     && hex_id(&l.policy_commitment_hex, 64)
@@ -1653,6 +1663,25 @@ impl Quote {
             && (self.request_id.is_none() || self.legs.len() == 1)
     }
 }
+
+pub(crate) fn single_send_changes_valid(
+    payment_asset_hex: &str,
+    fee: u64,
+    changes: &[AssetAmount],
+) -> bool {
+    let cec = hex::encode(cec_nam::note::NATIVE);
+    changes.len() < cec_nam::note::OUTPUTS
+        && changes
+            .windows(2)
+            .all(|pair| pair[0].asset_hex < pair[1].asset_hex)
+        && changes.iter().all(|change| {
+            (change.asset_hex == payment_asset_hex || (fee > 0 && change.asset_hex == cec))
+                && Amount::parse_canonical(&change.amount)
+                    .and_then(Amount::note)
+                    .is_ok()
+        })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceAllowance {
@@ -2425,7 +2454,8 @@ impl Response {
                         fee,
                     },
                 ) => {
-                    quote.payments() == *legs
+                    quote.reviewed_changes.is_none()
+                        && quote.payments() == *legs
                         && quote.fee == *fee
                         && &quote.memo == memo
                         && &quote.request_id == request_id
@@ -3073,6 +3103,7 @@ mod tests {
                 policy_commitment_hex: "44".repeat(32),
                 bundle_generation: 1,
             }],
+            reviewed_changes: None,
             sender_bundle_id_hex: "33".repeat(32),
             sender_policy_commitment_hex: "44".repeat(32),
             sender_bundle_generation: 1,
@@ -3695,6 +3726,7 @@ mod supply_tests {
             admission: None,
             quote_id: "11".repeat(32),
             legs: Vec::new(),
+            reviewed_changes: None,
             sender_bundle_id_hex: "22".repeat(32),
             sender_policy_commitment_hex: "33".repeat(32),
             sender_bundle_generation: 1,

@@ -117,6 +117,7 @@ mod tests {
     fn quote_identity_binds_exact_asset_amount_fee_recipient_and_context() {
         let mut quote = Quote {
             admission: None,
+            reviewed_changes: None,
             legs: vec![crate::pndr_api::QuoteLeg {
                 payment: crate::pndr_api::PaymentLeg {
                     root_hex: "11".repeat(32),
@@ -774,6 +775,7 @@ impl ContactRuntime {
         }
         let mut quote = Quote {
             admission: None,
+            reviewed_changes: None,
             quote_id: String::new(),
             legs: quoted,
             sender_bundle_id_hex: hex::encode(sender.bundle_id()),
@@ -862,6 +864,15 @@ impl ContactRuntime {
         }
         current.valid_until = quote.valid_until;
         current.admission = quote.admission;
+        if quote.reviewed_changes.is_some() {
+            if !matches!(kind, cec_nam::operation::Kind::Transfer) {
+                return Err(WalletError::Request);
+            }
+            // Current policy recomputes the delivery terms. The exact change
+            // stays bound to the approved quote and is checked against actual
+            // selection at the native reservation boundary.
+            current.reviewed_changes.clone_from(&quote.reviewed_changes);
+        }
         current.quote_id = digest_quote(&current)?;
         if &current != quote {
             return Err(WalletError::RecoveryGuarded);

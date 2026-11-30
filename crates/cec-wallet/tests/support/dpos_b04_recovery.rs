@@ -959,6 +959,7 @@ fn b04_typed_command_data_roundtrip() {
             policy_commitment_hex: "55".repeat(32),
             bundle_generation: 1,
         }],
+        reviewed_changes: None,
         sender_bundle_id_hex: "66".repeat(32),
         sender_policy_commitment_hex: "77".repeat(32),
         sender_bundle_generation: 1,

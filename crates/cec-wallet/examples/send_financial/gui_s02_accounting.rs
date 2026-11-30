@@ -599,6 +599,7 @@ fn preflight_role(
                         .to_owned(),
                     bundle_generation: enrollment["policy_generation"].as_u64().unwrap(),
                 }],
+                reviewed_changes: None,
                 sender_bundle_id_hex: hex::encode(random()),
                 sender_policy_commitment_hex: hex::encode(random()),
                 sender_bundle_generation: 1,

@@ -1956,6 +1956,7 @@ fn s01_discard_preserves_real_protected_attempted_original_and_uncertainty() {
             policy_commitment_hex: "44".repeat(32),
             bundle_generation: 1,
         }],
+        reviewed_changes: None,
         sender_bundle_id_hex: "33".repeat(32),
         sender_policy_commitment_hex: "44".repeat(32),
         sender_bundle_generation: 1,

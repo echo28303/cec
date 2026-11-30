@@ -12353,6 +12353,7 @@ mod recovered_payment_scope_tests {
     fn recovered_contact_scope_refuses_valid_request_linked_and_reserved_payments() {
         let mut quote = api::Quote {
             admission: None,
+            reviewed_changes: None,
             quote_id: hex::encode([8; 32]),
             legs: vec![api::QuoteLeg {
                 payment: api::PaymentLeg {

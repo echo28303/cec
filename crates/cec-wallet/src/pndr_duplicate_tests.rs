@@ -131,6 +131,7 @@ fn quote(body: &FixedRequestBody) -> Quote {
             policy_commitment_hex: hex::encode(body.receiving_policy_commitment),
             bundle_generation: body.receiving_bundle_generation,
         }],
+        reviewed_changes: None,
         sender_bundle_id_hex: "11".repeat(32),
         sender_policy_commitment_hex: "12".repeat(32),
         sender_bundle_generation: 1,

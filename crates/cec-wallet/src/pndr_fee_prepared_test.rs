@@ -166,6 +166,7 @@ fn prepared_conditional_terminal_retains_unknown_proof_history_and_releases_only
             admission: None,
             quote_id: "11".repeat(32),
             legs: vec![],
+            reviewed_changes: None,
             sender_bundle_id_hex: "22".repeat(32),
             sender_policy_commitment_hex: "33".repeat(32),
             sender_bundle_generation: 1,

@@ -912,6 +912,7 @@ mod tests {
                 policy_commitment_hex: String::new(),
                 bundle_generation: 1,
             }],
+            reviewed_changes: None,
             sender_bundle_id_hex: String::new(),
             sender_policy_commitment_hex: String::new(),
             sender_bundle_generation: 1,

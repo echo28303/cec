@@ -1363,6 +1363,7 @@ impl WalletV2 {
             .pndr_send_request(&operation.native_command)?
             .ok_or(WalletError::Artifact)?;
         stage(Stage::SavedPolicy, || {
+            self.store.pndr_check_admission_workflow(&saved)?;
             self.pndr_validate_saved_creation(&saved, now)
         })?;
         stage(Stage::PreparationRefresh, || self.refresh_view(view))?;
@@ -2228,6 +2229,7 @@ impl WalletV2 {
             if old != data {
                 return Err(WalletError::Request);
             }
+            self.store.pndr_check_admission_workflow(&old)?;
             return Ok(PndrBegin::Retained);
         }
         // Exact retained retries above preserve their original signed policy and

@@ -5,7 +5,7 @@ use crate::{
     fee_estimator::{AssetAmount, FeeEstimate},
     native_amounts::{Amount, Denomination},
     ordinary_balances::OrdinaryBalanceCut,
-    pndr_api::{Command, PaymentLeg, Quote, QuoteLeg, debit_totals},
+    pndr_api::{Command, PaymentLeg, Quote, QuoteLeg, debit_totals, single_send_changes_valid},
     pndr_contact_runtime::{ContactRuntime, digest_quote},
     pndr_owner_services::PndrOwnerServices,
     send_plan_policy::{
@@ -55,7 +55,10 @@ impl SendPlanRequest {
                 DeadlineChoice::ThroughHeight { height } => height.len() <= 39,
                 _ => true,
             }
-            && self.previous_quote.as_ref().is_none_or(Quote::valid)
+            && self
+                .previous_quote
+                .as_ref()
+                .is_none_or(|quote| quote.reviewed_changes.is_some() && quote.valid())
     }
 }
 
@@ -149,6 +152,10 @@ impl SendPlanData {
                 .expected_cut
                 .as_ref()
                 .is_some_and(|c| c != &self.cut)
+            || request
+                .previous_quote
+                .as_ref()
+                .is_some_and(|old| self.quote.as_ref() != Some(old))
             || self.planned_at == 0
             || self.recipient_valid_until <= self.planned_at
             || self
@@ -265,26 +272,16 @@ impl SendPlanData {
         }
         let selected = match (self.input_count, self.change_output_count) {
             (Some(inputs), Some(changes)) => {
-                let cec = hex::encode(cec_nam::note::NATIVE);
-                let pays_cec_fee = matches!(&self.fee, Availability::Available { value }
-                    if fee_atoms(&value.atoms).is_some_and(|fee| fee > 0));
+                let Availability::Available { value: fee } = &self.fee else {
+                    return false;
+                };
                 inputs > 0
                     && usize::from(inputs) <= cec_nam::note::INPUTS
-                    && 1 + usize::from(changes) <= cec_nam::note::OUTPUTS
                     && usize::from(changes) == self.changes.len()
-                    && self
-                        .changes
-                        .windows(2)
-                        .all(|pair| pair[0].asset_hex < pair[1].asset_hex)
-                    && self.changes.iter().all(|change| {
-                        (change.asset_hex == self.requested_leg.asset_hex
-                            || (change.asset_hex == cec && pays_cec_fee))
-                            && Amount::parse_canonical(&change.amount)
-                                .and_then(Amount::note)
-                                .is_ok()
+                    && fee_atoms(&fee.atoms).is_some_and(|fee| {
+                        single_send_changes_valid(&self.requested_leg.asset_hex, fee, &self.changes)
                     })
                     && amount.is_some()
-                    && matches!(self.fee, Availability::Available { .. })
                     && matches!(self.admission, Availability::Available { .. })
                     && !self.constraints.iter().any(|c| {
                         matches!(
@@ -316,6 +313,7 @@ impl SendPlanData {
                 selected
                     && self.sender_valid_until.is_some()
                     && quote.valid()
+                    && quote.reviewed_changes.as_ref() == Some(&self.changes)
                     && quote.payments() == vec![leg]
                     && quote.legs[0].bundle_id_hex == self.recipient.bundle_id_hex
                     && quote.legs[0].policy_commitment_hex == self.recipient.policy_commitment_hex
@@ -331,17 +329,12 @@ impl SendPlanData {
                     && quote.valid_until > self.planned_at
                     && Some(quote.valid_until) == self.baseline_quote_valid_until
                     && digest_quote(quote).is_ok_and(|id| id == quote.quote_id)
-                    && request
-                        .previous_quote
-                        .as_ref()
-                        .is_none_or(|old| old == quote)
             }
             (None, _, _) if selected => {
                 self.sender_valid_until.is_none()
                     && self
                         .constraints
                         .contains(&PlanningConstraint::SenderPolicyUnavailable)
-                    && request.previous_quote.is_none()
             }
             (None, _, _) => {
                 self.input_count.is_none()
@@ -685,6 +678,18 @@ pub(crate) fn plan_send_with_estimator(
             Ok(inputs) => {
                 let mut leg = request.leg.clone();
                 leg.amount = inputs.amount;
+                result.amount = Some(inputs.amount.to_string());
+                result.input_count = Some(inputs.input_count);
+                result.change_output_count =
+                    Some(u8::try_from(inputs.changes.len()).map_err(|_| WalletError::Limit)?);
+                result.changes = inputs
+                    .changes
+                    .into_iter()
+                    .map(|(asset, amount)| AssetAmount {
+                        asset_hex: hex::encode(asset),
+                        amount: amount.to_string(),
+                    })
+                    .collect();
                 if sender.is_some() {
                     let quote = if leg == request.leg && fee == 0 {
                         baseline.clone().ok_or(WalletError::Artifact)?
@@ -700,16 +705,14 @@ pub(crate) fn plan_send_with_estimator(
                         )?
                     };
                     let mut quote = bind_quote(quote, &descriptor, admission)?;
+                    quote.reviewed_changes = Some(result.changes.clone());
                     if let Some(previous) = &request.previous_quote {
                         if previous.valid_until > quote.valid_until {
                             return Err(WalletError::RecoveryGuarded);
                         }
                         quote.valid_until = previous.valid_until;
-                        quote.quote_id = digest_quote(&quote)?;
-                        if &quote != previous {
-                            return Err(WalletError::RecoveryGuarded);
-                        }
                     }
+                    quote.quote_id = digest_quote(&quote)?;
                     result.baseline_quote_valid_until = Some(quote.valid_until);
                     result.plan_valid_until = result.plan_valid_until.min(quote.valid_until);
                     result.quote = Some(quote);
@@ -729,18 +732,6 @@ pub(crate) fn plan_send_with_estimator(
                         })
                         .collect();
                 }
-                result.amount = Some(inputs.amount.to_string());
-                result.input_count = Some(inputs.input_count);
-                result.change_output_count =
-                    Some(u8::try_from(inputs.changes.len()).map_err(|_| WalletError::Limit)?);
-                result.changes = inputs
-                    .changes
-                    .into_iter()
-                    .map(|(asset, amount)| AssetAmount {
-                        asset_hex: hex::encode(asset),
-                        amount: amount.to_string(),
-                    })
-                    .collect();
             }
             Err(crate::send_input_plan::InputPlanFailure::InsufficientCecFeeInputs) => result
                 .constraints
@@ -769,6 +760,13 @@ pub(crate) fn plan_send_with_estimator(
     }
     check_deadline(deadline)?;
     result.check_fee_freshness()?;
+    if request
+        .previous_quote
+        .as_ref()
+        .is_some_and(|old| result.quote.as_ref() != Some(old))
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
     if !result.valid_for(request) {
         return Err(WalletError::Artifact);
     }

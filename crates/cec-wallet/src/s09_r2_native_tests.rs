@@ -257,6 +257,7 @@ fn quote(
             policy_commitment_hex: hex::encode(body.receiving_policy_commitment),
             bundle_generation: body.receiving_bundle_generation,
         }],
+        reviewed_changes: None,
         sender_bundle_id_hex: hex::encode(sender.bundle_id()),
         sender_policy_commitment_hex: hex::encode(sender.policy_commitment()),
         sender_bundle_generation: sender.generation(),

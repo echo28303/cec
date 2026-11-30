@@ -287,6 +287,7 @@ fn quote() -> api::Quote {
             policy_commitment_hex: hex::encode([9; 32]),
             bundle_generation: 1,
         }],
+        reviewed_changes: None,
         sender_bundle_id_hex: hex::encode([10; 32]),
         sender_policy_commitment_hex: hex::encode([11; 32]),
         sender_bundle_generation: 1,

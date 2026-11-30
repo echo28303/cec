@@ -796,6 +796,7 @@ mod tests {
                 policy_commitment_hex: "15".repeat(32),
                 bundle_generation: 1,
             }],
+            reviewed_changes: None,
             sender_bundle_id_hex: "16".repeat(32),
             sender_policy_commitment_hex: "17".repeat(32),
             sender_bundle_generation: 1,

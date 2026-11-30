@@ -561,6 +561,7 @@ fn confirm_request(store: &mut WalletStore, r: &pndr_send_store::SendRequestData
             policy_commitment_hex: hex::encode(recipient.policy_commitment()),
             bundle_generation: recipient.generation(),
         }],
+        reviewed_changes: None,
         sender_bundle_id_hex: hex::encode(sender.bundle_id()),
         sender_policy_commitment_hex: hex::encode(sender.policy_commitment()),
         sender_bundle_generation: sender.generation(),

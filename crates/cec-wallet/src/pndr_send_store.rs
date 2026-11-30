@@ -314,22 +314,38 @@ impl WalletStore {
             return Err(WalletError::RecoveryGuarded);
         }
         if let Some(operation) = operation {
+            let quote = operation.delivery();
             // Normal Transfer has an independent native IPC local_command.
             // The retained owner reverse mapping joins the full native ID;
             // these two local command identifiers need not be equal.
             if operation.native_command != request.command
-                || operation.delivery().admission != request.admission
+                || quote.admission != request.admission
                 || operation.contribution() != request.contribution.as_ref()
             {
                 return Err(WalletError::History);
             }
             // Supported historical approvals retain their existing checks;
-            // explicit policy also requires the canonical consent commitment.
-            if request.admission.is_some()
-                && crate::pndr_contact_runtime::digest_quote(operation.delivery())?
-                    != operation.delivery().quote_id
+            // new exact terms require the canonical consent commitment.
+            if (request.admission.is_some() || quote.reviewed_changes.is_some())
+                && crate::pndr_contact_runtime::digest_quote(quote)? != quote.quote_id
             {
                 return Err(WalletError::History);
+            }
+            if let Some(reviewed) = &quote.reviewed_changes {
+                operation.payment_quote()?;
+                // Selection emits positive change in asset order. Compare the
+                // actual prepared outputs before reserving or using this request.
+                if reviewed.len() != request.changes.len()
+                    || reviewed
+                        .iter()
+                        .zip(&request.changes)
+                        .any(|(change, (asset, amount))| {
+                            change.asset_hex != hex::encode(asset)
+                                || change.amount != amount.to_string()
+                        })
+                {
+                    return Err(WalletError::Request);
+                }
             }
         }
         Ok(())

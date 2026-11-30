@@ -2952,6 +2952,7 @@ mod late_read_tests {
                         bundle_generation: 1,
                     })
                     .collect(),
+                reviewed_changes: None,
                 sender_bundle_id_hex: "44".repeat(32),
                 sender_policy_commitment_hex: "aa".repeat(32),
                 sender_bundle_generation: 1,
