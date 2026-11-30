@@ -16,6 +16,15 @@ use std::{
     time::Instant,
 };
 
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "native_chain_trust_tests.rs"]
+mod presentation_tests;
+
 #[derive(Debug, thiserror::Error)]
 pub enum NativeTrustError {
     #[error("B06_NATIVE_SESSION_REQUIRED")]
