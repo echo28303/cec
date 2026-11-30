@@ -308,7 +308,11 @@ def seal_s19(args):
     if args.observe_first:
         need((args.peer_build / "send_financial").is_file()
              and (args.peer_build / "send_financial.d").is_file(), "S19_NEW_FROZEN_SETUP_ARTIFACT")
-        setup_source = {name: source[name] for name in ("head", "tree")}
+        head, tree = (args.peer_build / "source.txt").read_text().splitlines()
+        need(re.fullmatch("[0-9a-f]{40}", head) and re.fullmatch("[0-9a-f]{40}", tree)
+             and git("merge-base", head, "HEAD") == head and git("rev-parse", head + "^{tree}") == tree,
+             "S19_EXACT_OBSERVE_FIRST_COMPILER_SOURCE")
+        setup_source = {"head": head, "tree": tree}
     else:
         for file, expected in S19_SETUP_PINS.items():
             need(digest(args.peer_build / file) == expected, f"S19_EXACT_SETUP_BUILD {file}")
@@ -321,11 +325,15 @@ def seal_s19(args):
         import mmap
         with executable.open("rb") as binary:
             with mmap.mmap(binary.fileno(), 0, access=mmap.ACCESS_READ) as data:
-                need(data.find(b"gui-s19-fund-installed") >= 0, "S19_PASSIVE_PAYER_PHASE_IN_EXECUTABLE")
+                # Optimized string matching can use immediate comparisons.
+                # This phase's emitted diagnostic is an actual byte string.
+                need(data.find(b"S19_PAYER_PHASE phase=") >= 0, "S19_PASSIVE_PAYER_PHASE_IN_EXECUTABLE")
         need(int(setup["artifact"]["profile"]["opt_level"]) > 0
              and setup["inputs"].get("crates/cec-wallet/examples/send_financial/gui_s18_installed.rs")
              == digest(SOURCE / "crates/cec-wallet/examples/send_financial/gui_s18_installed.rs"),
              "S19_CURRENT_OPTIMIZED_SETUP_COMPILER_INPUT")
+        for path, expected in setup["inputs"].items():
+            need(git_file_digest(setup_source["head"], path) == expected, f"S19_EXACT_SETUP_SOURCE_BYTES {path}")
     else:
         need(setup["binary_sha256"] == S19_SETUP_PINS["send_financial"] and len(setup["inputs"]) == 626,
              "S19_FROZEN_SETUP_ARTIFACT")
@@ -1482,7 +1490,10 @@ def select_build(selection, expected, *, retained=False):
         need(setup["sha256_hex"] == qualification["setup_role"]["binary_sha256"]
              and str(local.verify(setup["sha256_hex"])) == setup["path"], "S19_EXACT_SETUP_EXECUTABLE_PIN")
         if qualification["schema"] == S19_OBSERVE_FIRST:
-            need(qualification["setup_source"] == {name: selected["source"][name] for name in ("head", "tree")},
+            head, tree = (qualification["setup_source"][name] for name in ("head", "tree"))
+            inputs = qualification["setup_role"]["inputs"]
+            need(git("merge-base", head, "HEAD") == head and git("rev-parse", head + "^{tree}") == tree
+                 and not git("diff", "--name-only", head, "HEAD", "--", *sorted(inputs)),
                  "S19_EXACT_OBSERVE_FIRST_SOURCE")
         else:
             need(setup["sha256_hex"] == S19_SETUP_PINS["send_financial"], "S19_EXACT_RETAINED_SETUP_PIN")
