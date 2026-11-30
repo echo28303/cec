@@ -44,6 +44,8 @@ INITIAL_DISCOVERY_TAG = b"CEC-GUI-S18-INITIAL-RECEIVER-DISCOVERY\x01"
 INITIAL_INSTALLATION_SCHEMA = "cec-isolated-linux-managed-installation-v2"
 INITIAL_RECEIVER_ONLY_SOURCE = "6a7c7f52bfdce442999429be433cf5d40cfeab68"
 S19_SELECTION = "cec-wallet-gui-s19-fresh-v2-fixture-v1"
+S19_OBSERVE_FIRST = "cec-wallet-gui-s19-fresh-v2-fixture-v2"
+S19_SELECTIONS = (S19_SELECTION, S19_OBSERVE_FIRST)
 S19_BACKING = re.compile(r"gui-s19-r1-[0-9]{2}")
 S19_BASE_SELECTION = "0b66c8314d44b4f12f734da0683d6c776ca05e80a6b1a5d19aa1a527a93d29d7"
 S19_BASE_BUILD = "3f46b58575b40261abdb32e00ec80934c9ad239129b8bf0a5619c9fa44ac0695"
@@ -301,20 +303,39 @@ def seal_s19(args):
                  "experiments/pndr-private/Cargo.lock"), "S19_INHERITED_WORKERS_COMPATIBLE")
     for role, path in (("driver", "scripts/cec-lab"), ("artifact_helper", "scripts/cec_artifacts.py")):
         need(digest(SOURCE / path) == build["roles"][role]["sha256"], f"S19_EXACT_EXECUTION_DRIVER {role}")
-    for file, expected in S19_SETUP_PINS.items():
-        need(digest(args.peer_build / file) == expected, f"S19_EXACT_SETUP_BUILD {file}")
-    local_store = Store(SOURCE / ".local/s19-role-store")
-    setup = build_roles(local_store, args.peer_build / "compiler.jsonl", args.peer_build,
-                        {"send_financial": "setup"}, fixture=True, historic_source=S19_SETUP_HEAD)["setup"]
-    need(setup["binary_sha256"] == S19_SETUP_PINS["send_financial"] and len(setup["inputs"]) == 626,
-         "S19_FROZEN_SETUP_ARTIFACT")
     source = {"head": git("rev-parse", "HEAD"), "tree": git("rev-parse", "HEAD^{tree}"), "dirty_tree": []}
+    local_store = Store(SOURCE / ".local/s19-role-store")
+    if args.observe_first:
+        need((args.peer_build / "send_financial").is_file()
+             and (args.peer_build / "send_financial.d").is_file(), "S19_NEW_FROZEN_SETUP_ARTIFACT")
+        setup_source = {name: source[name] for name in ("head", "tree")}
+    else:
+        for file, expected in S19_SETUP_PINS.items():
+            need(digest(args.peer_build / file) == expected, f"S19_EXACT_SETUP_BUILD {file}")
+        setup_source = {"head": S19_SETUP_HEAD, "tree": S19_SETUP_TREE}
+    setup = build_roles(local_store, args.peer_build / "compiler.jsonl", args.peer_build,
+                        {"send_financial": "setup"}, fixture=True,
+                        historic_source=None if args.observe_first else S19_SETUP_HEAD)["setup"]
+    executable = local_store.object(setup["binary_sha256"])
+    if args.observe_first:
+        import mmap
+        with executable.open("rb") as binary:
+            with mmap.mmap(binary.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                need(data.find(b"gui-s19-fund-installed") >= 0, "S19_PASSIVE_PAYER_PHASE_IN_EXECUTABLE")
+        need(int(setup["artifact"]["profile"]["opt_level"]) > 0
+             and setup["inputs"].get("crates/cec-wallet/examples/send_financial/gui_s18_installed.rs")
+             == digest(SOURCE / "crates/cec-wallet/examples/send_financial/gui_s18_installed.rs"),
+             "S19_CURRENT_OPTIMIZED_SETUP_COMPILER_INPUT")
+    else:
+        need(setup["binary_sha256"] == S19_SETUP_PINS["send_financial"] and len(setup["inputs"]) == 626,
+             "S19_FROZEN_SETUP_ARTIFACT")
     selected = {**retained, "source": source, "script_sha256": digest(Path(__file__)),
-                "executable": file_pin(local_store.object(setup["binary_sha256"])),
-                "qualification": {"schema": S19_SELECTION, "role_catalog": S19_BASE_BUILD,
+                "executable": file_pin(executable),
+                "qualification": {"schema": S19_OBSERVE_FIRST if args.observe_first else S19_SELECTION,
+                                  "role_catalog": S19_BASE_BUILD,
                                   "historical_selection_sha256": S19_BASE_SELECTION,
                                   "catalog_source": retained["source"],
-                                  "setup_source": {"head": S19_SETUP_HEAD, "tree": S19_SETUP_TREE},
+                                  "setup_source": setup_source,
                                   "setup_store": str(local_store.root), "setup_role": setup}}
     output.parent.mkdir(mode=0o700, exist_ok=True)
     write_json(output, selected)
@@ -975,7 +996,8 @@ def run_inside(selection, expected, retained=None, continuation=None):
         "online_logical_cpus": len(envelope["root_cpus"]),
     })
     selected = read_json(selection)
-    fresh_s19 = selected.get("qualification", {}).get("schema") == S19_SELECTION
+    qualification = selected.get("qualification", {}).get("schema")
+    fresh_s19 = qualification in S19_SELECTIONS
     need(not fresh_s19 or retained is None, "S19_FRESH_INSTALLATION_ONLY")
     lab = s13.load("gui_s18_inner_lab", SOURCE / "scripts/cec-lab")
     ctl = s07.load_controller()
@@ -1162,7 +1184,8 @@ def run_inside(selection, expected, retained=None, continuation=None):
                     header_pin(history, key, installation, term_pin)
 
         def peer_job(name, *arguments, custody="peer", output=ROOT):
-            return isolated_child([peer, selection, "--phase", f"gui-s18-{name}", *arguments],
+            series = "s19" if qualification == S19_OBSERVE_FIRST and name == "fund-installed" else "s18"
+            return isolated_child([peer, selection, "--phase", f"gui-{series}-{name}", *arguments],
                                   f"peer-{name}", custody=custody, record=output)
 
         if retained is None:
@@ -1448,7 +1471,7 @@ def select_build(selection, expected, *, retained=False):
     _, build = store.select(selected["artifact_build"])
     qualification = selected.get("qualification")
     if qualification:
-        need(not retained and qualification["schema"] == S19_SELECTION
+        need(not retained and qualification["schema"] in S19_SELECTIONS
              and selected["artifact_build"] == qualification["role_catalog"] == S19_BASE_BUILD
              and qualification["historical_selection_sha256"] == S19_BASE_SELECTION
              and build["provenance"]["source"] == qualification["catalog_source"]
@@ -1456,8 +1479,13 @@ def select_build(selection, expected, *, retained=False):
              "S19_EXACT_FRESH_ROLE_SELECTION")
         setup = selected["executable"]
         local = Store(qualification["setup_store"], create=False)
-        need(setup["sha256_hex"] == qualification["setup_role"]["binary_sha256"] == S19_SETUP_PINS["send_financial"]
+        need(setup["sha256_hex"] == qualification["setup_role"]["binary_sha256"]
              and str(local.verify(setup["sha256_hex"])) == setup["path"], "S19_EXACT_SETUP_EXECUTABLE_PIN")
+        if qualification["schema"] == S19_OBSERVE_FIRST:
+            need(qualification["setup_source"] == {name: selected["source"][name] for name in ("head", "tree")},
+                 "S19_EXACT_OBSERVE_FIRST_SOURCE")
+        else:
+            need(setup["sha256_hex"] == S19_SETUP_PINS["send_financial"], "S19_EXACT_RETAINED_SETUP_PIN")
     else:
         need(build["provenance"]["source"] == selected["source"], "S18_BUILD_SOURCE")
         setup = selected["executable"]
@@ -1478,7 +1506,7 @@ def launch(args):
     selection = args.selection.resolve(strict=True)
     selected, build, artifact_source = select_build(selection, args.sha256)
     root = args.backing
-    fresh_s19 = selected.get("qualification", {}).get("schema") == S19_SELECTION
+    fresh_s19 = selected.get("qualification", {}).get("schema") in S19_SELECTIONS
     backing_name = S19_BACKING if fresh_s19 else re.compile(r"gui-s18-r1-[a-z0-9-]+")
     need(root.is_absolute() and str(root) == str(root.resolve()) and root.parent == SOURCE / ".local"
          and backing_name.fullmatch(root.name) and not os.path.lexists(root),
@@ -2787,6 +2815,7 @@ def main():
     s19_seal = commands.add_parser("seal-s19")
     for flag in ("retained-selection", "peer-build", "output"):
         s19_seal.add_argument("--" + flag, type=Path, required=True)
+    s19_seal.add_argument("--observe-first", action="store_true")
     for name in ("launch", "inside"):
         group = commands.add_parser(name)
         group.add_argument("selection", type=Path)

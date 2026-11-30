@@ -36,7 +36,10 @@ pub(super) fn run(
             protect_peer(env, workers, authorization);
         }
         [flag, name] if flag == "--phase" && name == "gui-s18-fund-installed" => {
-            fund_installed(env, workers, authorization);
+            fund_installed(env, workers, authorization, false);
+        }
+        [flag, name] if flag == "--phase" && name == "gui-s19-fund-installed" => {
+            fund_installed(env, workers, authorization, true);
         }
         [flag, name, candidate, inclusion] if flag == "--phase" && name == "gui-s18-intake" => {
             intake(env, workers, candidate, inclusion.parse().unwrap());
@@ -417,7 +420,12 @@ fn connect(
     )
 }
 
-fn fund_installed(env: &SetupEnvironment<'_>, workers: &Workers, _authorization: &Value) {
+fn fund_installed(
+    env: &SetupEnvironment<'_>,
+    workers: &Workers,
+    authorization: &Value,
+    observe_before_sync: bool,
+) {
     let mut owner = open_retained_owner(env);
     let admission = fs::read(root().join("w/q/setup-admission")).unwrap();
     assert_eq!(admission.len(), 160);
@@ -560,6 +568,47 @@ fn fund_installed(env: &SetupEnvironment<'_>, workers: &Workers, _authorization:
         ResponseStatus::Accepted | ResponseStatus::Unknown
     ));
     save("peer-incoming-receipt.json", &receipt);
+    if observe_before_sync {
+        // The receipt acknowledges the retained intent. Keep the same owner
+        // and let proof application, protection and release run without Sync
+        // advancing the protected history while they are in flight.
+        let mut last_phase = None;
+        wait("S19 exact payer original release or terminal observation", || {
+            let read = owner.network.check_original_status(
+                &owner.wallet,
+                &owner.session,
+                &owner.account,
+                &client,
+                &original,
+            );
+            let phase = match &read {
+                Ok(view) if view.status == NativeOutgoingStatus::Confirmed => "confirmed",
+                Ok(view) if view.status == NativeOutgoingStatus::Refused => "refused",
+                Ok(view) if view.status == NativeOutgoingStatus::RetiredUncollected => "retired",
+                Ok(view) if view.submitted => "released",
+                Ok(view) if view.initial_protection == InitialProtection::Established => {
+                    "protected"
+                }
+                Ok(view) if view.candidate_prepared => "candidate_prepared",
+                Ok(view) if view.proof_dispatched => "proof_dispatched",
+                Ok(view) if view.approval_retained => "intent_retained",
+                _ => "observation_unavailable",
+            };
+            if last_phase != Some(phase) {
+                eprintln!("S19_PAYER_PHASE phase={phase}");
+                last_phase = Some(phase);
+            }
+            let view = read.ok()?;
+            assert!(
+                !matches!(
+                    view.status,
+                    NativeOutgoingStatus::Refused | NativeOutgoingStatus::RetiredUncollected
+                ),
+                "S19 original reached a terminal result without release"
+            );
+            (view.submitted || view.status == NativeOutgoingStatus::Confirmed).then_some(())
+        });
+    }
     let observation = wait("same admitted peer original signed confirmation", || {
         sync(&owner, &client, env);
         let view = owner
@@ -587,7 +636,7 @@ fn fund_installed(env: &SetupEnvironment<'_>, workers: &Workers, _authorization:
     let peer = load::<Value>("peer-receiving.json");
     assert_eq!(
         peer["destination"],
-        authorization_owner("p", _authorization)
+        authorization_owner("p", authorization)
     );
     save(
         "exchange/funded.json",
