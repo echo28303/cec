@@ -21,6 +21,31 @@ fn checked_public(path: &Path, expected: Id) -> Vec<u8> {
     bytes
 }
 
+fn load_public_genesis(
+    root: &Path,
+    engine: Id,
+    configuration: Id,
+    permit: Id,
+    observer: Id,
+) -> Arc<ApplicationGenesis> {
+    let helper = root.join("cec-engine-observer");
+    checked_public(&helper, observer);
+    let permit = checked_public(&root.join("pndr-local-authorization.json"), permit);
+    let profile = NamProfileFiles::load(&root.join("profile")).unwrap();
+    Arc::new(
+        ApplicationGenesis::load_dpos_s06_local(
+            &helper,
+            &root.join("engine-genesis.json"),
+            engine,
+            configuration,
+            profile.artifacts(),
+            profile.trust(),
+            &permit,
+        )
+        .unwrap(),
+    )
+}
+
 #[test]
 #[ignore = "requires an independently selected local public history, pin and component clock"]
 fn presentation_balance_rejects_different_signed_public_cut() {
@@ -32,20 +57,12 @@ fn presentation_balance_rejects_different_signed_public_cut() {
         serde_json::from_slice(&fs::read(root.join("selection.json")).unwrap()).unwrap();
     let helper = root.join("cec-engine-observer");
     let engine = root.join("engine-genesis.json");
-    checked_public(&helper, selected.observer);
-    let permit = checked_public(&root.join("pndr-local-authorization.json"), selected.permit);
-    let profile = NamProfileFiles::load(&root.join("profile")).unwrap();
-    let genesis = Arc::new(
-        ApplicationGenesis::load_dpos_s06_local(
-            &helper,
-            &engine,
-            selected.engine,
-            selected.configuration,
-            profile.artifacts(),
-            profile.trust(),
-            &permit,
-        )
-        .unwrap(),
+    let genesis = load_public_genesis(
+        &root,
+        selected.engine,
+        selected.configuration,
+        selected.permit,
+        selected.observer,
     );
     let input = NativeTrustInput::new(
         selected.pin,
@@ -125,4 +142,105 @@ fn presentation_balance_rejects_different_signed_public_cut() {
         chain.check_presentation_balance_cut(&older_input, nam_context, &older),
         Err(NativeTrustError::Snapshot)
     ));
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FundingAncestorSelection {
+    engine: Id,
+    configuration: Id,
+    permit: Id,
+    observer: Id,
+    initial_pin: Id,
+    current_pin: Id,
+    original_ancestor: Id,
+    funding_ancestor: Id,
+    initial_anchor_time: ConsensusTime,
+    current_anchor_time: ConsensusTime,
+}
+
+#[test]
+#[ignore = "requires independently selected S20 signed H10/H36 ancestry and H11/H44 pins"]
+fn funding_ancestor_rejects_substituted_signed_history_hash_without_guard_change() {
+    let root = PathBuf::from(std::env::var_os("CEC_S20_FUNDING_ANCESTOR_CASE").unwrap());
+    assert!(root.is_absolute() && root == root.canonicalize().unwrap());
+    let selected: FundingAncestorSelection =
+        serde_json::from_slice(&fs::read(root.join("selection.json")).unwrap()).unwrap();
+    let genesis = load_public_genesis(
+        &root,
+        selected.engine,
+        selected.configuration,
+        selected.permit,
+        selected.observer,
+    );
+    let guard = root.join("funding-ancestor-guard");
+    let input = |pin, height, mode| {
+        NativeTrustInput::new(
+            pin,
+            "independently selected stopped S20 public history".into(),
+            root.join(format!("independent-pin-{height}.json")),
+            root.join("cec-engine-observer"),
+            root.join("engine-genesis.json"),
+            root.join("history"),
+            guard.clone(),
+            mode,
+        )
+        .unwrap()
+        .with_required_ancestor(10, selected.original_ancestor)
+    };
+    // Test-only clocks follow the signed anchors by one second. The assertions
+    // below bind both selected times to the native verifier's actual results.
+    let bootstrap = |input: NativeTrustInput, signed_time: ConsensusTime| {
+        let evaluated_at = ConsensusTime {
+            seconds: signed_time.seconds.checked_add(1).unwrap(),
+            ..signed_time
+        };
+        test_bootstrap_clock(evaluated_at, || {
+            NativeChainTrust::bootstrap(
+                genesis.clone(),
+                &input,
+                Instant::now() + Duration::from_secs(90),
+            )
+        })
+    };
+    let assert_cut = |chain: &NativeChainTrust, height, anchor_time| {
+        let observed = serde_json::to_value(chain.observe().unwrap()).unwrap();
+        assert_eq!(observed["anchor_height"].as_u64(), Some(height));
+        assert_eq!(observed["state_height"].as_u64(), Some(height - 1));
+        assert_eq!(
+            observed["anchor_time"],
+            serde_json::to_value(anchor_time).unwrap()
+        );
+    };
+    let initial = bootstrap(
+        input(selected.initial_pin, 11, GuardMode::Create),
+        selected.initial_anchor_time,
+    )
+    .unwrap();
+    assert_cut(&initial, 11, selected.initial_anchor_time);
+    drop(initial); // Release the scratch writer before either cold reopen.
+    let selected_guard = guard.join("selected");
+    let before = fs::read(&selected_guard).unwrap();
+    assert!(!guard.join("stage").exists());
+
+    let reopen = |funding_hash| {
+        bootstrap(
+            input(selected.current_pin, 44, GuardMode::Open)
+                .with_additional_required_ancestor(36, funding_hash),
+            selected.current_anchor_time,
+        )
+    };
+    let mut wrong = selected.funding_ancestor;
+    wrong[0] ^= 1;
+    assert!(matches!(
+        reopen(wrong),
+        Err(NativeTrustError::Verification(ClientTrustError::Pin))
+    ));
+    assert_eq!(fs::read(&selected_guard).unwrap(), before);
+    assert!(!guard.join("stage").exists());
+
+    let current = reopen(selected.funding_ancestor).unwrap();
+    assert_cut(&current, 44, selected.current_anchor_time);
+    assert_ne!(fs::read(&selected_guard).unwrap(), before);
+    assert!(!guard.join("stage").exists());
 }
