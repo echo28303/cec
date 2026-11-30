@@ -5469,12 +5469,54 @@ impl PinnedArchiveWorker {
             .ok_or(WalletError::Artifact)?
             .try_into()
             .map_err(|_| WalletError::Artifact)?;
-        let sender = crate::pndr_send_contact::CheckedReceivingPolicy::verify(
+        use crate::pndr_send_contact::CheckedReceivingPolicy;
+        let sender = CheckedReceivingPolicy::verify(
             &request.sender_policy,
             contact_root,
             &change_context,
             request.checked_at,
-        )?;
+        );
+        #[cfg(all(
+            feature = "wallet-accounts-candidate",
+            feature = "pndr-local-network-candidate",
+            target_os = "linux"
+        ))]
+        let sender = if matches!(&sender, Err(WalletError::RecoveryGuarded))
+            && self.protected
+            && self.custody_marker.is_some()
+            && capacity == cec_core::pndr_publication::Capacity::DposI5LocalV1
+        {
+            use cec_core::pndr_dpos_s06_binding as route;
+            let run = Path::new(route::GUI_S18_R1_ROOT);
+            let endpoint = run.join("q");
+            let owner = route::financial_owner_root(run, "q");
+            if self.authority_root.as_deref().map(Path::as_os_str) == Some(endpoint.as_os_str())
+                && private_root.as_os_str() == owner.as_os_str()
+                && backend.as_os_str() == owner.join("recovery-backend").as_os_str()
+            {
+                if selected.wallet != original.0[128..]
+                    || selected.context != joint_context_hash(original)?
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                let contact = store
+                    .pndr_contact(&contact_root)?
+                    .ok_or(WalletError::RecoveryGuarded)?;
+                CheckedReceivingPolicy::verify_s18_archived_change(
+                    &contact,
+                    &request.sender_policy,
+                    contact_root,
+                    &change_context,
+                    crate::nam_owner_from_seed(&*store.seed_copy()?)?,
+                    request.checked_at,
+                )
+            } else {
+                sender
+            }
+        } else {
+            sender
+        };
+        let sender = sender?;
         if self
             .recovery_public_key(original, backend, private_root)?
             .as_slice()

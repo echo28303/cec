@@ -105,6 +105,48 @@ impl CheckedReceivingPolicy {
             false,
         )
     }
+
+    /// Read the installed owner's exact retained change successor at the time
+    /// recorded by the existing send. This does not refresh contact authority.
+    #[cfg(all(
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate",
+        target_os = "linux"
+    ))]
+    pub(crate) fn verify_s18_archived_change(
+        retained: &ContactData,
+        signed: &[u8],
+        root: Id,
+        context: &Context,
+        owner: Id,
+        checked_at: u64,
+    ) -> Result<Self> {
+        if context.role() != 2
+            || retained.root != root
+            || retained.context != base_context(context)
+            || retained.conflict.is_some()
+            || retained.highwater < checked_at
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let [original, successor] = retained.history.as_slice() else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        if successor.as_slice() != signed {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let original = Self::verify_archival_original(original, root, context)?;
+        let successor = Self::verify_inner(signed, root, context, checked_at, false, true)?;
+        let expected =
+            original.s18_successor_body(successor.issued_at(), successor.valid_until())?;
+        if original.destination() != owner
+            || signed.get(..BUNDLE_BODY_LEN) != Some(expected.as_slice())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(successor)
+    }
+
     pub(crate) fn verify_inner(
         signed_s08_bundle: &[u8],
         independent_contact_root: Id,
@@ -319,6 +361,127 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 #[path = "pndr_send_contact_tests.rs"]
 mod tests;
+
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+#[test]
+fn s18_archived_change_requires_exact_authenticated_two_record_history() {
+    use crate::{
+        pndr_owner_setup::receiving_bundle, pndr_send_protection::EnrolledContactReferences,
+        wallet_store::pndr_recovery::Original,
+    };
+    use cec_crypto::pndr_contacts::ContactIssuer;
+
+    let issuer = ContactIssuer::generate().unwrap();
+    let root = issuer.public_key().contact_exchange_bytes();
+    let context =
+        Context::new([1; 32], [2; 32], [3; 32], [4; 32], Purpose::Delivery, 2, 1).unwrap();
+    let mut enrollment = [9; 160];
+    enrollment[..128].copy_from_slice(&base_context(&context));
+    let seed = [7; 32];
+    let owner = crate::nam_owner_from_seed(&seed).unwrap();
+    let original = receiving_bundle(
+        &Original(enrollment),
+        &seed,
+        &issuer,
+        2,
+        &[5; 1216],
+        &[6; 1216],
+        [7; 32],
+        EnrolledContactReferences {
+            directory: [8; 32],
+            arrangement: [9; 32],
+            policy: [10; 32],
+        },
+        100,
+        200,
+    )
+    .unwrap();
+    let prior =
+        CheckedReceivingPolicy::verify_archival_original(&original, root, &context).unwrap();
+    let sign = |mut body: Vec<u8>| {
+        let signature = issuer.sign_bundle(&body).unwrap();
+        body.extend(signature);
+        body
+    };
+    let body = prior.s18_successor_body(200, 300).unwrap();
+    let signed = sign(body.clone());
+    let retained = ContactData {
+        root,
+        context: base_context(&context),
+        history: vec![original.clone(), signed.clone()],
+        // Reading the archive may occur after the selected policy expires.
+        highwater: 350,
+        conflict: None,
+    };
+    let verify = |data: &ContactData, bytes: &[u8], checked_at| {
+        CheckedReceivingPolicy::verify_s18_archived_change(
+            data, bytes, root, &context, owner, checked_at,
+        )
+    };
+    audit_contact_data(&retained).unwrap();
+    for time in [200, 250, 299] {
+        let checked = verify(&retained, &signed, time).unwrap();
+        assert_eq!(checked.generation(), 2);
+        assert_eq!(checked.recovery_key(), prior.recovery_key());
+        assert!(checked.valid_at(retained.highwater).is_err());
+    }
+    assert!(matches!(
+        CheckedReceivingPolicy::verify(&signed, root, &context, 250),
+        Err(WalletError::RecoveryGuarded)
+    ));
+    assert!(verify(&retained, &signed, 199).is_err());
+    assert!(verify(&retained, &signed, 300).is_err());
+    assert!(verify(&retained, &original, 250).is_err());
+
+    let alternate = sign(prior.s18_successor_body(200, 301).unwrap());
+    let mut wrong = retained.clone();
+    wrong.conflict = Some(vec![original.clone(), alternate.clone()]);
+    audit_contact_data(&wrong).unwrap();
+    assert!(verify(&wrong, &signed, 250).is_err());
+    assert!(verify(&retained, &alternate, 250).is_err());
+
+    let mut wrong = retained.clone();
+    wrong.history.remove(0);
+    assert!(verify(&wrong, &signed, 250).is_err());
+    let mut wrong = retained.clone();
+    wrong.history[0][BUNDLE_BODY_LEN] ^= 1;
+    assert!(verify(&wrong, &signed, 250).is_err());
+
+    let mut body = body;
+    body[BUNDLE_BODY_LEN - 2] ^= 1; // A changed recovery locator under the same issuer.
+    let changed = sign(body);
+    let mut wrong = retained.clone();
+    wrong.history[1] = changed.clone();
+    audit_contact_data(&wrong).unwrap();
+    assert!(verify(&wrong, &changed, 250).is_err());
+    assert!(
+        CheckedReceivingPolicy::verify_s18_archived_change(
+            &retained, &signed, root, &context, [22; 32], 250,
+        )
+        .is_err()
+    );
+    let receiving_context =
+        Context::new([1; 32], [2; 32], [3; 32], [4; 32], Purpose::Delivery, 1, 1).unwrap();
+    assert!(
+        CheckedReceivingPolicy::verify_s18_archived_change(
+            &retained,
+            &signed,
+            root,
+            &receiving_context,
+            owner,
+            250,
+        )
+        .is_err()
+    );
+    let mut wrong = retained;
+    wrong.context[0] ^= 1;
+    assert!(verify(&wrong, &signed, 250).is_err());
+}
 
 use crate::pndr_seal::{PinnedSealWorker, exchange_bounded};
 use crate::wallet_store::pndr_contact_store::{ContactData, MAX_CONTACT_RECORDS};
