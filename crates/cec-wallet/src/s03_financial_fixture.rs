@@ -300,6 +300,8 @@ pub struct S03GuardedOriginalDisposition {
     pub retained: Option<S03GuardedNativeDisposition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub installed_preproof: Option<GuiS18GuardedPreproof>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_owner_reserved_inputs: Option<usize>,
 }
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct GuiS18GuardedPreproof {
@@ -1174,6 +1176,8 @@ impl NativeWallet {
             .joint_head()?
             .replay_height()
             .map_err(crate::indexed_store::joint_error)?;
+        let installed_locks = installed_q.then(|| store.inspection_locks()).transpose()?;
+        let installed_owner_reserved_inputs = installed_locks.as_ref().map(Vec::len);
         let operation = checked("operation", store.pndr_workflow_operation(&original))?;
         let Some(operation) = operation else {
             self.selected(session)?;
@@ -1182,6 +1186,7 @@ impl NativeWallet {
                 workflow_present: false,
                 retained: None,
                 installed_preproof: None,
+                installed_owner_reserved_inputs,
             });
         };
         checked("operation identity", require(operation.command == original))?;
@@ -1214,7 +1219,7 @@ impl NativeWallet {
             Some(outbox) => store.receipt(&outbox.tx)?.is_some(),
             None => false,
         };
-        let installed_preproof = if installed_q
+        let installed_preproof = if let Some(locks) = installed_locks
             && matches!(intent, S03GuardedIntentState::Prepared)
             && !proof_dispatched
             && outbox.is_none()
@@ -1227,8 +1232,7 @@ impl NativeWallet {
                     ),
             )?;
             let prepared = store.intent_data(&native)?;
-            let locked: Vec<_> = store
-                .inspection_locks()?
+            let locked: Vec<_> = locks
                 .into_iter()
                 .filter_map(|(nullifier, lock)| (lock.original == native).then_some(nullifier))
                 .collect();
@@ -1263,6 +1267,7 @@ impl NativeWallet {
                 receipt_present,
             }),
             installed_preproof,
+            installed_owner_reserved_inputs,
         })
     }
 

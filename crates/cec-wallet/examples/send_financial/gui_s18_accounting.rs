@@ -277,6 +277,32 @@ pub(super) fn installed_retained_attempt(
         }
         Err(error) => (None, Some(error.to_string())),
     };
+    let original_bytes: [u8; 16] = hex::decode(original).unwrap().try_into().unwrap();
+    let (guarded_disposition, guarded_read_error) =
+        match created.wallet.fixture_guarded_original_disposition(
+            &created.session,
+            Fixture::GuiS18,
+            Role::Recipient,
+            original_bytes,
+        ) {
+            Ok(disposition) => {
+                let preproof = disposition.installed_preproof.map(|exact| {
+                    assert_eq!(hex::encode(exact.request_sha256), request_sha256);
+                    exact.reserved_inputs
+                });
+                (
+                    Some(json!({
+                        "retained_public_height": disposition.retained_public_height,
+                        "workflow_present": disposition.workflow_present,
+                        "native_disposition": disposition.retained,
+                        "exact_preproof_reserved_inputs": preproof,
+                        "owner_reserved_inputs": disposition.installed_owner_reserved_inputs,
+                    })),
+                    None,
+                )
+            }
+            Err(error) => (None, Some(error.to_string())),
+        };
     assert_eq!(client.financial_dispatch_counts(), (0, 0));
     assert!(created.wallet.runtime_is_finished());
     drop(route);
@@ -291,6 +317,7 @@ pub(super) fn installed_retained_attempt(
             "reviewed_change_matches": true,
             "attempt": attempt, "attempt_read_error": attempt_read_error,
             "transport": transport, "receipt_read_error": receipt_read_error,
+            "guarded_disposition": guarded_disposition, "guarded_read_error": guarded_read_error,
             "auditor_financial_dispatch_counts": [0, 0], "auditor_proof_jobs": 0,
         }),
     )
