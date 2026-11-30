@@ -25,6 +25,8 @@ from urllib.error import HTTPError
 from cec_artifacts import Store, need, read_json, write_json
 
 sys.dont_write_bytecode = True
+import wallet_gui_s20 as s20
+
 SOURCE = Path(__file__).resolve().parents[1]
 CEC = Path("/media/echo/WD4TB1/privacy_coin/cec")
 ROOT = CEC / ".local/gui-s18/r1"
@@ -790,7 +792,7 @@ def provider_plan(archive):
             + b"".join(blob(ROOT / "w" / role / name) for role in ROLES for name in STAGING))
 
 
-def isolated_child(argv, name, *, custody=None, record=ROOT):
+def isolated_child(argv, name, *, custody=None, record=ROOT, renewal_approval=None):
     # A wallet/peer actor has access only to its own protected owner. The
     # controller alone has the installer key and the outer private run.
     command = ["/usr/bin/bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--bind", str(ROOT), str(ROOT),
@@ -806,6 +808,10 @@ def isolated_child(argv, name, *, custody=None, record=ROOT):
         if custody == "peer-intake":
             route_cipher = str(ROOT / "w/q/receive-key.cipher")
             command += ["--ro-bind", route_cipher, route_cipher]
+    if renewal_approval is not None:
+        need(custody == "peer-renewal" and renewal_approval == ROOT / s20.RENEWAL / "peer-renewal-approved.json"
+             and renewal_approval.is_file(), "S20_EXACT_PEER_APPROVAL_MOUNT")
+        command += ["--ro-bind", str(renewal_approval), str(renewal_approval)]
     if custody == "installed":
         for role in ("p", "r"):
             command += ["--ro-bind", str(ROOT / f"public-view/w/{role}"), str(ROOT / f"w/{role}")]
@@ -1005,8 +1011,9 @@ def run_inside(selection, expected, retained=None, continuation=None):
     })
     selected = read_json(selection)
     qualification = selected.get("qualification", {}).get("schema")
+    fresh_s20 = qualification == s20.SELECTION
     fresh_s19 = qualification in S19_SELECTIONS
-    need(not fresh_s19 or retained is None, "S19_FRESH_INSTALLATION_ONLY")
+    need(not (fresh_s19 or fresh_s20) or retained is None, "GUI_FRESH_INSTALLATION_ONLY")
     lab = s13.load("gui_s18_inner_lab", SOURCE / "scripts/cec-lab")
     ctl = s07.load_controller()
     ctl.ROOT, ctl.NATIVE, ctl.HISTORY, ctl.RECORD, ctl.PRIOR_REPLAY = ROOT, NATIVE, HISTORY, record, None
@@ -1191,10 +1198,10 @@ def run_inside(selection, expected, retained=None, continuation=None):
                 if not paid or term_pin is not None and (not paid_restart or approval_ready):
                     header_pin(history, key, installation, term_pin)
 
-        def peer_job(name, *arguments, custody="peer", output=ROOT):
-            series = "s19" if qualification == S19_OBSERVE_FIRST and name == "fund-installed" else "s18"
+        def peer_job(name, *arguments, custody="peer", output=ROOT, renewal_approval=None):
+            series = "s19" if qualification in (S19_OBSERVE_FIRST, s20.SELECTION) and name == "fund-installed" else "s18"
             return isolated_child([peer, selection, "--phase", f"gui-{series}-{name}", *arguments],
-                                  f"peer-{name}", custody=custody, record=output)
+                                  f"peer-{name}", custody=custody, record=output, renewal_approval=renewal_approval)
 
         if retained is None:
             active = peer_job("stage")
@@ -1250,6 +1257,9 @@ def run_inside(selection, expected, retained=None, continuation=None):
             "installed_admission_sha256": digest(admitted),
             "continuation_sha256": digest(record / "selection.json"),
         })
+        if fresh_s20:
+            return s20.run_journey(sys.modules[__name__], selected, expected, ctl, lab, runner, history,
+                                   handover, provider, peer, peer_job, installation, key, setup, tick)
         if settled_observation:
             request = record / "peer-intake-request.json"
             log = record / "peer-intake.log"
@@ -1441,13 +1451,16 @@ def run_inside(selection, expected, retained=None, continuation=None):
                     try:
                         counters = history.monetary_counts()
                     except (OSError, lab.LabError) as error:
-                        if settlement_pause is None:
+                        if fresh_s20 and (record / s20.NATIVE_STOPPED).is_file():
+                            pass  # S20 records its counters immediately before the guarded stop.
+                        elif settlement_pause is None:
                             raise
-                        write_json(record / "monetary-counters-after-unavailable.json", {
-                            "result": "UNAVAILABLE_AFTER_MAINTAINED_NATIVE_PAUSE", "kind": type(error).__name__,
-                            "retained_before_pause_sha256": settlement_pause["monetary_counters_sha256"],
-                            "signed_audit_sha256": settlement_pause["signed_audit_sha256"],
-                        })
+                        else:
+                            write_json(record / "monetary-counters-after-unavailable.json", {
+                                "result": "UNAVAILABLE_AFTER_MAINTAINED_NATIVE_PAUSE", "kind": type(error).__name__,
+                                "retained_before_pause_sha256": settlement_pause["monetary_counters_sha256"],
+                                "signed_audit_sha256": settlement_pause["signed_audit_sha256"],
+                            })
                     else:
                         ctl.save(lab, record / "monetary-counters-after.json", counters)
             finally:
@@ -1478,7 +1491,10 @@ def select_build(selection, expected, *, retained=False):
     store = Store(selected["artifact_export"], create=False)
     _, build = store.select(selected["artifact_build"])
     qualification = selected.get("qualification")
-    if qualification:
+    if qualification and qualification["schema"] == s20.SELECTION:
+        need(not retained, "S20_OWN_PHASE_CONTROL_ONLY")
+        s20.check_selection(sys.modules[__name__], selected, build)
+    elif qualification:
         need(not retained and qualification["schema"] in S19_SELECTIONS
              and selected["artifact_build"] == qualification["role_catalog"] == S19_BASE_BUILD
              and qualification["historical_selection_sha256"] == S19_BASE_SELECTION
@@ -1517,12 +1533,16 @@ def launch(args):
     selection = args.selection.resolve(strict=True)
     selected, build, artifact_source = select_build(selection, args.sha256)
     root = args.backing
-    fresh_s19 = selected.get("qualification", {}).get("schema") in S19_SELECTIONS
-    backing_name = S19_BACKING if fresh_s19 else re.compile(r"gui-s18-r1-[a-z0-9-]+")
+    qualification = selected.get("qualification", {})
+    fresh_s19 = qualification.get("schema") in S19_SELECTIONS
+    fresh_s20 = qualification.get("schema") == s20.SELECTION
+    backing_name = s20.BACKING if fresh_s20 else S19_BACKING if fresh_s19 else re.compile(r"gui-s18-r1-[a-z0-9-]+")
     need(root.is_absolute() and str(root) == str(root.resolve()) and root.parent == SOURCE / ".local"
          and backing_name.fullmatch(root.name) and not os.path.lexists(root),
          "S18_FRESH_DISK_BACKING")
-    virgin_v2 = fresh_s19 or root.name in ("gui-s18-r1-05", "gui-s18-r1-06")
+    if fresh_s20:
+        need(root == Path(qualification["backing"]), "S20_EXACT_SEALED_BACKING")
+    virgin_v2 = fresh_s19 or fresh_s20 or root.name in ("gui-s18-r1-05", "gui-s18-r1-06")
     need(virgin_v2 == (selected.get("installation_schema") == INITIAL_INSTALLATION_SCHEMA),
          "S18_NEW_V2_INSTALLATION_HAS_DISTINCT_VIRGIN_CUSTODY")
     # tmpfs is required only for protected service inputs and original wallet.
@@ -2509,6 +2529,9 @@ def launch_namespace(root, main, memory, selected, expected, *, record=None):
     if "initial_receiver_worker" in selected:
         worker = selected["initial_receiver_worker"]["path"]
         cmd += ["--ro-bind", worker, worker]
+    if selected.get("qualification", {}).get("schema") == s20.SELECTION:
+        helper = selected["qualification"]["native_helper"]["path"]
+        cmd += ["--ro-bind", helper, helper]
     if record is not None and record.name in CONTINUATIONS[2:]:
         selection = read_json(record / "selection.json")
         peer = selection["peer_executable"]["path"]
@@ -2560,7 +2583,7 @@ def launch_namespace(root, main, memory, selected, expected, *, record=None):
                 process.wait()
 
 
-def plans(args):
+def plans(args, *, output=None):
     root = args.backing
     maps = read_json(root / "backing.json")
     main, memory = Path(maps["main"]), Path(maps["memory"])
@@ -2717,7 +2740,7 @@ def plans(args):
             forbidden["warm_staging"] = {"path": str(memory / "w/q"), "target": str(ROOT / "w/q")}
             need(args.warm is not None, "S18_EXACT_WARM_EVIDENCE_EXCLUSION")
             forbidden["warm_evidence"] = str(args.warm.resolve(strict=True))
-        spec = (continuation if args.retained else root) / f"launch-{lane}.json"
+        spec = output or (continuation if args.retained else root) / f"launch-{lane}.json"
         write_json(spec, {
             "schema": "peerlync-s13-desktop-launch-v1", "lane": lane, "mounts": plan,
             "forbidden": forbidden, "relay": "installation", "namespace": namespace,
@@ -2791,6 +2814,7 @@ def exchange(args):
     inbox = args.backing / "main/exchange"
     lane = args.evidence
     need(inbox.is_dir() and lane.is_dir(), "S18_EXISTING_HANDOFF_DIRECTORIES")
+    need(not s20.BACKING.fullmatch(args.backing.name), "S20_USE_SELECTED_PHASE_EXCHANGE")
     fresh_s19 = S19_BACKING.fullmatch(args.backing.name)
     pairs = [(lane, inbox, "receiving-share.bin", 32768)]
     if not fresh_s19:
@@ -2900,11 +2924,14 @@ def main():
     handoff.add_argument("evidence", type=Path)
     stop = commands.add_parser("stop")
     stop.add_argument("backing", type=Path)
+    s20.add_commands(commands)
     args = parser.parse_args()
     if args.action == "inside":
         return run_inside(args.selection, args.sha256, args.retained, args.continuation)
     if args.action == "stop":
         return publish(args.backing / "main/exchange/stop", b"join\n")
+    if args.action in s20.COMMANDS:
+        return s20.COMMANDS[args.action](sys.modules[__name__], args)
     return {"seal": seal, "seal-s19": seal_s19, "launch": launch, "plans": plans,
             "exchange": exchange, "resume": resume, "resume-paid": resume_paid,
             "restart-paid": restart_paid, "start-paid-native": start_paid_native,
