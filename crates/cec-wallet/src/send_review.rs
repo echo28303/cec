@@ -107,6 +107,7 @@ pub struct FinancialReviewView {
     pub debits: Vec<ReviewAmount>,
     pub cec_fee: ReviewAmount,
     pub total_cec_funding: ReviewAmount,
+    pub changes: Vec<ReviewAmount>,
     pub maximum: bool,
     pub fee_choice: FeeChoice,
     pub deadline_choice: DeadlineChoice,
@@ -189,6 +190,22 @@ impl FinancialReviewView {
         } else {
             u128::from(quote.fee)
         };
+        let changes = plan
+            .changes
+            .iter()
+            .map(|change| {
+                let precision = if change.asset_hex == cec {
+                    0
+                } else {
+                    plan.precision
+                };
+                let atoms = Amount::parse_canonical(&change.amount)
+                    .map_err(|_| WalletError::Artifact)?
+                    .atomic()
+                    .0;
+                ReviewAmount::new(change.asset_hex.clone(), atoms, precision)
+            })
+            .collect::<Result<_>>()?;
         let (admission_basis, warnings) = review_admission(quote);
         let unavailable_facts = unavailable_facts(plan.estimate.as_ref());
         Ok(Self {
@@ -210,6 +227,7 @@ impl FinancialReviewView {
             debits,
             cec_fee: ReviewAmount::new(cec.clone(), u128::from(quote.fee), 0)?,
             total_cec_funding: ReviewAmount::new(cec, cec_funding, 0)?,
+            changes,
             maximum: plan.maximum,
             fee_choice: plan.fee_choice.clone(),
             deadline_choice: plan.deadline_choice.clone(),
@@ -285,6 +303,9 @@ impl FinancialReviewView {
         }
         render_amount(&mut text, "Exact CEC fee", &self.cec_fee);
         render_amount(&mut text, "Total CEC funding", &self.total_cec_funding);
+        for change in &self.changes {
+            render_amount(&mut text, "Change amount", change);
+        }
         line!("Fixed Max selected", self.maximum);
         render_choices(&mut text, &self.fee_choice, &self.deadline_choice);
         line!("Network admission basis", self.admission_basis);
@@ -884,6 +905,10 @@ mod tests {
             cec_fee_advice: None,
             input_count: Some(2),
             change_output_count: Some(1),
+            changes: vec![crate::fee_estimator::AssetAmount {
+                asset_hex: hex::encode(asset),
+                amount: "2345".into(),
+            }],
             constraints: vec![PlanningConstraint::RequiresCurrentSpendingReview],
         }
     }
@@ -904,6 +929,7 @@ mod tests {
         let view = review(&plan).unwrap();
         assert_eq!(view.payment.decimal, "1.23456");
         assert_eq!(view.total_cec_funding.atoms, "7");
+        assert_eq!(view.changes[0].decimal, "0.02345");
         assert_eq!(view.debits.len(), 2);
         let text = view.render_text();
         for id in [15, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 17, 18] {
@@ -927,6 +953,7 @@ mod tests {
         let json = serde_json::to_value(&view).unwrap();
         assert_eq!(json["payment"]["atoms"], "123456");
         assert_eq!(json["cec_fee"]["atoms"], "7");
+        assert_eq!(json["changes"][0]["atoms"], "2345");
         assert!(!json.to_string().contains("private_note"));
         assert!(!json.to_string().contains("hide_amounts"));
     }
@@ -944,6 +971,15 @@ mod tests {
         assert!(review(&changed).is_err());
         changed = original.clone();
         changed.cut.profile[0] ^= 1;
+        assert!(review(&changed).is_err());
+        changed = original.clone();
+        changed.changes[0].amount = "2346".into();
+        assert!(changed.valid());
+        assert!(!original.same_fixed_plan(&changed));
+        changed.changes[0].amount = "0".into();
+        assert!(review(&changed).is_err());
+        changed = original.clone();
+        changed.changes[0].asset_hex = hex::encode([9; 32]);
         assert!(review(&changed).is_err());
         changed = original;
         changed.precision = 1;

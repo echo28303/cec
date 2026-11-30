@@ -116,6 +116,9 @@ pub struct SendPlanData {
     pub cec_fee_advice: Option<crate::holding_advice::CecFeeAdvice>,
     pub input_count: Option<u8>,
     pub change_output_count: Option<u8>,
+    /// Exact amounts returned by the owning selector at this cut.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<AssetAmount>,
     pub constraints: Vec<PlanningConstraint>,
 }
 impl SendPlanData {
@@ -262,9 +265,24 @@ impl SendPlanData {
         }
         let selected = match (self.input_count, self.change_output_count) {
             (Some(inputs), Some(changes)) => {
+                let cec = hex::encode(cec_nam::note::NATIVE);
+                let pays_cec_fee = matches!(&self.fee, Availability::Available { value }
+                    if fee_atoms(&value.atoms).is_some_and(|fee| fee > 0));
                 inputs > 0
                     && usize::from(inputs) <= cec_nam::note::INPUTS
                     && 1 + usize::from(changes) <= cec_nam::note::OUTPUTS
+                    && usize::from(changes) == self.changes.len()
+                    && self
+                        .changes
+                        .windows(2)
+                        .all(|pair| pair[0].asset_hex < pair[1].asset_hex)
+                    && self.changes.iter().all(|change| {
+                        (change.asset_hex == self.requested_leg.asset_hex
+                            || (change.asset_hex == cec && pays_cec_fee))
+                            && Amount::parse_canonical(&change.amount)
+                                .and_then(Amount::note)
+                                .is_ok()
+                    })
                     && amount.is_some()
                     && matches!(self.fee, Availability::Available { .. })
                     && matches!(self.admission, Availability::Available { .. })
@@ -277,7 +295,7 @@ impl SendPlanData {
                         )
                     })
             }
-            (None, None) => false,
+            (None, None) if self.changes.is_empty() => false,
             _ => return false,
         };
         if self.input_count.is_some() && !selected {
@@ -619,6 +637,7 @@ pub(crate) fn plan_send_with_estimator(
         cec_fee_advice: None,
         input_count: None,
         change_output_count: None,
+        changes: Vec::new(),
         constraints: vec![PlanningConstraint::RequiresCurrentSpendingReview],
     };
     if matches!(result.fee, Availability::Unavailable { .. }) {
@@ -712,7 +731,16 @@ pub(crate) fn plan_send_with_estimator(
                 }
                 result.amount = Some(inputs.amount.to_string());
                 result.input_count = Some(inputs.input_count);
-                result.change_output_count = Some(inputs.change_output_count);
+                result.change_output_count =
+                    Some(u8::try_from(inputs.changes.len()).map_err(|_| WalletError::Limit)?);
+                result.changes = inputs
+                    .changes
+                    .into_iter()
+                    .map(|(asset, amount)| AssetAmount {
+                        asset_hex: hex::encode(asset),
+                        amount: amount.to_string(),
+                    })
+                    .collect();
             }
             Err(crate::send_input_plan::InputPlanFailure::InsufficientCecFeeInputs) => result
                 .constraints
@@ -839,6 +867,7 @@ mod tests {
             cec_fee_advice: None,
             input_count: None,
             change_output_count: None,
+            changes: Vec::new(),
             constraints: vec![
                 PlanningConstraint::RequiresCurrentSpendingReview,
                 PlanningConstraint::AdmissionUnavailable,

@@ -20,7 +20,7 @@ pub(crate) struct SendInputPlan {
     pub fee: u64,
     pub maximum: bool,
     pub input_count: u8,
-    pub change_output_count: u8,
+    pub changes: Vec<(Id, u64)>,
     pub admission_deadlines_enabled: bool,
     pub transfer_admission_supported: bool,
 }
@@ -190,7 +190,7 @@ impl WalletV2 {
                 fee,
                 maximum,
                 input_count: u8::try_from(selected.len()).map_err(|_| WalletError::Limit)?,
-                change_output_count: u8::try_from(changes.len()).map_err(|_| WalletError::Limit)?,
+                changes,
                 admission_deadlines_enabled: view
                     .network_descriptor()
                     .admission_deadlines_enabled(),

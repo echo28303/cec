@@ -424,6 +424,17 @@ impl InstalledSetup {
         self.managed.is_some()
     }
 
+    /// Whether the authenticated installation's initial payment term elapsed.
+    /// This local status neither authenticates a renewal nor opens a service.
+    pub fn initial_managed_term_expired(&self) -> bool {
+        self.managed.as_ref().is_some_and(|live| {
+            matches!(
+                managed_deadline(live.funded_until, self.clock_seconds),
+                Err(WalletError::RecoveryGuarded)
+            )
+        })
+    }
+
     fn owner_index(&self) -> usize {
         usize::from(self.supports_managed())
     }
