@@ -1200,8 +1200,9 @@ def run_inside(selection, expected, retained=None, continuation=None):
                         "transaction_id": onward["candidate"], "height": onward["height"],
                         "successor_height": onward["signed_successor_height"], "audit_sha256": digest(audit),
                     })
+                    reduced_intake = paid or initial_paid or selected.get("installation_schema") == INITIAL_INSTALLATION_SCHEMA
                     active = peer_job("intake", onward["candidate"], onward["height"],
-                                      custody="peer-intake" if paid or initial_paid else "peer")
+                                      custody="peer-intake" if reduced_intake else "peer")
                     phase = "intake"
             if not active:
                 if paid and not paid_restart and renewal_request.exists() and not os.path.lexists(renewal_log):
