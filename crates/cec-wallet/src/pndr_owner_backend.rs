@@ -3601,6 +3601,14 @@ impl PndrOwnerBackend {
         }
         Ok(())
     }
+
+    fn check_reviewed_change_quote(&self, quote: &api::Quote) -> Result<()> {
+        if quote.reviewed_changes.is_some() && !self.services.reviewed_change() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+
     fn check_s02_contribution_authority(&mut self) -> Result<()> {
         if !self.contribution_custody || self.authority.is_none() {
             return Err(WalletError::RecoveryGuarded);
@@ -5152,6 +5160,7 @@ impl PndrOwnerBackend {
                     Command::Reserve { command_id, quote } => {
                         let id = local(&command_id)?;
                         self.check_payment_lane(id)?;
+                        self.check_reviewed_change_quote(&quote)?;
                         let (operation, _) = self.contact.confirm_payment(
                             &mut self.wallet,
                             &self.view,
@@ -5171,6 +5180,7 @@ impl PndrOwnerBackend {
                     Command::Confirm { command_id, quote } => {
                         let id = local(&command_id)?;
                         confirm_stage("payment_lane", self.check_payment_lane(id))?;
+                        confirm_stage("reviewed_change", self.check_reviewed_change_quote(&quote))?;
                         let (operation, _) = confirm_stage(
                             "workflow",
                             self.contact.confirm(

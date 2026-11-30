@@ -112,6 +112,7 @@ impl Selection {
             live_history: run.join("history"),
             funded_until,
             require_initial_receiver_discovery: schema == MANAGED_INITIAL_RECEIVER_SCHEMA,
+            require_reviewed_change: self.initial_action_seconds == Some(S20_INITIAL_ACTION_SECONDS),
         }))
     }
 }
@@ -120,6 +121,7 @@ struct ManagedSelection {
     live_history: PathBuf,
     funded_until: u64,
     require_initial_receiver_discovery: bool,
+    require_reviewed_change: bool,
 }
 
 #[derive(Deserialize)]

@@ -21,6 +21,8 @@ use std::{
 
 const INPUT: &[u8] = b"PNDR-NATIVE-ARCHIVE-VERIFY-v1\n";
 const OUTPUT: &[u8] = b"PNDR-NATIVE-ARCHIVE-VERIFIED-v1\n";
+pub const REVIEWED_CHANGE_PROBE_MODE: &str = "--supports-reviewed-change";
+pub const REVIEWED_CHANGE_PROBE_REPLY: &[u8] = b"PNDR-NATIVE-ARCHIVE-REVIEWED-CHANGE-v1\n";
 const MAX_ARCHIVE: usize = 64 * 1024 * 1024;
 const NOFOLLOW: i32 = 0x20000;
 const STANDARD_SCRATCH: &str = "21474836480"; // 20 GiB
@@ -39,6 +41,7 @@ pub struct Verifier {
     deadline_limit: Option<Instant>,
     scratch_size: &'static str,
     supplemental: Option<Box<Verifier>>,
+    runtime_files: BTreeMap<PathBuf, Arc<File>>,
     public_files: BTreeMap<PathBuf, Arc<File>>,
     #[cfg(test)]
     framing_fixture: bool,
@@ -105,6 +108,7 @@ impl Verifier {
             deadline_limit: None,
             scratch_size: STANDARD_SCRATCH,
             supplemental: None,
+            runtime_files: public_files.clone(),
             public_files,
             #[cfg(test)]
             framing_fixture: !elf,
@@ -228,6 +232,9 @@ impl Verifier {
         Ok(command)
     }
     fn sandbox_base(&self) -> Result<Command> {
+        self.sandbox_base_with_files(&self.public_files)
+    }
+    fn sandbox_base_with_files(&self, files: &BTreeMap<PathBuf, Arc<File>>) -> Result<Command> {
         let mut command = Command::new("/usr/bin/bwrap");
         // After the 17,933,074,432-byte maintenance floor, each pending
         // reservation can add 3,040,149,504 bytes of completion allowance.
@@ -255,8 +262,8 @@ impl Verifier {
             "--chdir",
             "/work",
         ]);
-        let mut inherited = Vec::with_capacity(self.public_files.len() + 1);
-        for (target, file) in &self.public_files {
+        let mut inherited = Vec::with_capacity(files.len() + 1);
+        for (target, file) in files {
             command
                 .arg("--ro-bind-fd")
                 .arg(file.as_raw_fd().to_string())
@@ -270,6 +277,55 @@ impl Verifier {
         inherited.push(self.executable.as_raw_fd());
         inherit_selected_fds(&mut command, inherited);
         command.args(["--setenv", "RAYON_NUM_THREADS", "4"]);
+        Ok(command)
+    }
+    /// Check the exact pinned auditor's retained workflow parser before
+    /// selecting a quote with reviewed change. This grants no archive authority.
+    pub fn supports_reviewed_change(&self, deadline: Instant) -> bool {
+        let now = Instant::now();
+        let Some(selected_deadline) = now.checked_add(Duration::from_secs(self.seconds)) else {
+            return false;
+        };
+        let deadline = self
+            .deadline_limit
+            .into_iter()
+            .chain(crate::pndr_transport::current_request_deadline())
+            .fold(deadline.min(selected_deadline), Instant::min);
+        if now >= deadline || self.check_reader_selection().is_err() {
+            return false;
+        }
+        let Ok(command) = self.reviewed_change_probe_command() else {
+            return false;
+        };
+        let Ok((actual, _)) = self.run_private(
+            command,
+            PrivateBytes(Vec::new()),
+            REVIEWED_CHANGE_PROBE_REPLY.len(),
+            None,
+            deadline,
+        ) else {
+            return false;
+        };
+        actual.as_slice() == REVIEWED_CHANGE_PROBE_REPLY
+            && self
+                .supplemental
+                .as_ref()
+                .is_none_or(|extra| extra.supports_reviewed_change(deadline))
+            && final_reader_check(deadline, || self.check_reader_selection()).is_ok()
+    }
+    fn reviewed_change_probe_command(&self) -> Result<Command> {
+        #[cfg(test)]
+        if self.framing_fixture {
+            let mut command = Command::new(format!(
+                "/proc/{}/fd/{}",
+                std::process::id(),
+                self.executable.as_raw_fd()
+            ));
+            command.arg(REVIEWED_CHANGE_PROBE_MODE);
+            return Ok(command);
+        }
+        let mut command = self.sandbox_base_with_files(&self.runtime_files)?;
+        command.args(["--", "/archive-verifier", REVIEWED_CHANGE_PROBE_MODE]);
         Ok(command)
     }
     /// Bound a specifically selected execution by its original absolute action
@@ -1256,6 +1312,40 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    #[test]
+    fn reviewed_change_probe_requires_exact_success_and_current_reader() {
+        let mut extended = REVIEWED_CHANGE_PROBE_REPLY.to_vec();
+        extended.push(b'!');
+        for (reply, code, accepted) in [
+            (REVIEWED_CHANGE_PROBE_REPLY, 0, true),
+            (REVIEWED_CHANGE_PROBE_REPLY, 3, false),
+            (extended.as_slice(), 0, false),
+            (b"legacy".as_slice(), 0, false),
+        ] {
+            let root = Scratch::new();
+            let path = root.0.join("probe-helper");
+            let script = format!(
+                "#!/usr/bin/python3\nimport sys\nassert sys.argv[1:] == [{REVIEWED_CHANGE_PROBE_MODE:?}]\nassert not sys.stdin.buffer.read()\nsys.stdout.buffer.write(bytes.fromhex('{}'))\nsys.exit({code})\n",
+                hex::encode(reply)
+            );
+            fs::write(&path, script.as_bytes()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).unwrap();
+            let verifier = Verifier::pin(&path, digest(script.as_bytes()), &root.0, 5).unwrap();
+            assert!(!verifier.supports_reviewed_change(Instant::now()));
+            assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+            let check = || Instant::now() + Duration::from_secs(5);
+            assert_eq!(verifier.supports_reviewed_change(check()), accepted);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(b"# changed bytes\n")
+                .unwrap();
+            assert!(!verifier.supports_reviewed_change(check()));
+            assert_eq!(fs::read_dir(&root.0).unwrap().count(), 2);
         }
     }
     fn verify(verifier: &Verifier) -> Result<ProtectedArchive> {

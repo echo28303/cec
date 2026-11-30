@@ -58,7 +58,7 @@ impl SendPlanRequest {
             && self
                 .previous_quote
                 .as_ref()
-                .is_none_or(|quote| quote.reviewed_changes.is_some() && quote.valid())
+                .is_none_or(Quote::valid)
     }
 }
 
@@ -313,7 +313,10 @@ impl SendPlanData {
                 selected
                     && self.sender_valid_until.is_some()
                     && quote.valid()
-                    && quote.reviewed_changes.as_ref() == Some(&self.changes)
+                    && quote
+                        .reviewed_changes
+                        .as_ref()
+                        .is_none_or(|changes| changes == &self.changes)
                     && quote.payments() == vec![leg]
                     && quote.legs[0].bundle_id_hex == self.recipient.bundle_id_hex
                     && quote.legs[0].policy_commitment_hex == self.recipient.policy_commitment_hex
@@ -429,6 +432,7 @@ pub(crate) fn plan_send(
         request,
         now,
         deadline,
+        services.reviewed_change(),
         Some(&mut estimator),
     )?;
     let current = services.trusted_now()?;
@@ -449,6 +453,7 @@ pub(crate) fn plan_send_with_estimator(
     request: &SendPlanRequest,
     now: u64,
     deadline: Option<Instant>,
+    reviewed_change: bool,
     mut estimator: Option<
         &mut dyn FnMut(&mut VerifiedIncremental, &[PaymentLeg]) -> Result<FeeEstimate>,
     >,
@@ -538,6 +543,9 @@ pub(crate) fn plan_send_with_estimator(
         None
     };
     if let Some(previous) = &request.previous_quote {
+        if previous.reviewed_changes.is_some() != reviewed_change {
+            return Err(WalletError::RecoveryGuarded);
+        }
         if now >= previous.valid_until {
             return Err(WalletError::ContactExpired);
         }
@@ -705,7 +713,9 @@ pub(crate) fn plan_send_with_estimator(
                         )?
                     };
                     let mut quote = bind_quote(quote, &descriptor, admission)?;
-                    quote.reviewed_changes = Some(result.changes.clone());
+                    if reviewed_change {
+                        quote.reviewed_changes = Some(result.changes.clone());
+                    }
                     if let Some(previous) = &request.previous_quote {
                         if previous.valid_until > quote.valid_until {
                             return Err(WalletError::RecoveryGuarded);

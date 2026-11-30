@@ -51,6 +51,7 @@ impl RecipientTrust {
             request,
             time,
             None,
+            false,
             None,
         )?;
         if plan.wallet_id != self.custody.wallet_id

@@ -84,8 +84,8 @@ pub enum SendDisposition {
 }
 
 /// Bounded native-to-renderer DATA. The constructor is crate-private and this
-/// type cannot be deserialized or supplied as consent. Full values are always
-/// available, including when ordinary wallet displays use Hide Amounts.
+/// type cannot be deserialized or supplied as consent. The quote's bound values
+/// remain visible when ordinary wallet displays use Hide Amounts.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct FinancialReviewView {
     pub source_account_hex: String,
@@ -107,7 +107,9 @@ pub struct FinancialReviewView {
     pub debits: Vec<ReviewAmount>,
     pub cec_fee: ReviewAmount,
     pub total_cec_funding: ReviewAmount,
-    pub changes: Vec<ReviewAmount>,
+    /// Exact change when the native quote binds it. An empty list binds no change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Vec<ReviewAmount>>,
     pub maximum: bool,
     pub fee_choice: FeeChoice,
     pub deadline_choice: DeadlineChoice,
@@ -159,8 +161,8 @@ impl FinancialReviewView {
         {
             return Err(WalletError::Request);
         }
-        // SendPlanData::valid matches the projected change to the quote and
-        // checks its hash, terms, context, resource and expiry consistency.
+        // SendPlanData::valid checks the prospective change and its agreement
+        // with the quote when bound, along with the quote's other fixed terms.
         let quote = plan.quote.as_ref().ok_or(WalletError::Request)?;
         if quote.request_id.is_some() != plan.request_valid_until.is_some() {
             return Err(WalletError::Request);
@@ -193,21 +195,24 @@ impl FinancialReviewView {
         let changes = quote
             .reviewed_changes
             .as_ref()
-            .ok_or(WalletError::Request)?
-            .iter()
-            .map(|change| {
-                let precision = if change.asset_hex == cec {
-                    0
-                } else {
-                    plan.precision
-                };
-                let atoms = Amount::parse_canonical(&change.amount)
-                    .map_err(|_| WalletError::Artifact)?
-                    .atomic()
-                    .0;
-                ReviewAmount::new(change.asset_hex.clone(), atoms, precision)
+            .map(|changes| {
+                changes
+                    .iter()
+                    .map(|change| {
+                        let precision = if change.asset_hex == cec {
+                            0
+                        } else {
+                            plan.precision
+                        };
+                        let atoms = Amount::parse_canonical(&change.amount)
+                            .map_err(|_| WalletError::Artifact)?
+                            .atomic()
+                            .0;
+                        ReviewAmount::new(change.asset_hex.clone(), atoms, precision)
+                    })
+                    .collect::<Result<Vec<_>>>()
             })
-            .collect::<Result<_>>()?;
+            .transpose()?;
         let (admission_basis, warnings) = review_admission(quote);
         let unavailable_facts = unavailable_facts(plan.estimate.as_ref());
         Ok(Self {
@@ -305,8 +310,14 @@ impl FinancialReviewView {
         }
         render_amount(&mut text, "Exact CEC fee", &self.cec_fee);
         render_amount(&mut text, "Total CEC funding", &self.total_cec_funding);
-        for change in &self.changes {
-            render_amount(&mut text, "Change amount", change);
+        match self.changes.as_deref() {
+            Some([]) => line!("Change amount", "None"),
+            Some(changes) => {
+                for change in changes {
+                    render_amount(&mut text, "Change amount", change);
+                }
+            }
+            None => {}
         }
         line!("Fixed Max selected", self.maximum);
         render_choices(&mut text, &self.fee_choice, &self.deadline_choice);
@@ -317,7 +328,12 @@ impl FinancialReviewView {
             self.resource_upper_bound,
         );
         line!("Selected inputs", self.input_count);
-        line!("Change outputs", self.change_output_count);
+        let change_count_label = if self.changes.is_some() {
+            "Change outputs"
+        } else {
+            "Estimated change outputs"
+        };
+        line!(change_count_label, self.change_output_count);
         line!("Receiving/service clock at planning", self.planned_at);
         line!(
             "Recipient policy expires (service clock)",
@@ -935,7 +951,7 @@ mod tests {
         let view = review(&plan).unwrap();
         assert_eq!(view.payment.decimal, "1.23456");
         assert_eq!(view.total_cec_funding.atoms, "7");
-        assert_eq!(view.changes[0].decimal, "0.02345");
+        assert_eq!(view.changes.as_ref().unwrap()[0].decimal, "0.02345");
         assert_eq!(view.debits.len(), 2);
         let text = view.render_text();
         for id in [15, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 17, 18] {
@@ -1020,7 +1036,52 @@ mod tests {
         let old = request.previous_quote.as_mut().unwrap();
         old.reviewed_changes = None;
         old.quote_id = crate::pndr_contact_runtime::digest_quote(old).unwrap();
-        assert!(!request.valid());
+        assert!(request.valid());
+        assert!(!original.valid_for(&request));
+
+        let mut legacy = original.clone();
+        legacy.quote = request.previous_quote.clone();
+        assert!(legacy.valid_for(&request));
+        assert!(!original.same_fixed_plan(&legacy));
+    }
+
+    #[test]
+    fn review_distinguishes_legacy_change_estimate_from_bound_no_change() {
+        let mut plan = plan(cec_nam::note::NATIVE, 0);
+        let quote = plan.quote.as_mut().unwrap();
+        quote.reviewed_changes = None;
+        quote.quote_id = crate::pndr_contact_runtime::digest_quote(quote).unwrap();
+
+        let legacy = review(&plan).unwrap();
+        assert!(legacy.changes.is_none());
+        assert!(
+            serde_json::to_value(&legacy)
+                .unwrap()
+                .get("changes")
+                .is_none()
+        );
+        let text = legacy.render_text();
+        assert!(!text.contains("Change amount"));
+        assert!(text.contains("Estimated change outputs: 1"));
+
+        plan.changes[0].amount = "0".into();
+        assert!(review(&plan).is_err());
+        plan.changes.clear();
+        plan.change_output_count = Some(0);
+        let quote = plan.quote.as_mut().unwrap();
+        quote.reviewed_changes = Some(Vec::new());
+        quote.quote_id = crate::pndr_contact_runtime::digest_quote(quote).unwrap();
+
+        let exact = review(&plan).unwrap();
+        assert_eq!(exact.changes, Some(Vec::new()));
+        assert_eq!(
+            serde_json::to_value(&exact).unwrap()["changes"],
+            serde_json::json!([])
+        );
+        let text = exact.render_text();
+        assert!(text.contains("Change amount: None"));
+        assert!(text.contains("Change outputs: 0"));
+        assert!(!text.contains("Estimated change outputs"));
     }
 
     #[test]

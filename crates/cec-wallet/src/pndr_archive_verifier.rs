@@ -522,11 +522,77 @@ fn run_protected_import(
     output.flush().map_err(|_| Error::Io)
 }
 
-/// Run exactly one bounded stdin request in a caller-owned private scratch root.
+#[cfg(feature = "pndr-send-candidate")]
+fn probe_reviewed_change(input: &mut impl Read, output: &mut impl Write) -> Result<()> {
+    use crate::wallet_store::pndr_workflow_store::WorkflowOperation;
+
+    if input.read(&mut [0]).map_err(|_| Error::Input)? != 0 {
+        return Err(Error::Input);
+    }
+    // Fixed synthetic DATA in the same operation grammar as the archive audit.
+    // Successful decoding must retain a nonempty, exact reviewed change.
+    let key = hex::encode([1u8; 32]);
+    let native = hex::encode(cec_nam::note::NATIVE);
+    let command = [2u8; 16];
+    let native_command = [3u8; 32];
+    let fixture = serde_json::json!({
+        "command": command,
+        "native_command": native_command,
+        "intent": {
+            "kind": "payment",
+            "approval": {
+                "quote_id": key,
+                "legs": [{
+                    "payment": {"root_hex": key, "asset_hex": native, "amount": "3"},
+                    "bundle_id_hex": key,
+                    "policy_commitment_hex": key,
+                    "bundle_generation": 1,
+                }],
+                "sender_bundle_id_hex": key,
+                "sender_policy_commitment_hex": key,
+                "sender_bundle_generation": 1,
+                "network_hex": key,
+                "config_hex": key,
+                "profile_hex": key,
+                "genesis_hex": key,
+                "fee": "1",
+                "memo": "",
+                "request_id": null,
+                "valid_until": 1,
+                "service_allowance": "covered",
+                "reviewed_changes": [{"asset_hex": native, "amount": "2"}],
+            },
+        },
+    });
+    let bytes = serde_json::to_vec(&fixture).map_err(|_| Error::Runtime)?;
+    let operation: WorkflowOperation =
+        serde_json::from_slice(&bytes).map_err(|_| Error::Runtime)?;
+    let quote = operation.payment_quote().map_err(|_| Error::Runtime)?;
+    if !operation.valid()
+        || !matches!(quote.reviewed_changes.as_deref(), Some([change])
+            if change.asset_hex == native && change.amount == "2")
+    {
+        return Err(Error::Runtime);
+    }
+    output
+        .write_all(cec_abci::pndr_archive::REVIEWED_CHANGE_PROBE_REPLY)
+        .and_then(|_| output.flush())
+        .map_err(|_| Error::Io)
+}
+
+/// Run one bounded archive request in a caller-owned private scratch root or
+/// the fixed empty-input capability probe.
 /// The parent owns the finite child deadline and reaping on every exit path.
 pub fn run_stdio() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next().ok_or(Error::Input)?;
+    #[cfg(feature = "pndr-send-candidate")]
+    if mode == cec_abci::pndr_archive::REVIEWED_CHANGE_PROBE_MODE {
+        if args.next().is_some() {
+            return Err(Error::Input);
+        }
+        return probe_reviewed_change(&mut std::io::stdin().lock(), &mut std::io::stdout().lock());
+    }
     let path = PathBuf::from(args.next().ok_or(Error::Input)?);
     if args.next().is_some() {
         return Err(Error::Input);
@@ -571,6 +637,20 @@ mod tests {
         sync::atomic::{AtomicU64, Ordering},
     };
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn reviewed_change_probe_parses_retained_workflow_and_requires_empty_input() {
+        let mut output = Vec::new();
+        assert!(probe_reviewed_change(&mut Cursor::new(b""), &mut output).is_ok());
+        assert_eq!(output, cec_abci::pndr_archive::REVIEWED_CHANGE_PROBE_REPLY);
+        output.clear();
+        assert!(matches!(
+            probe_reviewed_change(&mut Cursor::new(b"unexpected data"), &mut output),
+            Err(Error::Input)
+        ));
+        assert!(output.is_empty());
+    }
+
     fn root() -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "cec-native-archive-boundary-{}-{}",

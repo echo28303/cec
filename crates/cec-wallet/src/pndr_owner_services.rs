@@ -906,6 +906,7 @@ pub(crate) struct PndrOwnerServices {
     archive: PinnedArchiveWorker,
     envelope: PinnedWorker,
     supplemental_archive_verifier: Option<WorkerPin>,
+    reviewed_change: bool,
     protected: Option<ProtectedServiceState>,
     pinned_writer: Option<[u8; 40]>,
     enrolled_protection_assurance: Option<EnrolledProtectionAssurance>,
@@ -2806,6 +2807,26 @@ fn reader_adoption_pins(
 }
 
 impl PndrOwnerServices {
+    pub(crate) fn reviewed_change(&self) -> bool {
+        self.reviewed_change
+    }
+
+    pub(crate) fn enable_reviewed_change(&mut self, deadline: Instant) -> Result<()> {
+        if self.reader_adoption.is_some() || self.supplemental_archive_verifier.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let scratch = crate::protected_worker::MemoryWorkspace::new()?;
+        let pin = &self.config.archive_verifier;
+        let verifier =
+            cec_abci::pndr_archive::Verifier::pin(&pin.path, pin.sha256, scratch.path(), 5)
+                .map_err(|_| WalletError::RecoveryGuarded)?;
+        if !verifier.supports_reviewed_change(deadline) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.reviewed_change = true;
+        Ok(())
+    }
+
     pub(crate) fn transport(
         &self,
         capacity: Capacity,
@@ -4334,6 +4355,7 @@ impl PndrOwnerServices {
             archive,
             envelope,
             supplemental_archive_verifier: None,
+            reviewed_change: false,
             pinned_writer: None,
             enrolled_protection_assurance: None,
             protected,

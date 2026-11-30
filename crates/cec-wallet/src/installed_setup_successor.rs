@@ -17,6 +17,7 @@ pub struct ManagedSuccessorView {
     pub valid_until: u64,
     pub settled_candidate: Id,
     pub settled_height: u64,
+    pub(crate) require_reviewed_change: bool,
 }
 
 /// Single-use native review, bound to the selected live session and route.
@@ -154,7 +155,9 @@ impl TermSuccessor {
         )
         .map_err(|_| WalletError::RecoveryGuarded)?;
         proposal.check_term(install.clock_seconds, funding)?;
-        Self::from_proposal(proposal, proposal_sha256, signature_sha256)
+        let mut term = Self::from_proposal(proposal, proposal_sha256, signature_sha256)?;
+        term.view.require_reviewed_change = predecessor.require_reviewed_change;
+        Ok(term)
     }
 
     fn from_proposal(
@@ -187,6 +190,7 @@ impl TermSuccessor {
                 valid_until: proposal.valid_until,
                 settled_candidate: id(&proposal.settled_candidate)?,
                 settled_height: proposal.settled_height,
+                require_reviewed_change: false,
             },
             signature_sha256,
             receiver_discovery_sha256: id(&proposal.receiver_discovery_sha256)?,

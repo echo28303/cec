@@ -110,6 +110,7 @@ enum S18StartupUse<'a> {
 }
 struct S18ServiceStartup<'a> {
     valid_until: u64,
+    require_reviewed_change: bool,
     admit: &'a dyn Fn() -> crate::Result<()>,
     purpose: S18StartupUse<'a>,
 }
@@ -2991,6 +2992,7 @@ impl OwnerRuntimeHandle {
             None,
             Some(S18ServiceStartup {
                 valid_until,
+                require_reviewed_change: !peer_intake && review.require_reviewed_change,
                 admit: &admit,
                 purpose: if peer_intake {
                     S18StartupUse::PeerIntake(&check_peer)
@@ -3666,7 +3668,7 @@ impl OwnerRuntimeHandle {
             contact,
             escrow_worker,
             staking_config,
-            services,
+            mut services,
             mut release,
             seal_pin,
         } = compose_after_genesis(
@@ -3687,6 +3689,19 @@ impl OwnerRuntimeHandle {
                 startup_configuration_diagnostic("S02_COMPOSE", error);
             }
         })?;
+        if contact_startup
+            .as_ref()
+            .is_some_and(|startup| startup.require_reviewed_change)
+        {
+            let deadline = parent.ok_or(Error::Configuration)?;
+            Arc::get_mut(&mut services)
+                .ok_or(Error::Configuration)?
+                .enable_reviewed_change(deadline)
+                .map_err(|error| {
+                    startup_configuration_diagnostic("REVIEWED_CHANGE_VERIFIER", error);
+                    Error::Configuration
+                })?;
+        }
         #[cfg(feature = "pndr-local-network-candidate")]
         let observation_deadline = if managed_gui_swap {
             let deadline = services
