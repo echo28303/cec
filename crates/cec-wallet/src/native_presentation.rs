@@ -727,11 +727,7 @@ impl Selection {
             account,
             client,
             |snapshot| {
-                let cut = snapshot
-                    .balances
-                    .cut
-                    .as_ref()
-                    .ok_or(WalletError::RecoveryGuarded)?;
+                let cut = &snapshot.balances.cut;
                 require(
                     cut.private_scan_height == cut.verified_height
                         && snapshot.balances.coverage.scan_coherent
