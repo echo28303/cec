@@ -218,11 +218,15 @@ fn enroll_owner(env: &SetupEnvironment<'_>, role: Role) -> Owner {
     }
 }
 
-fn funded_until() -> u64 {
+fn original_funded_until() -> u64 {
     let raw = fs::read(root().join("funding-origin")).unwrap();
-    let until = u64::from_be_bytes(raw.try_into().unwrap())
+    u64::from_be_bytes(raw.try_into().unwrap())
         .checked_add(fixture().gui_payment_funded_seconds().unwrap())
-        .unwrap();
+        .unwrap()
+}
+
+fn funded_until() -> u64 {
+    let until = original_funded_until();
     assert!(now() < until, "selected original provider term expired");
     until
 }
@@ -375,13 +379,23 @@ fn connect(
     };
     let height: u64 = load("peer-anchor.json");
     trust(owner, env, height, mode);
-    let config = runtime_config_for_role(owner, env, workers, funded_until(), None, Role::Payer);
+    let original_until = original_funded_until();
+    let config = runtime_config_for_role(owner, env, workers, original_until, None, Role::Payer);
     let actor = config.socket.clone();
     let state = owner.request.directory.join("runtime-client");
     if !state.exists() {
         mkdir(&state);
     }
-    let deadline = Instant::now() + Duration::from_secs(300);
+    let active_until = renewed
+        .as_ref()
+        .map_or(original_until, |(_, review)| review.successor().valid_until);
+    let remaining = active_until
+        .checked_sub(now())
+        .filter(|seconds| *seconds > 0)
+        .expect("selected peer's exact active service term");
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(remaining))
+        .expect("bounded peer observation deadline");
     if let Some((install, review)) = renewed {
         owner
             .wallet
