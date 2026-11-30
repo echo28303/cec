@@ -623,6 +623,23 @@ impl InstalledSetup {
         wallet.fixture_guarded_gui_s02_accounting(session, &environment, original)
     }
 
+    /// Inspect the exact installed q's stopped outbox and signed context.
+    /// This fixture reader has no live service or chain publication handle.
+    #[doc(hidden)]
+    pub fn fixture_guarded_installed_outbox(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        original: [u8; 16],
+        request_sha256: Id,
+    ) -> Result<crate::s03_financial_fixture::GuiS18GuardedOutbox> {
+        if !self.supports_managed() || !wallet.runtime_is_finished() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let admission = self.owner_admission(self.selected(wallet, session)?)?;
+        wallet.fixture_guarded_gui_s18_outbox(session, &admission.genesis, original, request_sha256)
+    }
+
     fn owner_admission(&self, selected: &SelectedOwner) -> Result<OwnerAdmission> {
         let evidence =
             self.authenticate_admission(selected.public_owner()?, digest(&selected.original()?.0))?;

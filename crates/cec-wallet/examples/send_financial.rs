@@ -580,7 +580,8 @@ fn main() {
         let uses_peer_password = !(kind == Fixture::GuiS18
             && matches!(
                 phase.get(1).map(String::as_str),
-                Some("gui-s18-audit" | "gui-s18-installed-audit" | "gui-s18-installed-predispatch-audit")
+                Some("gui-s18-audit" | "gui-s18-installed-audit"
+                    | "gui-s18-installed-predispatch-audit" | "gui-s18-installed-outbox-audit")
             ));
         if uses_peer_password {
             let path = root().join("password");

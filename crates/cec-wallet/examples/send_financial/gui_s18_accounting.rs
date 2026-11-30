@@ -4,9 +4,9 @@ use cec_nam::operation::AdmissionPolicy;
 use cec_wallet::{
     installed_setup::{INSTALLED_PASSWORD_SLOT, InstalledSetup},
     native_setup::{BackupAdvice, CreatedWallet, Stage},
-    pndr_api::Command as ContactCommand,
-    runtime_client::OriginalDeliveryEvidence,
-    runtime_ipc::TypedRuntimeCommand,
+    pndr_api::{Command as ContactCommand, Response as ContactResponse},
+    runtime_client::{OriginalDeliveryEvidence, RuntimeClient},
+    runtime_ipc::{ResponseStatus, TypedRuntimeCommand},
 };
 use zeroize::Zeroizing;
 
@@ -409,25 +409,13 @@ pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, reques
     save("s18-installed-accounting.json", &evidence);
 }
 
-pub(super) fn installed_predispatch_audit(
+fn open_stopped_accepted_original(
     env: &SetupEnvironment<'_>,
+    install: &InstalledSetup,
+    installation_digest: Id,
     original: &str,
     request_sha256: &str,
-) {
-    use cec_wallet::{
-        pndr_api::Response as ContactResponse,
-        runtime_ipc::ResponseStatus,
-        s03_financial_fixture::S03GuardedIntentState,
-    };
-
-    let original_bytes: [u8; 16] = hex::decode(original).unwrap().try_into().unwrap();
-    assert_eq!(hex::encode(original_bytes), original);
-    let request_digest = cec_api::id(request_sha256).unwrap();
-    assert_eq!(hex::encode(request_digest), request_sha256);
-
-    let path = root().join("public-retained/installation.json");
-    let installation_digest = sha(&path);
-    let install = InstalledSetup::load(&path, installation_digest).unwrap();
+) -> (NativeSetup, CreatedWallet, Arc<RuntimeClient>) {
     let source = install.owner_directory();
     for name in ["network-view-v1", "saved-copy-records-v1"] {
         assert!(fs::symlink_metadata(source.join(name)).unwrap().is_file());
@@ -436,7 +424,7 @@ pub(super) fn installed_predispatch_audit(
             fs::symlink_metadata(candidate), Err(err) if err.kind() == std::io::ErrorKind::NotFound
         ));
     }
-    let (_setup, created, request) = open_installed_audit_owner(env, &install, installation_digest);
+    let (setup, created, request) = open_installed_audit_owner(env, install, installation_digest);
     assert!(created.recovered_draft.is_none());
     let state = request.directory.join("runtime-client");
     assert!(fs::symlink_metadata(state.join("context.json")).unwrap().is_file());
@@ -473,6 +461,26 @@ pub(super) fn installed_predispatch_audit(
         operation.original_request_sha256_hex.as_deref(),
         Some(request_sha256)
     );
+    drop(route);
+    (setup, created, client)
+}
+
+pub(super) fn installed_predispatch_audit(
+    env: &SetupEnvironment<'_>,
+    original: &str,
+    request_sha256: &str,
+) {
+    use cec_wallet::s03_financial_fixture::S03GuardedIntentState;
+
+    let original_bytes: [u8; 16] = hex::decode(original).unwrap().try_into().unwrap();
+    assert_eq!(hex::encode(original_bytes), original);
+    let request_digest = cec_api::id(request_sha256).unwrap();
+    assert_eq!(hex::encode(request_digest), request_sha256);
+    let path = root().join("public-retained/installation.json");
+    let installation_digest = sha(&path);
+    let install = InstalledSetup::load(&path, installation_digest).unwrap();
+    let (_setup, created, client) =
+        open_stopped_accepted_original(env, &install, installation_digest, original, request_sha256);
 
     let disposition = created
         .wallet
@@ -497,16 +505,73 @@ pub(super) fn installed_predispatch_audit(
         "installation_sha256": hex::encode(installation_digest),
         "original": original,
         "request_sha256": request_sha256,
-        "retained_reply_status": receipt.status,
+        "retained_reply_status": ResponseStatus::Accepted,
         "retained_public_height": disposition.retained_public_height,
         "reserved_inputs": exact.reserved_inputs,
         "native_disposition": native,
         "auditor_financial_dispatch_counts": [0, 0],
     });
-    drop(route);
     drop(client);
     assert!(created.wallet.close().unwrap().is_none());
     save("s18-installed-predispatch-audit.json", &evidence);
+}
+
+pub(super) fn installed_outbox_audit(
+    env: &SetupEnvironment<'_>,
+    original: &str,
+    request_sha256: &str,
+) {
+    let original_bytes: [u8; 16] = hex::decode(original).unwrap().try_into().unwrap();
+    assert_eq!(hex::encode(original_bytes), original);
+    let request_digest = cec_api::id(request_sha256).unwrap();
+    assert_eq!(hex::encode(request_digest), request_sha256);
+    let path = root().join("public-retained/installation.json");
+    let installation_digest = sha(&path);
+    let install = InstalledSetup::load(&path, installation_digest).unwrap();
+    let (_setup, created, client) =
+        open_stopped_accepted_original(env, &install, installation_digest, original, request_sha256);
+    let outbox = install
+        .fixture_guarded_installed_outbox(
+            &created.wallet,
+            &created.session,
+            original_bytes,
+            request_digest,
+        )
+        .unwrap();
+    assert_eq!(outbox.frame_count, 2);
+    assert_eq!(outbox.reserved_inputs, 1);
+    assert_eq!(client.financial_dispatch_counts(), (0, 0));
+    let ledger = env.genesis.ledger();
+    let context = ledger.context();
+    let evidence = json!({
+        "schema": "cec-wallet-gui-s18-installed-outbox-audit-v1",
+        "installation_sha256": hex::encode(installation_digest),
+        "original": original,
+        "request_sha256": request_sha256,
+        "retained_reply_status": ResponseStatus::Accepted,
+        "retained_public_height": outbox.retained_public_height,
+        "retained_public_block_sha256": hex::encode(outbox.retained_public_block_sha256),
+        "retained_public_state_sha256": hex::encode(outbox.retained_public_state_sha256),
+        "genesis": hex::encode(ledger.genesis_hash()),
+        "network": hex::encode(context.network),
+        "configuration": hex::encode(context.config),
+        "profile": hex::encode(context.profile),
+        "candidate": hex::encode(outbox.candidate),
+        "candidate_sha256": hex::encode(outbox.candidate_sha256),
+        "proof_sha256": hex::encode(outbox.proof_sha256),
+        "intent": "proved",
+        "proof_dispatched": true,
+        "initial_protection": true,
+        "potential_external_exposure": true,
+        "submission_acknowledgment_present": false,
+        "owner_receipt_present": false,
+        "frame_count": outbox.frame_count,
+        "reserved_inputs": outbox.reserved_inputs,
+        "auditor_financial_dispatch_counts": [0, 0],
+    });
+    drop(client);
+    assert!(created.wallet.close().unwrap().is_none());
+    save("s18-installed-outbox-audit.json", &evidence);
 }
 
 fn verify_installed_tor_refusal(

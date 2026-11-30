@@ -306,6 +306,17 @@ pub struct GuiS18GuardedPreproof {
     pub request_sha256: Id,
     pub reserved_inputs: usize,
 }
+#[doc(hidden)]
+pub struct GuiS18GuardedOutbox {
+    pub candidate: Id,
+    pub candidate_sha256: Id,
+    pub proof_sha256: Id,
+    pub retained_public_height: u64,
+    pub retained_public_block_sha256: Id,
+    pub retained_public_state_sha256: Id,
+    pub frame_count: usize,
+    pub reserved_inputs: usize,
+}
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct S03GuardedNativeDisposition {
     pub send_request_present: bool,
@@ -1254,6 +1265,105 @@ impl NativeWallet {
             installed_preproof,
         })
     }
+
+    /// Inspect one proved but unacknowledged installed q payment. The caller
+    /// supplies the owner-bound genesis from the signed installed admission.
+    pub(crate) fn fixture_guarded_gui_s18_outbox(
+        &self,
+        session: &Session,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+        original: [u8; 16],
+        request_sha256: Id,
+    ) -> Result<GuiS18GuardedOutbox> {
+        use crate::wallet_store::{
+            CurrentState, IntentState, pndr_send_store::ExposurePresumption,
+            pndr_workflow_store::WorkflowIntent,
+        };
+        use cec_nam::operation::{Candidate, Kind};
+
+        let owner = self.selected(session)?;
+        let expected = cec_core::pndr_dpos_s06_binding::financial_owner_root(
+            Fixture::GuiS18.root(),
+            Role::Recipient.name(),
+        );
+        require(
+            owner.directory() == expected
+                && self.runtime_is_finished()
+                && original != [0; 16]
+                && request_sha256 != [0; 32],
+        )?;
+        let _lease = owner.setup_lease()?;
+        let mut store = owner.open_guarded_financial_store()?;
+        let mut view = cec_abci::incremental::VerifiedIncremental::restore(
+            genesis,
+            store.joint_head()?,
+            &owner.directory().join("public-pages"),
+        )
+        .map_err(|_| WalletError::History)?;
+
+        let operation = store
+            .pndr_workflow_operation(&original)?
+            .ok_or(WalletError::UnknownOperation)?;
+        require(
+            operation.command == original
+                && matches!(operation.intent, WorkflowIntent::Payment(_))
+                && operation.fee_original_hash()? == hex::encode(request_sha256),
+        )?;
+        let command = operation.native_command;
+        let outbox = store.pndr_outbox(&command)?.ok_or(WalletError::Artifact)?;
+        let candidate = Candidate::decode(&outbox.bytes).map_err(|_| WalletError::Artifact)?;
+        let frames = store.pndr_frames(&command)?.ok_or(WalletError::Artifact)?;
+        let intent = store.intent_data(&command)?;
+        let state = store.state_data(&outbox.tx)?;
+        let acknowledgment = store.pndr_submission_acknowledgment(&command, Some(&outbox))?;
+        require(
+            candidate.body.kind == Kind::Transfer
+                && !candidate.proof.is_empty()
+                && matches!(store.intent_state(&command)?, Some(IntentState::Proved { tx }) if tx == outbox.tx)
+                && state.is_some_and(|row| row.state == CurrentState::Pending)
+                && matches!(outbox.exposure, ExposurePresumption::PotentialExternalExposure)
+                && store.pndr_workflow_proof_dispatched(&command)?
+                && store.pndr_workflow_initial_protection(&command)?
+                && acknowledgment.is_none()
+                && store.receipt(&outbox.tx)?.is_none(),
+        )?;
+        for input in &intent.inputs {
+            require(
+                store
+                    .lock_data(input)?
+                    .is_some_and(|lock| lock.original == outbox.tx),
+            )?;
+        }
+        // The same protected public cut checks the existing proof and input
+        // eligibility. This verification creates neither a proof nor a receipt.
+        let included = view.applied(&outbox.tx).map_err(|_| WalletError::History)?;
+        require(included.is_none())?;
+        let verified = view
+            .validate_retained_payment(&outbox.bytes)
+            .map_err(|_| WalletError::History)?;
+        require(verified == outbox.tx)?;
+        let retained_public_height = view.height();
+        let (retained_public_state_sha256, retained_public_block_sha256, _) = view
+            .native_block_anchor_at(retained_public_height)
+            .map_err(|_| WalletError::History)?;
+        store.check_joint_selection(view.selection_hash())?;
+        require(matches!(
+            store.check_native_writable(),
+            Err(WalletError::PersistenceUncertain)
+        ))?;
+        self.selected(session)?;
+        Ok(GuiS18GuardedOutbox {
+            candidate: outbox.tx,
+            candidate_sha256: Sha256::digest(&outbox.bytes).into(),
+            proof_sha256: Sha256::digest(&candidate.proof).into(),
+            retained_public_height,
+            retained_public_block_sha256,
+            retained_public_state_sha256,
+            frame_count: frames.len(),
+            reserved_inputs: intent.inputs.len(),
+        })
+    }
+
     #[doc(hidden)]
     pub fn fixture_gui_s02_guarded_reservation_count(&self, session: &Session) -> Result<usize> {
         let owner = self.selected(session)?;
