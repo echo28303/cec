@@ -200,8 +200,13 @@ pub(super) fn installed_expiry_audit(
     signed_height: u64,
     signed_hash: &str,
 ) {
-    use cec_wallet::native_network::{
-        NativeActivityBody, NativeActivityDirection, NativeActivityFilter,
+    use cec_wallet::{
+        asset_activity::{AssetActivityAssociation, AssetActivityCoverage},
+        native_network::{
+            NativeActivityFilter,
+            presentation::{AssetActivityObservation, PresentationOwner},
+        },
+        pndr_api::{ActivityDirection, FinancialState, Freshness},
     };
 
     let selection: Value = load("selection.json");
@@ -214,6 +219,7 @@ pub(super) fn installed_expiry_audit(
     let funding: Value = load("peer-incoming-settlement.json");
     let funding_height = funding["height"].as_u64().unwrap();
     let candidate = funding["candidate"].as_str().unwrap();
+    let output_index = usize::try_from(funding["output_index"].as_u64().unwrap()).unwrap();
     assert!(signed_height > funding_height + 1);
     let replay = VerifiedReplay::replay(
         &env.genesis,
@@ -226,6 +232,18 @@ pub(super) fn installed_expiry_audit(
     let tip = replay.blocks().last().unwrap();
     assert_eq!(tip.height, signed_height);
     assert_eq!(hex::encode(tip.block_hash), signed_hash);
+    let ledger = replay.ledger();
+    let payments = ledger.committed_payments();
+    assert_eq!(payments.len(), 1);
+    let committed = payments.front().unwrap();
+    let payment = committed.payment();
+    assert_eq!(committed.height(), funding_height);
+    assert_eq!(hex::encode(payment.tx_id()), candidate);
+    assert_eq!(payment.fee(), funding["fee"].as_u64().unwrap());
+    assert_eq!(
+        hex::encode(payment.commitments()[output_index]),
+        funding["recipient_commitment"].as_str().unwrap()
+    );
 
     let (_setup, mut created, request) =
         open_installed_audit_owner(env, &install, installation_digest);
@@ -259,13 +277,20 @@ pub(super) fn installed_expiry_audit(
             .iter()
             .all(|row| row.reserved_inputs.atomic().0 == 0)
     );
+    assert!(snapshot.balances.coverage.local_enumeration_complete);
+    assert!(snapshot.balances.coverage.scan_coherent);
+    assert_eq!(snapshot.balances.coverage.enumerated_notes, 1);
+    assert_eq!(snapshot.balances.coverage.spent_notes, 0);
     let cut = snapshot.owner_checkpoint.unwrap();
     assert!(funding_height < cut.height && cut.height < signed_height);
 
+    // The stopped logical page covers outgoing originals. The separate
+    // stopped Asset Detail reader independently checks the incoming note's
+    // protected import association against the signed payment and output.
     let window = network
         .acquire_retained_activity(wallet, session, account, &client, None, &reader)
         .unwrap();
-    let key = network
+    let activity_coverage = network
         .publish_logical_activity_page(
             wallet,
             session,
@@ -278,41 +303,65 @@ pub(super) fn installed_expiry_audit(
             None,
             |page| {
                 assert!(page.next.is_none() && !page.coverage.may_have_more_owner_history);
-                assert!(!page.coverage.incoming_partial && !page.coverage.exact_originals_partial);
-                let [entry] = page.rows.as_slice() else {
-                    panic!("expected the sole exact funding import")
-                };
-                assert_eq!(entry.direction, NativeActivityDirection::Received);
-                assert_eq!(entry.transaction_id.as_deref(), Some(candidate));
-                entry.key
+                assert!(
+                    !page.coverage.traversal_limit_reached
+                        && !page.coverage.exact_originals_partial
+                );
+                assert!(page.coverage.incoming_partial && page.rows.is_empty());
+                assert_eq!(page.coverage.checkpoint.as_ref(), Some(&cut));
+                json!(page.coverage)
             },
         )
         .unwrap();
-    network
-        .publish_logical_activity_detail(
-            wallet,
-            session,
-            account,
-            &client,
-            None,
-            &window,
-            &key,
-            |detail| {
-                let NativeActivityBody::Incoming(incoming) = &detail.body else {
-                    panic!("expected authenticated receipt facts")
-                };
-                let [output] = incoming.outputs.as_slice() else {
-                    panic!("expected one owned output")
-                };
-                assert_eq!(output.asset, NATIVE);
-                assert_eq!(
-                    output.output_index,
-                    funding["output_index"].as_u64().unwrap() as u16
-                );
-                assert_eq!(output.received_height, funding_height);
-                assert!(incoming.availability_cut.is_none());
-            },
+    let mut presentation = PresentationOwner::default();
+    let token = presentation
+        .select(network, wallet, session, account, Some(NATIVE))
+        .unwrap();
+    presentation
+        .acquire_retained_assets(&token, network, wallet, session, account, &reader, &replay)
+        .unwrap();
+    presentation
+        .acquire_retained_asset_activity(
+            &token, network, wallet, session, account, &reader, &replay,
         )
+        .unwrap();
+    let retained_cec_activity = presentation
+        .publish_wallets_assets(&token, network, wallet, session, account, |view| {
+            let activity = view.detail.unwrap().activity.unwrap();
+            let AssetActivityObservation::StoppedRetainedOwner { checkpoint } =
+                &activity.observation
+            else {
+                panic!("expected stopped CEC owner Activity")
+            };
+            assert_eq!(checkpoint, &cut);
+            assert_eq!(activity.asset, NATIVE);
+            assert_eq!(activity.coverage, AssetActivityCoverage::BoundedScannedPage);
+            assert!(activity.scanned_items == 1 && !activity.more_in_owner);
+            let [row] = activity.items.as_slice() else {
+                panic!("expected one authenticated retained CEC receipt")
+            };
+            assert_eq!(row.associations, [AssetActivityAssociation::PaymentLeg]);
+            assert!(
+                row.direction == ActivityDirection::Incoming
+                    && row.financial == FinancialState::OwnedAwaitingEligibility
+            );
+            assert!(
+                row.freshness_at_acquisition == Freshness::Cached
+                    && row.owner_observed_height == cut.height
+            );
+            if let Some(amounts) = row.amounts.exact() {
+                let [leg] = amounts.selected_asset_legs.as_slice() else {
+                    panic!("expected a sole visible CEC leg")
+                };
+                assert_eq!(leg.atomic().0, u128::from(principal));
+                assert!(
+                    amounts.approved_fee_cec.is_none() && amounts.selected_asset_burn.is_none()
+                );
+            } else {
+                assert!(view.context.hide_amounts);
+            }
+            json!(activity)
+        })
         .unwrap();
 
     let mut approvals = 0;
@@ -331,7 +380,9 @@ pub(super) fn installed_expiry_audit(
                 TypedRuntimeCommand::ContactPayment {
                     operation: ContactCommand::Confirm { .. }
                         | ContactCommand::Reserve { .. }
-                        | ContactCommand::Contribute { .. },
+                        | ContactCommand::Contribute { .. }
+                        | ContactCommand::Supply { .. }
+                        | ContactCommand::Continue { .. },
                 }
             ) {
                 approvals += 1;
@@ -344,8 +395,11 @@ pub(super) fn installed_expiry_audit(
         "schema": "cec-wallet-gui-s21-installed-stopped-accounting-v1",
         "installation_sha256": hex::encode(installation_digest),
         "funding_candidate": candidate, "funding_height": funding_height,
-        "funding_output_index": funding["output_index"], "owned_imports": 1,
+        "funding_output_index": output_index, "funding_output_commitment": funding["recipient_commitment"],
+        "signed_funding_transactions": 1, "owned_imports": 1,
         "held_atoms": principal, "reserved_atoms": 0, "balance_cut": snapshot.balances.cut,
+        "balance_coverage": snapshot.balances.coverage, "activity_coverage": activity_coverage,
+        "retained_cec_activity": retained_cec_activity, "retained_incoming_identity_visible": false,
         "authenticated_checkpoint": cut, "independent_signed_height": signed_height,
         "independent_signed_hash": signed_hash, "retained_payment_approvals": approvals,
         "auditor_dispatch_counts": [0, 0], "service_actor_started": false,
