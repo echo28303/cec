@@ -866,6 +866,20 @@ impl NativeWallet {
             .as_ref()
             .is_none_or(OwnerRuntimeHandle::is_finished)
     }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn check_backup_stopped(&self) -> Result<()> {
+        // A finished actor can still own cleanup and retained workers. Native
+        // Close joins these and retires the session before a new unlock.
+        if self.runtime.is_some()
+            || self.cleanup_failed
+            || self.shared_writer.is_some()
+            || self.managed_receiving_connection.is_some()
+            || self.managed_chain_binding.is_some()
+        {
+            return Err(WalletError::Busy);
+        }
+        Ok(())
+    }
     pub(crate) fn selected(&self, session: &Session) -> Result<&SelectedOwner> {
         self.authority.check_session(session).map_err(refused)?;
         self.selected.as_ref().ok_or(WalletError::RecoveryGuarded)

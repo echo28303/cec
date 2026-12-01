@@ -5,8 +5,8 @@ use crate::native_network::{AccountRoute, DraftMutation, NativeNetwork, NetworkC
 use crate::native_receiving::{OriginalSetup, PolicyValidity, ReceivingDetails};
 use crate::native_restore_staging::{RestoreExpectations, RestoreOpening, StagedRestore};
 use crate::native_session::{
-    CopyRecords, ExchangeCheckers, ExchangeImportAction, ExchangeResult, NativeOpening,
-    NativeSecretSink, NativeWallet, Session,
+    CopyRecords, CopyRecordsView, ExchangeCheckers, ExchangeImportAction, ExchangeResult,
+    NativeOpening, NativeSecretSink, NativeWallet, ObservationState, Session,
 };
 use crate::paired_exchange::{ExchangeKind, PairingRequest};
 use crate::protected_records::{OVERHEAD, RecordPurpose, SelectedRecordKey};
@@ -1177,10 +1177,10 @@ impl NativeSetup {
                 )?
             }
         };
-        let mut copies = wallet.open_copy_records(&session, current)?;
+        let copies = wallet.open_copy_records(&session, current)?;
         network.attach_native(&wallet, &session)?;
         network.receiving_binding(&wallet, &session, &account)?;
-        self.refresh_copies(&wallet, &session, &mut copies)?;
+        self.record_copy_advice(&wallet, &session, &copies)?;
         self.life.publish(|| {
             Ok(CreatedWallet {
                 wallet,
@@ -1203,6 +1203,25 @@ impl NativeSetup {
     ) -> Result<()> {
         self.check_completed_installed_wallet(wallet, session)?;
         require(wallet.runtime_is_finished())
+    }
+
+    /// Bind an ordinary backup to the exact completed Create and its stopped
+    /// selected owner. No current receiving policy or financial service is used.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn check_created_backup(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        request: &setup::CreateWallet,
+    ) -> Result<()> {
+        self.check_completed_installed_wallet(wallet, session)?;
+        let (command, _) = self.created_route_ids()?;
+        require(
+            request.command_id == command
+                && request.directory == self.intent.destination.join("account")
+                && request.transport == crate::pndr_recovery_kit::TransportMode::Off,
+        )?;
+        wallet.check_backup_stopped()
     }
 
     #[cfg(feature = "pndr-local-network-candidate")]
@@ -1450,7 +1469,19 @@ impl NativeSetup {
         self.exact_native(wallet, session)?;
         let view = wallet.postpone_copy_verification(session, records, operation)?;
         require(view.postponed)?;
-        self.backup = BackupAdvice::Postponed;
+        self.apply_copy_advice(&view);
+        Ok(())
+    }
+    /// Project the original owner's authenticated copy snapshot, preserving a
+    /// guarded pending original for explicit reconciliation by its copy owner.
+    pub fn record_copy_advice(
+        &mut self,
+        wallet: &NativeWallet,
+        session: &Session,
+        records: &CopyRecords,
+    ) -> Result<()> {
+        self.exact_native(wallet, session)?;
+        self.apply_copy_advice(&wallet.copy_list(session, records)?);
         Ok(())
     }
     pub fn refresh_copies(
@@ -1465,7 +1496,10 @@ impl NativeSetup {
             self.unavailable = true;
             return result;
         }
-        let view = wallet.copy_list(session, records)?;
+        self.apply_copy_advice(&wallet.copy_list(session, records)?);
+        Ok(())
+    }
+    fn apply_copy_advice(&mut self, view: &CopyRecordsView) {
         self.backup = if view.copies.iter().any(|r| r.last_success.is_some()) {
             BackupAdvice::Verified
         } else if view.copies.iter().any(|r| r.ciphertext_digest.is_some()) {
@@ -1475,8 +1509,7 @@ impl NativeSetup {
         } else {
             BackupAdvice::Unknown
         };
-        self.unavailable = false;
-        Ok(())
+        self.unavailable = view.refresh != ObservationState::RetainedLocal;
     }
     pub fn set_paused(
         &mut self,
@@ -2157,6 +2190,12 @@ mod tests {
                 .check_created_password_change(&wallet, &session)
                 .is_err()
         );
+        let request = setup::CreateWallet {
+            command_id: setup.created_route_ids().unwrap().0,
+            directory: destination.join("account"),
+            transport: crate::pndr_recovery_kit::TransportMode::Off,
+        };
+        assert!(setup.check_created_backup(&wallet, &session, &request).is_err());
         let (mut foreign, foreign_session) = NativeWallet::begin_open(&destination, vault)
             .unwrap()
             .open_methods(installed_password(old))

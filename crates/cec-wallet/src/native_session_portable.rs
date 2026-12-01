@@ -26,6 +26,7 @@ pub struct PortableRecoveryAction {
     approval: ActionPreview,
     operation: FrozenOperation,
     binding: Id,
+    unregistered_records: Option<SelectedRecordKey>,
 }
 impl PortableRecoveryAction {
     pub fn authorization_preview(&self) -> &ActionPreview {
@@ -83,6 +84,18 @@ impl PortableRecoveryAction {
             .authority
             .check_session(&self.session)
             .map_err(refused)
+    }
+    pub(super) fn retain_copy_plan(&self, wallet: &NativeWallet, session: &Session) -> Result<()> {
+        let Some(records) = &self.unregistered_records else {
+            return Ok(());
+        };
+        wallet
+            .authority
+            .pending_sensitive_deadline(session, &self.approval)
+            .map_err(refused)?;
+        self.operation.destination.recheck()?;
+        require(!files::exists(self.destination())?)?;
+        self.operation.retain_plan(records)
     }
     pub(super) fn check_copy_resume_output(&self) -> Result<()> {
         self.operation.destination.recheck()?;
@@ -260,6 +273,18 @@ impl FrozenOperation {
             root.join(format!("{stem}.plan")),
             root.join(format!("{stem}.candidate")),
         )
+    }
+    fn retain_plan(&self, records: &SelectedRecordKey) -> Result<()> {
+        let parent = self
+            .destination
+            .path
+            .parent()
+            .ok_or(WalletError::Permissions)?;
+        let records = records
+            .portable_continuation(self.plan.package_id(), parent)
+            .map_err(refused)?;
+        let (pending, _) = self.paths();
+        retain_exact(&records, &pending, &self.encode()?, PLAN_MAX)
     }
 }
 fn protected_read(
@@ -529,6 +554,34 @@ impl NativeWallet {
             Some(helpers),
         )
     }
+
+    /// Prepare the native review for a manual copy without writing its private
+    /// continuation before the caller's consent and copy registration.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_composed_saved_copy(
+        &self,
+        session: &Session,
+        current: Credential<'_>,
+        own_original: Option<&setup::CreateWallet>,
+        plan: PortablePlan,
+        destination: &Path,
+        checker: &OfflineChecker,
+        helpers: &cec_disclosure::account_view::PinnedHelpers,
+    ) -> Result<PortableRecoveryAction> {
+        let (operation, records) = self.freeze_recovery(
+            session,
+            current,
+            own_original,
+            plan,
+            destination,
+            checker,
+            Some(helpers),
+            None,
+            |_, records| Ok(records.clone()),
+        )?;
+        self.portable_action(session, operation, Some(records))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare_recovery_inner(
         &self,
@@ -551,7 +604,7 @@ impl NativeWallet {
             None,
             |_, _| Ok(()),
         )
-        .and_then(|operation| self.portable_action(session, operation))
+        .and_then(|operation| self.portable_action(session, operation, None))
     }
     /// Shared source owner. Policy admission durably joins the exact original
     /// before the existing encrypted plan is retained; manual admission is unchanged.
@@ -568,6 +621,37 @@ impl NativeWallet {
         backup_cut: Option<&crate::protected_setup::BackupSourceCut>,
         before_retain: impl FnOnce(&FrozenOperation, &SelectedRecordKey) -> Result<()>,
     ) -> Result<FrozenOperation> {
+        self.freeze_recovery(
+            session,
+            current,
+            request,
+            plan,
+            destination,
+            checker,
+            helpers,
+            backup_cut,
+            |operation, records| {
+                before_retain(operation, records)?;
+                self.authority.check_session(session).map_err(refused)?;
+                operation.retain_plan(records)
+            },
+        )
+        .map(|(operation, ())| operation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn freeze_recovery<T>(
+        &self,
+        session: &Session,
+        current: Credential<'_>,
+        request: Option<&setup::CreateWallet>,
+        plan: PortablePlan,
+        destination: &Path,
+        checker: &OfflineChecker,
+        helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
+        backup_cut: Option<&crate::protected_setup::BackupSourceCut>,
+        finish: impl FnOnce(&FrozenOperation, &SelectedRecordKey) -> Result<T>,
+    ) -> Result<(FrozenOperation, T)> {
         self.authority.check_session(session).map_err(refused)?;
         let destination = FrozenDestination::capture(destination)?;
         require(!destination.path.starts_with(&self.directory))?;
@@ -599,28 +683,15 @@ impl NativeWallet {
             intended: capture.intended().clone(),
         };
         capture.recheck()?;
-        let records = capture.record_key();
-        before_retain(&operation, &records)?;
-        self.authority.check_session(session).map_err(refused)?;
-        let records = records
-            .portable_continuation(
-                operation.plan.package_id(),
-                operation
-                    .destination
-                    .path
-                    .parent()
-                    .ok_or(WalletError::Permissions)?,
-            )
-            .map_err(refused)?;
-        let (pending, _) = operation.paths();
-        retain_exact(&records, &pending, &operation.encode()?, PLAN_MAX)?;
+        let result = finish(&operation, &capture.record_key())?;
         capture.recheck()?;
-        Ok(operation)
+        Ok((operation, result))
     }
     fn portable_action(
         &self,
         session: &Session,
         operation: FrozenOperation,
+        unregistered_records: Option<SelectedRecordKey>,
     ) -> Result<PortableRecoveryAction> {
         let binding = operation.binding()?;
         let approval = self
@@ -633,6 +704,7 @@ impl NativeWallet {
                 approval,
                 operation,
                 binding,
+                unregistered_records,
             })
             .map_err(refused)
     }
@@ -735,7 +807,7 @@ impl NativeWallet {
         )?;
         require(capture.source_binding() == operation.source)?;
         capture.recheck()?;
-        self.portable_action(session, operation)
+        self.portable_action(session, operation, None)
     }
     /// Fresh CURRENT opens the source once. Provider output must arrive inside
     /// this preview's original 120-second deadline and live native interaction.

@@ -208,6 +208,7 @@ impl NativeWallet {
         action.check_copy_session(self)?;
         let expectation = action.copy_expectation()?;
         let capture = CopyCapture::new(action.package_id(), 3, expectation.encode()?.to_vec())?;
+        action.retain_copy_plan(self, session)?;
         self.mutate_copies(
             session,
             records,
@@ -267,12 +268,14 @@ impl NativeWallet {
     /// Obtain a new exact native review of the registered original. A present
     /// output requires readback. A consumed seal without a retained candidate
     /// is uncertain. Neither condition authorizes another original.
+    #[allow(clippy::too_many_arguments)]
     pub fn resume_registered_saved_copy(
         &self,
         session: &Session,
         records: &CopyRecords,
         copy: Id,
         current: Credential<'_>,
+        own_original: Option<&setup::CreateWallet>,
         checker: &OfflineChecker,
         helpers: &cec_disclosure::account_view::PinnedHelpers,
     ) -> Result<PortableRecoveryAction> {
@@ -289,7 +292,7 @@ impl NativeWallet {
         let action = self.resume_composed_recovery(
             session,
             current,
-            None,
+            own_original,
             capture.package_id,
             parent,
             checker,

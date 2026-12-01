@@ -573,14 +573,46 @@ fn genuine_saved_viewing_package_projects_owning_validation() {
             .is_err()
     );
     assert!(!stale_saved.exists());
+    let cancelled = root.0.join("cancelled-full.cecrp");
+    let cancelled_id = portable::random_package_id().unwrap();
+    let cancelled_plan = PortablePlan::new(
+        cancelled_id,
+        vec![MethodDescriptor::password([3; 16]).unwrap()],
+    )
+    .unwrap();
+    let cancelled_continuation = root.0.join(format!(
+        "portable-recovery-{}.plan",
+        hex::encode(cancelled_id)
+    ));
+    let before_cancel = wallet.copy_list(&session, &copies).unwrap();
+    let cancelled_action = wallet
+        .prepare_composed_saved_copy(
+            &session,
+            current(),
+            None,
+            cancelled_plan,
+            &cancelled,
+            &checker,
+            &helpers,
+        )
+        .unwrap();
+    assert!(!cancelled_continuation.exists());
+    drop(cancelled_action);
+    assert!(!cancelled.exists() && !cancelled_continuation.exists());
+    assert_eq!(wallet.copy_list(&session, &copies).unwrap(), before_cancel);
+
     let plan = PortablePlan::new(
         portable::random_package_id().unwrap(),
         vec![MethodDescriptor::password([3; 16]).unwrap()],
     )
     .unwrap();
     let saved = root.0.join("full.cecrp");
+    let continuation = root.0.join(format!(
+        "portable-recovery-{}.plan",
+        hex::encode(plan.package_id())
+    ));
     let action = wallet
-        .prepare_composed_recovery(
+        .prepare_composed_saved_copy(
             &session,
             current(),
             None,
@@ -590,6 +622,7 @@ fn genuine_saved_viewing_package_projects_owning_validation() {
             &helpers,
         )
         .unwrap();
+    assert!(!continuation.exists());
     assert!(action.recovery_preview().accounts.is_empty());
     let intended = action.intended_capture().clone();
     let preview = action.recovery_preview().clone();
@@ -612,6 +645,7 @@ fn genuine_saved_viewing_package_projects_owning_validation() {
             "private predecessor P",
         )
         .unwrap();
+    assert!(continuation.is_file() && !saved.exists());
     let expected_file = root.0.join("independent-restore-expectations");
     assert!(
         wallet
@@ -622,7 +656,15 @@ fn genuine_saved_viewing_package_projects_owning_validation() {
     let original = action.package_id();
     drop(action);
     let action = wallet
-        .resume_registered_saved_copy(&session, &copies, [72; 32], current(), &checker, &helpers)
+        .resume_registered_saved_copy(
+            &session,
+            &copies,
+            [72; 32],
+            current(),
+            None,
+            &checker,
+            &helpers,
+        )
         .unwrap();
     assert_eq!(action.package_id(), original);
     assert_eq!(action.destination(), saved.as_path());
@@ -652,6 +694,7 @@ fn genuine_saved_viewing_package_projects_owning_validation() {
             &copies,
             [72; 32],
             current(),
+            None,
             &checker,
             &helpers
         ),

@@ -829,8 +829,9 @@ lifecycle registered before credentials are acquired.
    it must not acquire material, reseal or manufacture another timestamp.
    After a Prepared reply is lost, `resume_registered_saved_copy` authenticates
    the registered original and returns its same destination for a fresh exact
-   review. A present file requires exact readback. A consumed seal with no
-   retained candidate stays guarded.
+   review. Use the same exact Create request as preparation when the source
+   includes its own Derived original. A present file requires exact readback.
+   A consumed seal with no retained candidate stays guarded.
    If export landed and Saved bookkeeping is uncertain, use
    `reconcile_exported_saved_copy` with the registered copy and fresh current
    source authentication. It reads the frozen candidate and exact registered
@@ -1715,6 +1716,37 @@ trusted method continuation accepts only the retained exact mutation,
 predecessor generation and original proposed bytes after current credential
 verification. The installed desktop does not expose a raw continuation action.
 Neither opening nor replacement grants an owner runtime or financial approval.
+
+### Backup from the ordinary installed Derived wallet
+
+At normal Unlock, collect an explicit local recovery observation from the
+authenticated custody and attach the existing `CreatedWallet.copies`. Render
+the retained inventory and copy facts through their pure display APIs. The
+source is the selected installed original, with separate histories for setup
+protection, copy verification and current receiving policy.
+
+`check_created_backup` binds the completed native setup, current selected
+session and its exact retained Create route. The owner must be stopped.
+A retained runtime, writer or incomplete cleanup requires deliberate native
+Close and joined cleanup before fresh Unlock. This check needs no current
+receiving or chain observation. Use the same original `CreateWallet` as
+`Some(&request)` in preparation, export, exact readback and registered-copy
+resume. The composed owner authenticates its original allocation and existing
+checked kit/card, then independently validates the captured bytes with pinned
+offline checkers. A genuinely never-created personal store contributes its
+authenticated empty snapshot. Existing personal stores supply their exact
+captured revision and refuse missing or corrupt initialized data.
+
+`prepare_composed_saved_copy` holds an exact native preview in memory. After
+user consent, `register_saved_copy` durably retains its encrypted continuation
+and Prepared record before export. Cancelling the review drops the private
+preview without writing its continuation. Pass the independently selected
+checker/workspace and scope helpers through the saved-copy flow. Derived kit
+checking requires a private tmpfs workspace and an offline archive executable
+that supports original-factor checking. A Saved row records the original
+capture. Its successful verification and any later failed observation remain
+distinct, and restoring the captured material uses the independent inactive
+staging path.
 
 ## W06–W10 S11 network view and routing
 

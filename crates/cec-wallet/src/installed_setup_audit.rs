@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 use std::{env, io::Read};
 use zeroize::Zeroizing;
 
+mod s24;
+
 const SLOT: [u8; 16] = *b"CECGUI-S13-PASS!";
 const MAX_KIT: usize = 3 * 1024 * 1024 + OVERHEAD;
 
@@ -227,8 +229,10 @@ fn audit() -> Result<()> {
             | "apps-baseline"
             | "apps-observe"
             | "s17-route"
+            | "s24-source"
     ))?;
     let app_audit = matches!(cut.as_str(), "apps-baseline" | "apps-observe" | "s17-route");
+    let backup_audit = cut == "s24-source";
     let mut password = Zeroizing::new(Vec::new());
     std::io::stdin()
         .lock()
@@ -287,10 +291,10 @@ fn audit() -> Result<()> {
     if let Some(method_security) = method_security {
         result["method_security"] = method_security;
     }
-    if has_method_audit || app_audit {
+    if has_method_audit || app_audit || backup_audit {
         result["setup_record_sha256"] = json!(hex::encode(hash(&encode(&record)?)));
     }
-    if app_audit {
+    if app_audit || backup_audit {
         let password = custody.setup_audit_selected_password(SLOT, None)?;
         result["protected_current_sha256"] = json!(hex::encode(password.current_sha256));
     }
@@ -359,6 +363,12 @@ fn audit() -> Result<()> {
         return files::publish_new(&output, &encode(&result)?);
     }
     let route = AccountRoute::authenticate(&custody, &binding)?;
+    if backup_audit {
+        let identity = census.identity.as_ref().ok_or(WalletError::Artifact)?;
+        let catalog = s24::source_catalog(identity, account);
+        s24::record_capture(&mut result, identity, &catalog, &custody)?;
+        result["retained_obligations_sha256"] = json!(s24::commitment(&census.obligations)?);
+    }
     drop(custody);
     let (mut wallet, session) =
         NativeWallet::begin_open(destination, vault)?.open(current(), &binding, &request, &env)?;
@@ -374,10 +384,16 @@ fn audit() -> Result<()> {
     }
     let copies = wallet.open_copy_records(&session, current())?;
     let observed = wallet.copy_list(&session, &copies)?;
-    require(
-        observed.postponed && observed.copies.is_empty() && observed.pending_operation.is_none(),
-    )?;
-    result["backup"] = json!({"advice":"Postponed","saved":0,"verified":0});
+    if backup_audit {
+        s24::record_copies(&mut result, observed)?;
+    } else {
+        require(
+            observed.postponed
+                && observed.copies.is_empty()
+                && observed.pending_operation.is_none(),
+        )?;
+        result["backup"] = json!({"advice":"Postponed","saved":0,"verified":0});
+    }
     let configuration = NetworkConfiguration::new_isolated(
         context.network,
         "Isolated CEC network".to_owned(),
@@ -388,7 +404,7 @@ fn audit() -> Result<()> {
     network.attach_native(&wallet, &session)?;
     let selected = wallet.selected(&session)?;
     installation.existing_protection(&wallet, &session)?;
-    if has_method_audit || app_audit {
+    if has_method_audit || app_audit || backup_audit {
         result["enrolled_identity_sha256"] = json!(hex::encode(hash(&selected.original()?.0)));
         result["saved_recovery_binding"] = json!(hex::encode(selected.saved_recovery_binding()?));
     }
@@ -417,6 +433,14 @@ fn audit() -> Result<()> {
         })??;
         files::publish_new(&receiver, &package)?;
         result["receiving"] = data;
+    } else if backup_audit {
+        let clipboard = files::read(
+            &path("CEC_S13_AUDIT_CLIPBOARD")?,
+            crate::native_share::MAX_COMPLETE_BYTES,
+        )?;
+        result["receiving"] =
+            s24::historical_receiving(&wallet, &session, &network, &route, owner, &clipboard)?;
+        s24::record_local_state(&mut result, &network, &wallet, &session, &route)?;
     } else if !app_audit {
         let details = wallet.acquire_receiving(&session, &network, &route)?;
         let clipboard = files::read(

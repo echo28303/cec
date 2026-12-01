@@ -1480,6 +1480,23 @@ impl ProtectedSetup {
         feature = "pndr-local-network-candidate",
         feature = "local-fault-tests"
     ))]
+    pub(crate) fn setup_audit_capture_binding(&self, expected: &Expectation) -> Result<Id> {
+        let catalog = self.continuity_catalog()?;
+        if catalog.identity().map_err(catalog_error)? != *expected {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let data = self.load()?;
+        Ok(crate::wallet_recovery_package::root_capture_binding(
+            &data.root,
+            &data.catalog_key,
+            expected,
+        ))
+    }
+    #[cfg(all(
+        test,
+        feature = "pndr-local-network-candidate",
+        feature = "local-fault-tests"
+    ))]
     pub(crate) fn setup_audit_selected_password(
         &self,
         slot: [u8; 16],
