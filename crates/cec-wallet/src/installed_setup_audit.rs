@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use std::{env, io::Read};
 use zeroize::Zeroizing;
 
+#[path = "installed_setup_audit/s24.rs"]
 mod s24;
 
 const SLOT: [u8; 16] = *b"CECGUI-S13-PASS!";
