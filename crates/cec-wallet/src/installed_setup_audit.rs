@@ -403,7 +403,9 @@ fn audit() -> Result<()> {
         NativeNetwork::open_saved(destination, vault, current(), configuration, None)?;
     network.attach_native(&wallet, &session)?;
     let selected = wallet.selected(&session)?;
-    installation.existing_protection(&wallet, &session)?;
+    if !backup_audit {
+        installation.existing_protection(&wallet, &session)?;
+    }
     if has_method_audit || app_audit || backup_audit {
         result["enrolled_identity_sha256"] = json!(hex::encode(hash(&selected.original()?.0)));
         result["saved_recovery_binding"] = json!(hex::encode(selected.saved_recovery_binding()?));
@@ -434,6 +436,8 @@ fn audit() -> Result<()> {
         files::publish_new(&receiver, &package)?;
         result["receiving"] = data;
     } else if backup_audit {
+        // The stopped source has no provider route. The owning historical
+        // receiving check authenticates the original protection and kit/card.
         let clipboard = files::read(
             &path("CEC_S13_AUDIT_CLIPBOARD")?,
             crate::native_share::MAX_COMPLETE_BYTES,
