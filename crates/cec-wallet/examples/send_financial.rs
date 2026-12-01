@@ -70,6 +70,7 @@ const PASSWORD: &[u8] = b"S03 disposable local monetary test custody";
 static GUI_PAYMENT_PASSWORD: OnceLock<Vec<u8>> = OnceLock::new();
 static GUI_S18_INITIAL_ACTION_SECONDS: OnceLock<u64> = OnceLock::new();
 const S20_SHORT_INITIAL_ACTION_SECONDS: u64 = 1_800;
+const S21_SELECTION: &str = "cec-wallet-gui-s21-open-expiry-selection-v1";
 fn random() -> Id {
     random_package_id().unwrap()
 }
@@ -617,10 +618,11 @@ fn main() {
         if let Some(seconds) = short_action {
             assert_eq!(kind, Fixture::GuiS18);
             assert_eq!(seconds.as_u64(), Some(S20_SHORT_INITIAL_ACTION_SECONDS));
-            assert_eq!(
-                qualification["schema"],
-                "cec-wallet-gui-s20-renewal-selection-v1"
-            );
+            let (backing_prefix, first_run) = match qualification["schema"].as_str() {
+                Some("cec-wallet-gui-s20-renewal-selection-v1") => ("gui-s20-r1-", 3),
+                Some(S21_SELECTION) => ("gui-s21-r1-", 1),
+                _ => panic!("expected a purpose-bound short installation term"),
+            };
             assert_eq!(
                 qualification["archive_verifier"]["schema"],
                 "cec-wallet-gui-s20-fresh-archive-verifier-selection-v1"
@@ -642,12 +644,12 @@ fn main() {
                 .unwrap()
                 .to_str()
                 .unwrap()
-                .strip_prefix("gui-s20-r1-")
+                .strip_prefix(backing_prefix)
                 .unwrap();
             assert!(
                 suffix.len() == 2
                     && suffix.bytes().all(|byte| byte.is_ascii_digit())
-                    && suffix.parse::<u8>().unwrap() >= 3
+                    && suffix.parse::<u8>().unwrap() >= first_run
             );
         }
         if kind == Fixture::GuiS18 {
@@ -662,7 +664,7 @@ fn main() {
                 phase.get(1).map(String::as_str),
                 Some("gui-s18-audit" | "gui-s18-installed-audit"
                     | "gui-s18-installed-predispatch-audit" | "gui-s18-installed-outbox-audit"
-                    | "gui-s20-installed-retained-attempt")
+                    | "gui-s20-installed-retained-attempt" | "gui-s21-installed-expiry-audit")
             ));
         if uses_peer_password {
             let path = root().join("password");

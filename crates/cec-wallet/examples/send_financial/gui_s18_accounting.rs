@@ -195,6 +195,166 @@ fn open_installed_audit_owner(
     (setup, created, request)
 }
 
+pub(super) fn installed_expiry_audit(
+    env: &SetupEnvironment<'_>,
+    signed_height: u64,
+    signed_hash: &str,
+) {
+    use cec_wallet::native_network::{
+        NativeActivityBody, NativeActivityDirection, NativeActivityFilter,
+    };
+
+    let selection: Value = load("selection.json");
+    assert_eq!(selection["qualification"]["schema"], S21_SELECTION);
+    let path = root().join("public-retained/installation.json");
+    let installation_digest = sha(&path);
+    let install = InstalledSetup::load(&path, installation_digest).unwrap();
+    let (_, valid_until) = install.initial_managed_interval().unwrap();
+    assert!(now() >= valid_until);
+    let funding: Value = load("peer-incoming-settlement.json");
+    let funding_height = funding["height"].as_u64().unwrap();
+    let candidate = funding["candidate"].as_str().unwrap();
+    assert!(signed_height > funding_height + 1);
+    let replay = VerifiedReplay::replay(
+        &env.genesis,
+        env.history_helper,
+        env.engine_genesis,
+        env.history_blocks,
+        signed_height,
+    )
+    .unwrap();
+    let tip = replay.blocks().last().unwrap();
+    assert_eq!(tip.height, signed_height);
+    assert_eq!(hex::encode(tip.block_hash), signed_hash);
+
+    let (_setup, mut created, request) =
+        open_installed_audit_owner(env, &install, installation_digest);
+    let wallet = &created.wallet;
+    let session = &created.session;
+    let network = &created.network;
+    let account = &created.account;
+    let actor = request.directory.join("actor.sock");
+    assert!(!actor.exists());
+    let state = request.directory.join("runtime-client");
+    let client = Arc::new(wallet.runtime_client(session, &actor, &state).unwrap());
+    let reader = wallet
+        .open_retained_activity_owner(session, &env.genesis)
+        .unwrap();
+    let mut assets = network.asset_cache(wallet, session, account, None).unwrap();
+    assets
+        .acquire_retained(network, wallet, session, account, &reader, &replay)
+        .unwrap();
+    let snapshot = assets
+        .publish(network, |view| view.snapshot.unwrap())
+        .unwrap();
+    let principal = funding["principal"].as_u64().unwrap();
+    assert_eq!(
+        activity_fixture::cec_funding(&snapshot.balances),
+        (principal.into(), 0, principal.into())
+    );
+    assert!(
+        snapshot
+            .balances
+            .assets
+            .iter()
+            .all(|row| row.reserved_inputs.atomic().0 == 0)
+    );
+    let cut = snapshot.owner_checkpoint.unwrap();
+    assert!(funding_height < cut.height && cut.height < signed_height);
+
+    let window = network
+        .acquire_retained_activity(wallet, session, account, &client, None, &reader)
+        .unwrap();
+    let key = network
+        .publish_logical_activity_page(
+            wallet,
+            session,
+            account,
+            &client,
+            None,
+            &window,
+            &NativeActivityFilter::default(),
+            2,
+            None,
+            |page| {
+                assert!(page.next.is_none() && !page.coverage.may_have_more_owner_history);
+                assert!(!page.coverage.incoming_partial && !page.coverage.exact_originals_partial);
+                let [entry] = page.rows.as_slice() else {
+                    panic!("expected the sole exact funding import")
+                };
+                assert_eq!(entry.direction, NativeActivityDirection::Received);
+                assert_eq!(entry.transaction_id.as_deref(), Some(candidate));
+                entry.key
+            },
+        )
+        .unwrap();
+    network
+        .publish_logical_activity_detail(
+            wallet,
+            session,
+            account,
+            &client,
+            None,
+            &window,
+            &key,
+            |detail| {
+                let NativeActivityBody::Incoming(incoming) = &detail.body else {
+                    panic!("expected authenticated receipt facts")
+                };
+                let [output] = incoming.outputs.as_slice() else {
+                    panic!("expected one owned output")
+                };
+                assert_eq!(output.asset, NATIVE);
+                assert_eq!(
+                    output.output_index,
+                    funding["output_index"].as_u64().unwrap() as u16
+                );
+                assert_eq!(output.received_height, funding_height);
+                assert!(incoming.availability_cut.is_none());
+            },
+        )
+        .unwrap();
+
+    let mut approvals = 0;
+    for entry in fs::read_dir(&state).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .ends_with(".request.json")
+        {
+            let retained = client.load_retained_file(&path).unwrap();
+            if matches!(
+                retained.command(),
+                TypedRuntimeCommand::ContactPayment {
+                    operation: ContactCommand::Confirm { .. }
+                        | ContactCommand::Reserve { .. }
+                        | ContactCommand::Contribute { .. },
+                }
+            ) {
+                approvals += 1;
+            }
+        }
+    }
+    assert_eq!(approvals, 0);
+    assert_eq!(client.financial_dispatch_counts(), (0, 0));
+    let evidence = json!({
+        "schema": "cec-wallet-gui-s21-installed-stopped-accounting-v1",
+        "installation_sha256": hex::encode(installation_digest),
+        "funding_candidate": candidate, "funding_height": funding_height,
+        "funding_output_index": funding["output_index"], "owned_imports": 1,
+        "held_atoms": principal, "reserved_atoms": 0, "balance_cut": snapshot.balances.cut,
+        "authenticated_checkpoint": cut, "independent_signed_height": signed_height,
+        "independent_signed_hash": signed_hash, "retained_payment_approvals": approvals,
+        "auditor_dispatch_counts": [0, 0], "service_actor_started": false,
+    });
+    drop(client);
+    assert!(created.wallet.close().unwrap().is_none() && !actor.exists());
+    save("s21-installed-stopped-accounting.json", &evidence);
+}
+
 pub(super) fn installed_retained_attempt(
     env: &SetupEnvironment<'_>,
     original: &str,

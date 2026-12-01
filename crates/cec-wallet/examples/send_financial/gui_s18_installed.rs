@@ -50,6 +50,11 @@ pub(super) fn run(
         [flag, name, original, digest] if flag == "--phase" && name == "gui-s18-read-peer-original" => {
             read_peer_original(env, original, digest);
         }
+        [flag, name, signed_height, signed_hash]
+            if flag == "--phase" && name == "gui-s21-installed-expiry-audit" =>
+        {
+            accounting::installed_expiry_audit(env, signed_height.parse().unwrap(), signed_hash);
+        }
         [flag, name, review, approval] if flag == "--phase" && name == "gui-s18-renew-peer" => {
             let path = root().join("continuation-05/peer-renewal-approved.json");
             renew_peer(
@@ -215,6 +220,28 @@ fn read_peer_original(env: &SetupEnvironment<'_>, original: &str, request_sha256
     ).unwrap().unwrap();
     let candidate = observed.activity.transaction_id_hex.as_deref().unwrap();
     assert!(observed.proof_dispatched);
+    let selection: Value = load("selection.json");
+    if selection["qualification"]["schema"] == S21_SELECTION {
+        let signed: Value = load("peer-incoming-settlement.json");
+        let exact = owner.wallet.fixture_guarded_gui_s02_accounting(
+            &owner.session, env, hex::decode(original).unwrap().try_into().unwrap(),
+        ).unwrap();
+        assert_eq!(hex::encode(exact.candidate), candidate);
+        assert_eq!(exact.fees.original_request_sha256_hex, request_sha256);
+        assert_eq!(exact.fees.approved_fee, quote.fee);
+        assert_eq!(exact.fees.collected.as_ref().unwrap().checkpoint.height, signed["height"]);
+        let remainder = u128::from(OPENING - recipient.payment.amount - quote.fee);
+        assert_eq!(activity_fixture::cec_funding(&exact.balances), (remainder, 0, remainder));
+        assert_eq!(owner.wallet.fixture_gui_s02_guarded_reservation_count(&owner.session).unwrap(), 0);
+        assert_eq!(client.financial_dispatch_counts(), (0, 0));
+        save("s21-payer-stopped-accounting.json", &json!({
+            "schema": "cec-wallet-gui-s21-payer-stopped-accounting-v1",
+            "original": original, "request_sha256": request_sha256, "candidate": candidate,
+            "approved_principal_atoms": recipient.payment.amount, "collected_fee_atoms": quote.fee,
+            "opening_atoms": OPENING, "remainder_atoms": remainder, "reserved_atoms": 0,
+            "balance_cut": exact.balances.cut, "auditor_dispatch_counts": [0, 0],
+        }));
+    }
     save("peer-incoming-stopped-observation.json", &json!({
         "original":original, "request_sha256":request_sha256, "candidate":candidate,
         "recipient_package_sha256":prior["recipient_package_sha256"],
