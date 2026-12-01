@@ -701,6 +701,22 @@ def continued_cold_plan(owner, args):
                        recovery_exchange=True, exchange_path=exchange)
 
 
+def join_cold_services(stop_provider, retire_aliases, stop_native):
+    failures = []
+
+    def attempt(stage, action):
+        try:
+            return action()
+        except Exception as error:
+            failures.append((stage, error))
+
+    code = attempt("provider", stop_provider)
+    attempt("provider_aliases", retire_aliases)
+    if stop_native is not None:
+        attempt("native", stop_native)
+    return code, failures
+
+
 def resume_inside(owner, selected, expected, retained, record):
     con_path = record / "selection.json"
     con = read_json(con_path)
@@ -792,22 +808,31 @@ def resume_inside(owner, selected, expected, retained, record):
     except s20.StopRequested:
         pass
     finally:
-        code = owner.s13_setup.shut_down(provider, driver)
-        for name in owner.SOCKETS:
-            alias = root / "public-view/q" / name
-            if alias.exists():
-                need(stat.S_ISSOCK(alias.lstat().st_mode), "S23_RETAINED_PROVIDER_SOCKET_TYPE")
-                alias.unlink()
-        ctl.RECORD = record
-        if start_attempted:
+        def retire_aliases():
+            for name in owner.SOCKETS:
+                alias = root / "public-view/q" / name
+                if alias.exists():
+                    need(stat.S_ISSOCK(alias.lstat().st_mode), "S23_RETAINED_PROVIDER_SOCKET_TYPE")
+                    alias.unlink()
+
+        def stop_native():
+            ctl.RECORD = record
             try:
                 handover.stop()
             finally:
                 ctl.invoke(lab, [sys.executable, "-B", runner, "stop", "--run", owner.NATIVE], "native-stop", 90)
+
+        code, failures = join_cold_services(lambda: owner.s13_setup.shut_down(provider, driver), retire_aliases,
+                                            stop_native if start_attempted else None)
+        if failures:
+            write_json(record / "cleanup-failures.json", {stage: type(error).__name__ for stage, error in failures})
         sockets = [str(path.relative_to(root)) for role in owner.ROLES for path in (root / role).rglob("*")
                    if stat.S_ISSOCK(path.lstat().st_mode)]
+        native_stop = record / "native-stop.log"
         write_json(record / "joined.json", {"provider_exit": code, "sockets_remaining": sockets,
-                    "native_stop_sha256": owner.digest(record / "native-stop.log") if start_attempted else None})
+                    "native_stop_sha256": owner.digest(native_stop) if native_stop.is_file() else None})
+        if failures:
+            raise ExceptionGroup("S23 retained cleanup failed", [error for _, error in failures])
         need(code == 0 and not sockets, "S23_RETAINED_PROVIDER_JOINED")
 
 
