@@ -157,6 +157,11 @@ pub(super) fn run(
         {
             accounting::installed_receipt_audit(env, signed_height.parse().unwrap(), signed_hash);
         }
+        [flag, name, signed_height, signed_hash]
+            if flag == "--phase" && name == "gui-s23-installed-receipt-audit" =>
+        {
+            accounting::installed_warm_audit(env, signed_height.parse().unwrap(), signed_hash);
+        }
         _ => panic!("expected one selected S18 peer phase"),
     }
 }
@@ -274,6 +279,7 @@ fn read_peer_original(env: &SetupEnvironment<'_>, original: &str, request_sha256
     let accounting_name = match selection["qualification"]["schema"].as_str() {
         Some(S21_SELECTION) => Some(("s21-payer-stopped-accounting.json", "cec-wallet-gui-s21-payer-stopped-accounting-v1")),
         Some(S22_SELECTION) => Some(("s22-payer-initial-stopped-accounting.json", "cec-wallet-gui-s22-payer-initial-stopped-accounting-v1")),
+        Some(S23_SELECTION) => Some(("s23-payer-stopped-accounting.json", "cec-wallet-gui-s23-payer-stopped-accounting-v1")),
         _ => None,
     };
     if let Some((path, schema)) = accounting_name {

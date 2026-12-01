@@ -226,6 +226,8 @@ pub enum ClientTrustError {
     FutureAnchor,
     #[error("S07_CLIENT_TRUST_EXPIRED")]
     Expired,
+    #[error("S07_CLIENT_TRUST_ACQUISITION_RETIRED")]
+    Retired,
     #[error("S07_CLIENT_STAKING_PROJECTION_INVALID")]
     Staking,
     #[error(transparent)]
@@ -591,6 +593,20 @@ pub struct CurrentObservation {
     staking_authorities: Option<staking_observation::StakingAuthorities>,
     #[serde(skip_serializing_if = "Option::is_none")]
     continuity: Option<continuity::ContinuityReceipt>,
+}
+
+impl CurrentObservation {
+    pub fn state_height(&self) -> u64 {
+        self.state_height
+    }
+
+    pub fn evaluated_at(&self) -> ConsensusTime {
+        self.evaluated_at
+    }
+
+    pub fn expires_at(&self) -> ConsensusTime {
+        self.expires_at
+    }
 }
 
 /// Sealed, process-local authorization. No public fields, serde, Clone or
@@ -1127,6 +1143,28 @@ impl ClientTrust {
         clock: &mut impl ClientClock,
         deadline: Instant,
     ) -> Result<()> {
+        *self = self.renew_candidate(
+            genesis,
+            helper,
+            engine,
+            blocks,
+            header_height,
+            clock,
+            deadline,
+        )?;
+        Ok(())
+    }
+
+    fn renew_candidate(
+        &mut self,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        header_height: u64,
+        clock: &mut impl ClientClock,
+        deadline: Instant,
+    ) -> Result<Self> {
         self.same_context(genesis)?;
         let before = self.read_clock(clock)?;
         self.anchor.usable(before)?;
@@ -1159,13 +1197,10 @@ impl ClientTrust {
             Ok((replay, anchor))
         })();
         let after = self.read_clock(clock)?;
-        self.anchor.usable(after)?;
         let (replay, anchor) = work?;
+        self.anchor.usable(after)?;
         anchor.usable(after)?;
-        self.replay = replay;
-        self.anchor = anchor;
-        self.operator_duty = None;
-        Ok(())
+        Ok(self.replacement(replay, anchor, after))
     }
     /// Expired trust can recover only via a NEW independent expected pin and
     /// genuine verification. Keep known context, monotonic clock and fork facts.
@@ -1179,6 +1214,23 @@ impl ClientTrust {
         clock: &mut impl ClientClock,
         deadline: Instant,
     ) -> Result<()> {
+        *self =
+            self.rebootstrap_candidate(genesis, helper, engine, blocks, pin, clock, deadline)?;
+        Ok(())
+    }
+
+    /// Verify a replacement while keeping the selected replay and anchor intact.
+    /// Clock samples still belong to the existing verifier on refusal.
+    fn rebootstrap_candidate(
+        &mut self,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        pin: IndependentHeaderPin,
+        clock: &mut impl ClientClock,
+        deadline: Instant,
+    ) -> Result<Self> {
         self.same_context(genesis)?;
         if pin.identity != self.identity {
             return Err(ClientTrustError::Context);
@@ -1189,6 +1241,7 @@ impl ClientTrust {
             return Err(ClientTrustError::Pin);
         }
         let before = self.read_clock(clock)?;
+        let replay_started = (before >= self.anchor.expires).then(Instant::now);
         let work = Self::verify_pin(
             self.profile,
             genesis,
@@ -1198,6 +1251,13 @@ impl ClientTrust {
             &pin,
             deadline,
         );
+        if let Some(started) = replay_started {
+            let result = if work.is_ok() { "verified" } else { "refused" };
+            eprintln!(
+                "CEC_CHAIN_TRUST_RECOVERY_REPLAY elapsed_ms={} result={result}",
+                started.elapsed().as_millis()
+            );
+        }
         let after = self.read_clock(clock)?;
         let (replay, anchor) = work?;
         anchor.usable(before)?;
@@ -1207,10 +1267,18 @@ impl ClientTrust {
         {
             return Err(ClientTrustError::Pin);
         }
-        self.replay = replay;
-        self.anchor = anchor;
-        self.operator_duty = None;
-        Ok(())
+        Ok(self.replacement(replay, anchor, after))
+    }
+
+    fn replacement(&self, replay: VerifiedReplay, anchor: Anchor, last_now: ConsensusTime) -> Self {
+        Self {
+            profile: self.profile,
+            identity: self.identity.clone(),
+            replay,
+            anchor,
+            last_now,
+            operator_duty: None,
+        }
     }
 }
 

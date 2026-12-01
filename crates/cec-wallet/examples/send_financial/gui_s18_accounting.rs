@@ -200,7 +200,7 @@ pub(super) fn installed_expiry_audit(
     signed_height: u64,
     signed_hash: &str,
 ) {
-    installed_receipts_at_cut(env, signed_height, signed_hash, false);
+    installed_receipts_at_cut(env, signed_height, signed_hash, S21_SELECTION);
 }
 
 pub(super) fn installed_receipt_audit(
@@ -208,14 +208,18 @@ pub(super) fn installed_receipt_audit(
     signed_height: u64,
     signed_hash: &str,
 ) {
-    installed_receipts_at_cut(env, signed_height, signed_hash, true);
+    installed_receipts_at_cut(env, signed_height, signed_hash, S22_SELECTION);
+}
+
+pub(super) fn installed_warm_audit(env: &SetupEnvironment<'_>, signed_height: u64, signed_hash: &str) {
+    installed_receipts_at_cut(env, signed_height, signed_hash, S23_SELECTION);
 }
 
 fn installed_receipts_at_cut(
     env: &SetupEnvironment<'_>,
     signed_height: u64,
     signed_hash: &str,
-    renewed: bool,
+    schema: &str,
 ) {
     use cec_wallet::{
         asset_activity::{AssetActivityAssociation, AssetActivityCoverage},
@@ -227,17 +231,18 @@ fn installed_receipts_at_cut(
     };
 
     let selection: Value = load("selection.json");
-    let schema = if renewed {
-        S22_SELECTION
-    } else {
-        S21_SELECTION
-    };
     assert_eq!(selection["qualification"]["schema"], schema);
+    let renewed = schema == S22_SELECTION;
     let path = root().join("public-retained/installation.json");
     let installation_digest = sha(&path);
     let install = InstalledSetup::load(&path, installation_digest).unwrap();
     let (_, valid_until) = install.initial_managed_interval().unwrap();
-    assert!(now() >= valid_until);
+    if schema == S23_SELECTION {
+        assert!(now() < valid_until);
+        assert!(!root().join("admission/managed-successor-01.json").exists());
+    } else {
+        assert!(now() >= valid_until);
+    }
     let funding: Value = load("peer-incoming-settlement.json");
     let funding_height = funding["height"].as_u64().unwrap();
     let candidate = funding["candidate"].as_str().unwrap();
@@ -442,8 +447,12 @@ fn installed_receipts_at_cut(
     assert_eq!(approvals, 0);
     assert_eq!(client.financial_dispatch_counts(), (0, 0));
     let mut evidence = json!({
-        "schema": if renewed { "cec-wallet-gui-s22-installed-stopped-accounting-v1" }
-                  else { "cec-wallet-gui-s21-installed-stopped-accounting-v1" },
+        "schema": match schema {
+            S21_SELECTION => "cec-wallet-gui-s21-installed-stopped-accounting-v1",
+            S22_SELECTION => "cec-wallet-gui-s22-installed-stopped-accounting-v1",
+            S23_SELECTION => "cec-wallet-gui-s23-installed-stopped-accounting-v1",
+            _ => unreachable!(),
+        },
         "installation_sha256": hex::encode(installation_digest),
         "funding_candidate": candidate, "funding_height": funding_height,
         "funding_output_index": output_index, "funding_output_commitment": funding["recipient_commitment"],
@@ -483,10 +492,11 @@ fn installed_receipts_at_cut(
         evidence["signed_receipts"] = json!(receipt_pins);
     }
     assert!(created.wallet.close().unwrap().is_none() && !actor.exists());
-    let output = if renewed {
-        "s22-installed-receipt-accounting.json"
-    } else {
-        "s21-installed-stopped-accounting.json"
+    let output = match schema {
+        S21_SELECTION => "s21-installed-stopped-accounting.json",
+        S22_SELECTION => "s22-installed-receipt-accounting.json",
+        S23_SELECTION => "s23-installed-stopped-accounting.json",
+        _ => unreachable!(),
     };
     save(output, &evidence);
 }

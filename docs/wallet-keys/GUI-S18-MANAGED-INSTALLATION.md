@@ -107,6 +107,28 @@ issuer's secret. Configure the necessary encrypted receive ciphers
 on the two exact enrolled paths. Observe settlement, protection, recipient
 availability and reconciled original independently at their verified cuts.
 
+## Recover an expired chain observation
+
+The independently signed chain observation and the installed payment service
+term have separate deadlines. During a current payment term, a deliberate
+wallet Sync or incoming payment check may verify a new current pin after the
+old chain observation expires. The native installed owner uses the existing
+independent issuer and selected admission. The issuer publishes the same
+signature envelope and immutable pin bytes used for Start. A renewed term
+requires the existing renewal proposal digest in the signature and the
+authenticated funding-settlement successor in the replay.
+
+Keep the exact q process and owner active. Observe an authenticated current
+cut and let its real chain observation age out. Verify the refusal with the
+independent pin unavailable, then publish a fresh signed descendant and its
+signed successor. Retry the same ordinary acquisition and require a coherent
+signed and private scan cut before reporting availability. The old checkpoint,
+original admission, service deadline, custody and writer lease remain bound to
+this run. Await the peer's single independently approved original and retain
+its signed inclusion and successor. Use a fresh current pin for cold readback
+after normal close and a deliberate Start. Keep the wallet backup, provider,
+archive, writer and stopped-accounting protections in force.
+
 ## Direct release readiness
 
 The installed payment release reads financial readiness from the admitted

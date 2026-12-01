@@ -146,6 +146,8 @@ struct NativeClock {
     last_wall: Option<ConsensusTime>,
     #[cfg(test)]
     test_time: Option<ConsensusTime>,
+    #[cfg(test)]
+    test_samples: std::collections::VecDeque<ConsensusTime>,
 }
 impl NativeClock {
     fn new() -> Self {
@@ -154,6 +156,8 @@ impl NativeClock {
             last_wall: None,
             #[cfg(test)]
             test_time: BOOTSTRAP_TIME.with(|t| t.get()),
+            #[cfg(test)]
+            test_samples: std::collections::VecDeque::new(),
         }
     }
 }
@@ -162,7 +166,7 @@ impl ClientClock for NativeClock {
         #[cfg(not(test))]
         let wall = SystemClock.now()?;
         #[cfg(test)]
-        let wall = match self.test_time {
+        let wall = match self.test_samples.pop_front().or(self.test_time) {
             Some(time) => {
                 time.validate().map_err(|_| ClientTrustError::Clock)?;
                 time
@@ -693,49 +697,104 @@ impl NativeChainTrust {
         height: u64,
         deadline: Instant,
     ) -> Result<()> {
+        self.renew_guarded(engine, blocks, height, deadline, || true)
+    }
+
+    pub(crate) fn renew_guarded(
+        &self,
+        engine: &Path,
+        blocks: &Path,
+        height: u64,
+        deadline: Instant,
+        still_current: impl Fn() -> bool,
+    ) -> Result<()> {
+        if !still_current() {
+            return Err(NativeTrustError::Session);
+        }
         let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
         let Live { trust, clock, .. } = &mut *live;
-        trust.renew(
-            &self.genesis,
-            &self.helper,
-            engine,
-            blocks,
-            height,
-            clock,
-            deadline,
-        )?;
+        trust
+            .renew_guarded(
+                &self.genesis,
+                &self.helper,
+                engine,
+                blocks,
+                height,
+                clock,
+                deadline,
+                &still_current,
+            )
+            .map_err(transition_error)?;
         #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
         {
             live.operator_history = (engine.to_owned(), blocks.to_owned());
         }
-        Ok(())
+        if still_current() {
+            Ok(())
+        } else {
+            Err(NativeTrustError::Session)
+        }
     }
     pub(crate) fn rebootstrap(&self, input: &NativeTrustInput, deadline: Instant) -> Result<()> {
-        let pin = input.pin()?;
-        if input.helper != self.helper
-            || input.guard != self.guard
-            || input.additional_ancestor.is_some()
-        {
+        self.rebootstrap_guarded(input, deadline, || true)
+    }
+
+    pub(crate) fn rebootstrap_guarded(
+        &self,
+        input: &NativeTrustInput,
+        deadline: Instant,
+        still_current: impl Fn() -> bool,
+    ) -> Result<()> {
+        if input.helper != self.helper || input.guard != self.guard {
             return Err(NativeTrustError::Provisioning);
+        }
+        let both;
+        let ancestors = match (input.ancestor, input.additional_ancestor) {
+            (Some(original), Some(additional)) => {
+                both = [original, additional];
+                both.as_slice()
+            }
+            (None, Some(_)) => return Err(NativeTrustError::Provisioning),
+            (_, None) => input.ancestor.as_slice(),
+        };
+        let pin = input.pin()?;
+        if !still_current() {
+            return Err(NativeTrustError::Session);
         }
         let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
         let Live { trust, clock, .. } = &mut *live;
-        trust.rebootstrap(
-            &self.genesis,
-            &self.helper,
-            &input.engine,
-            &input.blocks,
-            pin,
-            clock,
-            deadline,
-        )?;
+        trust
+            .rebootstrap_with_ancestors(
+                &self.genesis,
+                &self.helper,
+                &input.engine,
+                &input.blocks,
+                pin,
+                clock,
+                deadline,
+                ancestors,
+                &still_current,
+            )
+            .map_err(transition_error)?;
         #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
         {
             live.operator_history = (input.engine.clone(), input.blocks.clone());
         }
-        Ok(())
+        if still_current() {
+            Ok(())
+        } else {
+            Err(NativeTrustError::Session)
+        }
     }
 }
+
+fn transition_error(error: ClientTrustError) -> NativeTrustError {
+    match error {
+        ClientTrustError::Retired => NativeTrustError::Session,
+        error => error.into(),
+    }
+}
+
 /// Chain-dependent current projections/effects need current trust. Only explicit
 /// historical/original lookups, local pause and cleanup may proceed while stale.
 pub(crate) fn requires_current(command: &crate::runtime_ipc::TypedRuntimeCommand) -> bool {

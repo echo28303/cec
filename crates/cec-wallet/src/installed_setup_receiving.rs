@@ -51,6 +51,10 @@ pub(crate) struct ManagedReceivingConnection {
 }
 
 impl ManagedReceivingConnection {
+    pub(super) fn term(&self) -> &TermSuccessor {
+        &self.term
+    }
+
     pub(super) fn new(
         term: TermSuccessor,
         installation: Id,

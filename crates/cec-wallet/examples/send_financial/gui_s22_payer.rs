@@ -37,7 +37,10 @@ fn read(path: &str) -> Vec<u8> {
 
 fn selected_until() -> (u64, u64, u64) {
     let selection: Value = load("selection.json");
-    assert_eq!(selection["qualification"]["schema"], S22_SELECTION);
+    assert!(matches!(
+        selection["qualification"]["schema"].as_str(),
+        Some(S22_SELECTION | S23_SELECTION)
+    ));
     let (origin, q_until) = original_action_interval();
     let p_seconds = selection["qualification"]["payer_action_seconds"]
         .as_u64()

@@ -457,25 +457,40 @@ impl GuardedClientTrust {
         clock: &mut impl ClientClock,
         deadline: Instant,
     ) -> Result<()> {
-        let mut monitored = FloorClock {
-            source: clock,
-            floor: Some(self.selected.time_floor),
-            high: None,
-        };
-        let result = self.trust.renew(
+        self.renew_guarded(
             genesis,
             helper,
             engine,
             blocks,
             header_height,
-            &mut monitored,
+            clock,
             deadline,
-        );
-        if let Err(error) = result {
-            return refuse(&mut self.files, &mut self.selected, monitored.high, error);
-        }
-        self.commit_trust(monitored.high.ok_or(ClientTrustError::Clock)?)?;
-        self.observe(monitored.source).map(|_| ())
+            || true,
+        )
+    }
+
+    pub fn renew_guarded(
+        &mut self,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        header_height: u64,
+        clock: &mut impl ClientClock,
+        deadline: Instant,
+        still_current: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        self.select_candidate(clock, still_current, true, |trust, monitored| {
+            trust.renew_candidate(
+                genesis,
+                helper,
+                engine,
+                blocks,
+                header_height,
+                monitored,
+                deadline,
+            )
+        })
     }
 
     pub fn rebootstrap(
@@ -488,32 +503,76 @@ impl GuardedClientTrust {
         clock: &mut impl ClientClock,
         deadline: Instant,
     ) -> Result<()> {
-        let mut monitored = FloorClock {
-            source: clock,
-            floor: Some(self.selected.time_floor),
-            high: None,
-        };
-        let result = self.trust.rebootstrap(
+        self.rebootstrap_with_ancestors(
             genesis,
             helper,
             engine,
             blocks,
             pin,
-            &mut monitored,
+            clock,
             deadline,
-        );
-        if let Err(error) = result {
-            return refuse(&mut self.files, &mut self.selected, monitored.high, error);
-        }
-        // Existing accepted fork/context facts constrain the genuine fresh
-        // replay as well as the in-memory trust's own prior anchor.
-        if let Err(error) =
+            &[],
+            || true,
+        )
+    }
+
+    /// Check installed history requirements and the owning acquisition before
+    /// selecting a freshly verified anchor in the held continuity guard.
+    pub fn rebootstrap_with_ancestors(
+        &mut self,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        pin: IndependentHeaderPin,
+        clock: &mut impl ClientClock,
+        deadline: Instant,
+        ancestors: &[(u64, Id)],
+        still_current: impl FnOnce() -> bool,
+    ) -> Result<()> {
+        self.select_candidate(clock, still_current, false, |trust, monitored| {
+            let candidate = trust
+                .rebootstrap_candidate(genesis, helper, engine, blocks, pin, monitored, deadline)?;
+            require_ancestors(&candidate.replay, candidate.anchor, ancestors)?;
+            Ok(candidate)
+        })
+    }
+
+    fn select_candidate<C: ClientClock>(
+        &mut self,
+        clock: &mut C,
+        still_current: impl FnOnce() -> bool,
+        require_old_current: bool,
+        verify: impl FnOnce(&mut ClientTrust, &mut FloorClock<'_, C>) -> Result<ClientTrust>,
+    ) -> Result<()> {
+        let mut monitored = FloorClock {
+            source: clock,
+            floor: Some(self.selected.time_floor),
+            high: None,
+        };
+        let result = (|| {
+            let mut candidate = verify(&mut self.trust, &mut monitored)?;
             self.selected
-                .enforce(&self.trust.identity, &self.trust.replay, self.trust.anchor)
-        {
-            return refuse(&mut self.files, &mut self.selected, monitored.high, error);
-        }
-        self.commit_trust(monitored.high.ok_or(ClientTrustError::Clock)?)?;
+                .enforce(&candidate.identity, &candidate.replay, candidate.anchor)?;
+            if !still_current() {
+                return Err(ClientTrustError::Retired);
+            }
+            let now = candidate.read_clock(&mut monitored)?;
+            if require_old_current {
+                self.trust.anchor.usable(now)?;
+            }
+            candidate.anchor.usable(now)?;
+            let record = Record::from_trust(&candidate, self.selected.next_revision()?, now)?;
+            Ok((candidate, record))
+        })();
+        let (candidate, record) = match result {
+            Ok(value) => value,
+            Err(error) => {
+                return refuse(&mut self.files, &mut self.selected, monitored.high, error);
+            }
+        };
+        self.select_record(record)?;
+        self.trust = candidate;
         self.observe(monitored.source).map(|_| ())
     }
 
@@ -526,6 +585,9 @@ impl GuardedClientTrust {
     }
     fn commit_trust(&mut self, floor: ConsensusTime) -> Result<()> {
         let next = Record::from_trust(&self.trust, self.selected.next_revision()?, floor)?;
+        self.select_record(next)
+    }
+    fn select_record(&mut self, next: Record) -> Result<()> {
         // Equal facts/time still validate the named files and resync a prior
         // uncertain acknowledgment; avoid a new revision/fsync on every read.
         if self.selected.same_facts(&next) && self.selected.time_floor == next.time_floor {

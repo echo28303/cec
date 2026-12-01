@@ -3935,6 +3935,23 @@ impl OwnerRuntimeHandle {
             .requests
             .map(|request| request.checked(context.network))
             .transpose()?;
+        let installed_chain = protected.is_some()
+            && authority.is_some()
+            && genesis
+                .ledger()
+                .descriptor()
+                .local_pndr_authorization()
+                .is_some_and(|permit| {
+                    use cec_core::pndr_dpos_s06_binding::{
+                        GUI_S18_AUTHORIZATION_SCHEMA, GUI_S18_R1_BINDING_SCHEMA, GUI_S18_R1_ROOT,
+                        financial_owner_root,
+                    };
+                    permit.manifest()["schema_version"] == GUI_S18_AUTHORIZATION_SCHEMA
+                        && permit.manifest()["pndr_binding"]["schema_version"]
+                            == GUI_S18_R1_BINDING_SCHEMA
+                        && config.owner_root
+                            == financial_owner_root(Path::new(GUI_S18_R1_ROOT), "q")
+                });
         let mut backend = PndrOwnerBackend::new_protected(
             wallet,
             view,
@@ -3957,6 +3974,7 @@ impl OwnerRuntimeHandle {
                 history_target: config.history_target,
                 observation_deadline,
                 managed_gui_swap,
+                installed_chain,
                 requests,
                 escrow_worker,
                 swap_external: config.swap_external.clone(),

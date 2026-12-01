@@ -288,6 +288,8 @@ pub struct NativeWallet {
     #[cfg(feature = "pndr-local-network-candidate")]
     pub(crate) managed_receiving_connection: Option<crate::installed_setup::ManagedReceivingConnection>,
     #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) managed_chain_binding: Option<crate::installed_setup::ManagedChainBinding>,
+    #[cfg(feature = "pndr-local-network-candidate")]
     shared_writer: Option<shared_writer::SelectedUse>,
     pub(crate) configuration_generation: u64,
     pub(crate) views: NativeViews,
@@ -566,6 +568,33 @@ impl NativeWallet {
             .check_session(session)
             .map_err(|_| NativeTrustError::Session)
     }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn transition_installed_chain_trust(
+        &self,
+        session: &Session,
+        transition: impl FnOnce(
+            &crate::native_chain_trust::NativeChainTrust,
+        ) -> std::result::Result<(), NativeTrustError>,
+    ) -> std::result::Result<cec_abci::client_trust::CurrentObservation, NativeTrustError> {
+        self.authority
+            .check_session(session)
+            .map_err(|_| NativeTrustError::Session)?;
+        self.authority
+            .retire_chain_grants()
+            .map_err(|_| NativeTrustError::Session)?;
+        let chain = self
+            .authority
+            .chain_trust()
+            .map_err(|_| NativeTrustError::Session)?
+            .ok_or(NativeTrustError::Required)?;
+        let result = transition(&chain);
+        self.authority
+            .retire_chain_grants()
+            .map_err(|_| NativeTrustError::Session)?;
+        result?;
+        self.current_chain_observation(session)
+    }
+
     fn from_authenticated(
         directory: &Path,
         vault_id: Id,
@@ -606,6 +635,8 @@ impl NativeWallet {
                 runtime: None,
                 #[cfg(feature = "pndr-local-network-candidate")]
                 managed_receiving_connection: None,
+                #[cfg(feature = "pndr-local-network-candidate")]
+                managed_chain_binding: None,
                 #[cfg(feature = "pndr-local-network-candidate")]
                 shared_writer: None,
                 configuration_generation: generation,
@@ -1286,6 +1317,7 @@ impl NativeWallet {
         {
             self.shared_writer = None;
             self.managed_receiving_connection = None;
+            self.managed_chain_binding = None;
         }
         self.cleanup_failed |= local_node_failed;
         match stopped {

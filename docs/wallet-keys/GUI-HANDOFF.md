@@ -158,6 +158,17 @@ assertions and renderer reports never recreate chain permission. Recovered-maste
 adapters share the retained-guard gate and cannot select Create. Exact consent,
 account/session/CURRENT and the existing timer policy remain unchanged.
 
+An already active managed installation may recover a concretely expired
+chain observation through ordinary explicit acquisition. The installed owner
+revalidates the exact admission and selected terms, checks the issuer-signed
+pin envelope, and replays into the original guard with the installed
+checkpoint and any renewal funding successor. It rechecks the live account,
+session, workspace, route and signed service deadline before returning. A
+fresh coherent native Sync and private scan govern current availability.
+Ephemeral chain grants, queued work and current presentations retire across
+the change. The protected draft and exact original records remain with the
+same owner.
+
 The [B06 contract](../dpos-b06-operational-trust.md) records the normal-host
 signed-history evidence, genuine admitted local financial caller and actual saved-kit
 recovered Start. B06 passes at this local scope; whole X01 and other wallet permissions

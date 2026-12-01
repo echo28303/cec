@@ -244,3 +244,161 @@ fn funding_ancestor_rejects_substituted_signed_history_hash_without_guard_change
     assert_ne!(fs::read(&selected_guard).unwrap(), before);
     assert!(!guard.join("stage").exists());
 }
+
+#[test]
+#[ignore = "requires independently selected S20 signed H10/H36 ancestry and H11/H44 pins"]
+fn expired_live_trust_requires_both_signed_ancestors_before_selection() {
+    let root = PathBuf::from(std::env::var_os("CEC_S20_FUNDING_ANCESTOR_CASE").unwrap());
+    assert!(root.is_absolute() && root == root.canonicalize().unwrap());
+    let selected: FundingAncestorSelection =
+        serde_json::from_slice(&fs::read(root.join("selection.json")).unwrap()).unwrap();
+    let genesis = load_public_genesis(
+        &root,
+        selected.engine,
+        selected.configuration,
+        selected.permit,
+        selected.observer,
+    );
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let guard = root.join(format!(
+        "warm-rebootstrap-guard-{}-{nonce}",
+        std::process::id()
+    ));
+    let input = |pin, height, mode| {
+        NativeTrustInput::new(
+            pin,
+            "independently selected stopped S20 public history".into(),
+            root.join(format!("independent-pin-{height}.json")),
+            root.join("cec-engine-observer"),
+            root.join("engine-genesis.json"),
+            root.join("history"),
+            guard.clone(),
+            mode,
+        )
+        .unwrap()
+        .with_required_ancestor(10, selected.original_ancestor)
+    };
+    let deadline = || Instant::now() + Duration::from_secs(90);
+    let initial = input(selected.initial_pin, 11, GuardMode::Create);
+    let initial_now = ConsensusTime {
+        seconds: selected.initial_anchor_time.seconds.checked_add(1).unwrap(),
+        ..selected.initial_anchor_time
+    };
+    let chain = test_bootstrap_clock(initial_now, || {
+        NativeChainTrust::bootstrap(genesis, &initial, deadline())
+    })
+    .unwrap();
+    let observed = chain.observe().unwrap();
+    assert_eq!(observed.state_height(), 10);
+    let expiry = observed.expires_at();
+    let just_before = ConsensusTime {
+        seconds: expiry.seconds - 1,
+        ..expiry
+    };
+    chain
+        .live
+        .lock()
+        .unwrap()
+        .clock
+        .test_samples
+        .extend([just_before, just_before, expiry]);
+    let guard_path = guard.join("selected");
+    let before_renew = fs::read(&guard_path).unwrap();
+    assert!(matches!(
+        chain.renew(
+            &root.join("engine-genesis.json"),
+            &root.join("history"),
+            44,
+            deadline()
+        ),
+        Err(NativeTrustError::Verification(ClientTrustError::Expired))
+    ));
+    assert_ne!(fs::read(&guard_path).unwrap(), before_renew);
+    assert!(!guard.join("stage").exists());
+    chain.set_test_time(Some(expiry)).unwrap();
+    assert!(matches!(
+        chain.observe(),
+        Err(NativeTrustError::Verification(ClientTrustError::Expired))
+    ));
+    let before = fs::read(&guard_path).unwrap();
+    chain
+        .live
+        .lock()
+        .unwrap()
+        .clock
+        .test_samples
+        .push_back(just_before);
+    assert!(matches!(
+        chain.observe(),
+        Err(NativeTrustError::Verification(ClientTrustError::ClockRollback))
+    ));
+    assert!(matches!(
+        chain.rebootstrap(&input(selected.initial_pin, 11, GuardMode::Open), deadline()),
+        Err(NativeTrustError::Verification(ClientTrustError::Expired))
+    ));
+    assert_eq!(fs::read(&guard_path).unwrap(), before);
+    let next = |funding_hash| {
+        input(selected.current_pin, 44, GuardMode::Open)
+            .with_additional_required_ancestor(36, funding_hash)
+    };
+
+    let mut wrong_original = selected.original_ancestor;
+    wrong_original[0] ^= 1;
+    let mut wrong_funding = selected.funding_ancestor;
+    wrong_funding[0] ^= 1;
+    for refused in [
+        next(wrong_funding),
+        next(selected.funding_ancestor).with_required_ancestor(10, wrong_original),
+        next(selected.funding_ancestor)
+            .with_additional_required_ancestor(10, selected.funding_ancestor),
+    ] {
+        assert!(matches!(
+            chain.rebootstrap(&refused, deadline()),
+            Err(NativeTrustError::Verification(ClientTrustError::Pin))
+        ));
+        assert_eq!(fs::read(&guard_path).unwrap(), before);
+        assert!(!guard.join("stage").exists());
+    }
+    let still_selected = std::cell::Cell::new(true);
+    let successor = next(selected.funding_ancestor);
+    assert!(matches!(
+        chain.rebootstrap_guarded(&successor, deadline(), || still_selected.replace(false)),
+        Err(NativeTrustError::Session)
+    ));
+    assert_eq!(fs::read(&guard_path).unwrap(), before);
+    assert!(matches!(
+        chain.observe(),
+        Err(NativeTrustError::Verification(ClientTrustError::Expired))
+    ));
+    assert!(matches!(
+        chain.rebootstrap(&input([0x55; 32], 44, GuardMode::Open), deadline()),
+        Err(NativeTrustError::Provisioning)
+    ));
+    assert_eq!(fs::read(&guard_path).unwrap(), before);
+
+    chain.rebootstrap(&successor, deadline()).unwrap();
+    let current = chain.observe().unwrap();
+    assert_eq!(current.state_height(), 43);
+    let current_expiry = current.expires_at();
+    let observed = serde_json::to_value(current).unwrap();
+    assert_eq!(observed["anchor_height"].as_u64(), Some(44));
+    assert_eq!(
+        observed["anchor_time"],
+        serde_json::to_value(selected.current_anchor_time).unwrap()
+    );
+    assert_ne!(fs::read(&guard_path).unwrap(), before);
+    assert!(!guard.join("stage").exists());
+    let selected_bytes = fs::read(&guard_path).unwrap();
+    chain.set_test_time(Some(current_expiry)).unwrap();
+    fs::write(guard.join("unexpected"), b"owned scratch guard test").unwrap();
+    assert!(matches!(
+        chain.observe(),
+        Err(NativeTrustError::Verification(ClientTrustError::Guard(_)))
+    ));
+    assert_eq!(fs::read(&guard_path).unwrap(), selected_bytes);
+    drop(chain);
+    fs::remove_dir_all(guard).unwrap();
+}

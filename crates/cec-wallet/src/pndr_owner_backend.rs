@@ -374,6 +374,7 @@ pub(crate) struct PndrOwnerBackendConfig {
     /// Original caller allowance; history turns must not reset it to 120s.
     pub(crate) observation_deadline: Option<Instant>,
     pub(crate) managed_gui_swap: bool,
+    pub(crate) installed_chain: bool,
     pub(crate) requests: Option<RequestRuntime>,
 }
 #[derive(Serialize, Deserialize)]
@@ -645,6 +646,7 @@ pub(crate) struct ChainDispatch {
     state_hash: Id,
     root: Id,
     epoch: u64,
+    exact_snapshot: bool,
 }
 impl ChainDispatch {
     pub(crate) fn capture_startup(
@@ -669,6 +671,7 @@ impl ChainDispatch {
             state_hash,
             root,
             epoch,
+            exact_snapshot: true,
         };
         chain.check()?;
         Ok(chain)
@@ -703,16 +706,23 @@ impl ChainDispatch {
     pub(crate) fn check(&self) -> Result<()> {
         self.gate
             .check_chain_epoch(self.epoch)
-            .and_then(|()| {
-                self.gate.check_chain_snapshot(
-                    &self.genesis,
-                    self.height,
-                    self.state_hash,
-                    self.root,
-                )
-            })
-            .and_then(|()| self.gate.check_chain_epoch(self.epoch))
-            .map_err(|_| WalletError::RecoveryGuarded)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        if self.exact_snapshot {
+            self.gate
+                .check_chain_snapshot(&self.genesis, self.height, self.state_hash, self.root)
+                .map_err(|_| WalletError::RecoveryGuarded)?;
+            self.gate
+                .check_chain_epoch(self.epoch)
+                .map_err(|_| WalletError::RecoveryGuarded)?;
+        } else if self
+            .gate
+            .chain_epoch()
+            .map_err(|_| WalletError::RecoveryGuarded)?
+            != self.epoch
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
     }
 }
 
@@ -9301,7 +9311,7 @@ impl PndrOwnerBackend {
     fn current_chain_selected(&self) -> bool {
         let ledger = self.config.staking_genesis.ledger();
         let descriptor = ledger.descriptor();
-        if descriptor.dpos_authority_continuity() {
+        if self.config.installed_chain || descriptor.dpos_authority_continuity() {
             return true;
         }
         #[cfg(feature = "pndr-local-network-candidate")]
@@ -9325,6 +9335,9 @@ impl PndrOwnerBackend {
         }
     }
     fn chain_dispatch(&self) -> Result<Option<ChainDispatch>> {
+        self.chain_dispatch_for_acquisition(false)
+    }
+    fn chain_dispatch_for_acquisition(&self, acquisition: bool) -> Result<Option<ChainDispatch>> {
         if !self.current_chain_selected() {
             return Ok(None);
         }
@@ -9342,11 +9355,24 @@ impl PndrOwnerBackend {
             height: self.view.height(),
             state_hash: self.view.state_hash(),
             root: self.view.root(),
+            // Installed acquisition can run while the actor is still
+            // applying the verified suffix behind the independent pin.
+            exact_snapshot: !self.config.installed_chain || !acquisition,
         };
         chain.check()?;
         Ok(Some(chain))
     }
     pub(crate) fn check_chain_start(&self) -> Result<()> {
+        if self.config.installed_chain {
+            ChainDispatch::capture_startup(
+                self.authority
+                    .as_ref()
+                    .ok_or(WalletError::RecoveryGuarded)?
+                    .clone(),
+                self.config.staking_genesis.clone(),
+            )?;
+            return Ok(());
+        }
         let descriptor = self.config.staking_genesis.ledger().descriptor();
         if descriptor.dpos_b06_local()
             || descriptor.dpos_b04_local()
@@ -9376,12 +9402,40 @@ impl PndrOwnerBackend {
             || self.snapshot_jobs.active_plan().is_some()
     }
     fn stage_chain_work(&mut self, command: &TypedRuntimeCommand) -> Result<()> {
-        let Some(chain) = self.chain_dispatch()? else {
+        let Some(chain) = self.chain_dispatch_for_acquisition(acquisition_command(command))? else {
             return Ok(());
         };
         // Renewal alone cannot revive queued work. Exact fresh user consent
         // may reselect only a previously audited original in this new epoch.
         if self.chain_work_epoch != Some(chain.epoch) {
+            if self.config.installed_chain {
+                if self.inflight.is_some() {
+                    return Err(WalletError::Busy);
+                }
+                // Retire process-local grants and scan turns. An old financial
+                // original stays deferred for its existing reconciliation path.
+                self.control_jobs.clear();
+                self.snapshot_jobs.clear();
+                self.protection_slot = None;
+                self.protection_target = None;
+                self.discover_requested = false;
+                self.request_discover_requested = false;
+                self.discovery_counts = None;
+                self.last_discovery = None;
+                let request = self.request_work.take();
+                self.defer_request_work(request);
+                self.request_discover_requested = false;
+                self.request_deferred = true;
+                self.defer_pending(&WalletError::RecoveryGuarded);
+                #[cfg(feature = "pndr-local-network-candidate")]
+                {
+                    self.staking_proof = None;
+                    self.staking_submit = None;
+                }
+                self.staking_inflight = None;
+                self.chain_work_epoch = Some(chain.epoch);
+                return Ok(());
+            }
             #[cfg(feature = "pndr-local-network-candidate")]
             if let TypedRuntimeCommand::Staking { operation } = command {
                 let continuation = match operation {
@@ -9519,6 +9573,16 @@ impl PndrOwnerBackend {
         }))
     }
 }
+fn acquisition_command(command: &TypedRuntimeCommand) -> bool {
+    matches!(
+        command,
+        TypedRuntimeCommand::Sync
+            | TypedRuntimeCommand::ContactPayment {
+                operation: Command::Discover { .. }
+            }
+    )
+}
+
 // A complete 60-second helper audit plus the existing 15-second Stop reserve.
 // This prevents new intake at the tail; it does not interrupt an active audit.
 fn receive_discovery_has_headroom(deadline: Option<Instant>, now: Instant) -> bool {
@@ -10279,6 +10343,7 @@ impl Backend for PndrOwnerBackend {
             &request.command,
             TypedRuntimeCommand::ContactPayment { operation: Command::Confirm { .. } }
         );
+        let acquisition = acquisition_command(&request.command);
         if !self.config.s18_peer_intake
             && matches!(
                 request.command,
@@ -10298,7 +10363,7 @@ impl Backend for PndrOwnerBackend {
         }
         if self.current_chain_selected()
             && crate::native_chain_trust::requires_current(&request.command)
-            && self.chain_dispatch().is_err()
+            && self.chain_dispatch_for_acquisition(acquisition).is_err()
         {
             if confirming {
                 eprintln!("PNDR_CONFIRM stage=execute_chain status=FAIL class=current_chain");
@@ -10457,7 +10522,7 @@ impl Backend for PndrOwnerBackend {
         // commands must match the selected sealed F snapshot after any wait.
         if self.current_chain_selected()
             && crate::native_chain_trust::requires_current(&request.command)
-            && self.chain_dispatch().is_err()
+            && self.chain_dispatch_for_acquisition(acquisition).is_err()
         {
             if confirming {
                 eprintln!("PNDR_CONFIRM stage=refreshed_chain status=FAIL class=current_chain");
@@ -10492,17 +10557,25 @@ impl Backend for PndrOwnerBackend {
             _ => None,
         };
         if self.current_chain_selected()
+            && (!self.config.installed_chain
+                || crate::native_chain_trust::requires_current(&request.command))
             && matches!(
                 crate::interactive_authority::classify(&request.command),
                 crate::interactive_authority::ActionClass::Ordinary
                     | crate::interactive_authority::ActionClass::Sensitive
             )
-            && self.stage_chain_work(&request.command).is_err()
         {
-            if confirming {
-                eprintln!("PNDR_CONFIRM stage=effect_epoch status=FAIL class=current_chain");
+            if let Err(error) = self.stage_chain_work(&request.command) {
+                if confirming {
+                    eprintln!("PNDR_CONFIRM stage=effect_epoch status=FAIL class=current_chain");
+                }
+                let code = if matches!(error, WalletError::Busy) {
+                    ResponseCode::TransportBusy
+                } else {
+                    ResponseCode::ChainTrustGuarded
+                };
+                return Ok(RuntimeResponse::refused(code));
             }
-            return Ok(RuntimeResponse::refused(ResponseCode::ChainTrustGuarded));
         }
         let requires_current = crate::native_chain_trust::requires_current(&request.command);
         let fixed_create = matches!(
@@ -10532,7 +10605,10 @@ impl Backend for PndrOwnerBackend {
             refreshed.is_ok()
         );
         refreshed.map_err(|error| terminal_backend_error("execute_after_refresh", &error))?;
-        if self.current_chain_selected() && requires_current && self.chain_dispatch().is_err() {
+        if self.current_chain_selected()
+            && requires_current
+            && self.chain_dispatch_for_acquisition(acquisition).is_err()
+        {
             if confirming {
                 eprintln!("PNDR_CONFIRM stage=reply_chain status=FAIL class=current_chain");
             }
@@ -10601,9 +10677,21 @@ impl Backend for PndrOwnerBackend {
             self.note_confirm_work_block(ConfirmWorkBlock::ProtectionLane);
             return Ok(None);
         }
+        // A quiescent installed owner has no chain-bound work to sample.
+        if self.config.installed_chain && !self.chain_work_pending() {
+            return Ok(None);
+        }
         // No current permission survives an expiry or selected trust change.
         // Refusal leaves original operations and their input locks intact.
-        let chain = match self.chain_dispatch() {
+        let acquisition = self
+            .pending
+            .as_ref()
+            .is_none_or(|pending| pending.phase == Phase::Deferred)
+            && !self.staking_busy()
+            && (self.pending_request.is_none() || self.request_deferred)
+            && self.control_jobs.active_plan().is_none()
+            && self.snapshot_jobs.active_plan().is_none();
+        let chain = match self.chain_dispatch_for_acquisition(acquisition) {
             Ok(chain) => chain,
             Err(_) => {
                 self.note_confirm_work_block(ConfirmWorkBlock::CurrentChain);
@@ -11641,8 +11729,14 @@ impl Backend for PndrOwnerBackend {
             self.staking_inflight = None;
             return Ok(Apply::DeferredRetained);
         }
+        let acquisition = matches!(
+            &result,
+            WorkerResult::Network(Ok(OwnerNetworkResult::Discovered(_)
+                | OwnerNetworkResult::Request { command: None, .. }))
+        ) || (ticket.id == self.policy_id
+            && matches!(&result, WorkerResult::Network(Err(_))));
         if self.current_chain_selected()
-            && !matches!(self.chain_dispatch(), Ok(Some(chain)) if self.chain_work_epoch == Some(chain.epoch))
+            && !matches!(self.chain_dispatch_for_acquisition(acquisition), Ok(Some(chain)) if self.chain_work_epoch == Some(chain.epoch))
         {
             self.staking_inflight = None;
             return Ok(Apply::DeferredRetained);
@@ -11993,6 +12087,14 @@ impl Backend for PndrOwnerBackend {
                             |_| eprintln!("PNDR_OWNER_HISTORY stage=BEFORE_IMPORT class=DEADLINE"),
                         )?;
                     }
+                    if self.config.installed_chain {
+                        let chain = self
+                            .chain_dispatch_for_acquisition(true)?
+                            .ok_or(WalletError::RecoveryGuarded)?;
+                        if self.chain_work_epoch != Some(chain.epoch) {
+                            return Err(WalletError::RecoveryGuarded);
+                        }
+                    }
                     let imported = self.services.import_discovered(
                         &mut self.wallet,
                         &mut self.view,
@@ -12053,7 +12155,7 @@ impl Backend for PndrOwnerBackend {
         );
         refreshed.map_err(|_| ActorError::Backend)?;
         if self.current_chain_selected()
-            && !matches!(self.chain_dispatch(), Ok(Some(chain)) if self.chain_work_epoch == Some(chain.epoch))
+            && !matches!(self.chain_dispatch_for_acquisition(acquisition), Ok(Some(chain)) if self.chain_work_epoch == Some(chain.epoch))
         {
             return Ok(Apply::DeferredRetained);
         }

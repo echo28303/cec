@@ -72,6 +72,16 @@ replay. Known context/fork/time facts survive both paths. Refresh retires epheme
 previews/approvals and queued epochs, without locking custody or changing any
 money terms. Fresh trust cannot revive an old approval.
 
+The installed payment owner may use an independently signed pin after an
+explicit acquisition encounters concrete observation expiry. Recovery verifies
+the candidate prefix and successor, enrolled checkpoint and any selected
+funding-settlement successor before durable guard selection. The last checked
+clock and signed continuity floors still apply on refusal. The owner and
+workspace are checked around replay and publication. Currentness is sampled
+again after slow work and grants issued under the earlier chain epoch remain
+retired. The exact service admission and its deadline continue to govern
+the active actor.
+
 A small `chain-trust-binding` stores only the selected host continuity path and
 chain identity. It duplicates no accepted fork, anchor or clock floor. Initial
 creation is selected explicitly and binding is committed only after verification;
