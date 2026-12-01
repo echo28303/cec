@@ -4657,8 +4657,8 @@ impl PndrOwnerBackend {
                 }
                 Ok(response)
             }
-            TypedRuntimeCommand::CommandStatus { command_id } => {
-                self.commands(TypedRuntimeCommand::ContactPayment {
+            TypedRuntimeCommand::CommandStatus { command_id } => self.commands(
+                TypedRuntimeCommand::ContactPayment {
                     operation: Command::Query { command_id },
                 },
                 None,

@@ -309,7 +309,6 @@ impl NativeChainTrust {
     }
     /// Include the verified native block so managed scans can bind their overlap
     /// to the exact signed cut, even if their retained private state is ahead.
-    #[cfg(feature = "pndr-local-network-candidate")]
     pub(crate) fn startup_cut_block(
         &self,
         genesis: &ApplicationGenesis,
