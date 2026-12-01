@@ -208,7 +208,7 @@ pub struct InstalledManaged {
 pub(crate) struct ManagedChainBinding {
     installation: Id,
     account: Id,
-    route_revision: u64,
+    direct_route: Option<Id>,
     client: Id,
     admission: AdmissionFiles,
     deadline: Instant,
@@ -1550,9 +1550,12 @@ impl InstalledSetup {
                 .managed_identity()
                 .map_err(|_| WalletError::RecoveryGuarded)?;
             let (_, account, _, _) = network.receiving_binding(wallet, session, account)?;
-            Ok((client, client_id, account))
+            let direct_route = self
+                .selected(wallet, session)?
+                .installed_direct_service_binding()?;
+            Ok((client, client_id, account, direct_route))
         })();
-        let (client, client_id, account) = match started {
+        let (client, client_id, account, direct_route) = match started {
             Ok(started) => started,
             Err(error) => {
                 wallet.lock()?;
@@ -1566,7 +1569,7 @@ impl InstalledSetup {
         wallet.managed_chain_binding = Some(ManagedChainBinding {
             installation: self.selection,
             account,
-            route_revision,
+            direct_route,
             client: client_id,
             admission: admission.files,
             deadline,
@@ -1704,9 +1707,9 @@ impl InstalledSetup {
         if account != binding.account
             || client_id != binding.client
             || selected
-                .direct_service_route_revision()
+                .installed_direct_service_binding()
                 .map_err(unavailable)?
-                != binding.route_revision
+                != binding.direct_route
         {
             return Err(ManagedChainTrustError::Unavailable);
         }
@@ -1779,9 +1782,9 @@ impl InstalledSetup {
             if digest(&selected) != binding.installation
                 || wallet.runtime_is_finished()
                 || selected_owner
-                    .direct_service_route_revision()
+                    .installed_direct_service_binding()
                     .map_err(unavailable)?
-                    != binding.route_revision
+                    != binding.direct_route
             {
                 return Err(ManagedChainTrustError::Unavailable);
             }

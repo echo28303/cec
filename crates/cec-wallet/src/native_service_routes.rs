@@ -104,6 +104,12 @@ impl ServicePreference {
         Ok(hash(&encode(&("service-route-v1", self))?))
     }
 
+    fn matches_owner(&self, custody: Id, owner: Id, context: AccountContext) -> bool {
+        self.account.custody == custody
+            && self.account.owner == owner
+            && self.account.context == context.into()
+    }
+
     pub(super) fn apply(self, state: &mut State) {
         state
             .history_routes
@@ -144,16 +150,52 @@ pub(crate) fn stored_tor_required(
     owner: Id,
     context: AccountContext,
 ) -> Result<bool> {
-    let state: super::State =
+    let state = stored_service_state(snapshot_bytes)?;
+    Ok(state.history_routes.iter().any(|preference| {
+        preference.matches_owner(custody, owner, context)
+            && preference.transport == ServiceTransport::TorRequired
+    }))
+}
+
+/// Scope the live Direct binding to the authenticated route-changing intents.
+/// A later selection of the same network or preference has a new operation ID.
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) fn stored_direct_service_binding(
+    snapshot_bytes: &[u8],
+    custody: Id,
+    owner: Id,
+    context: AccountContext,
+    last_operation: impl Fn(Id) -> Option<Id>,
+) -> Result<Id> {
+    let state = stored_service_state(snapshot_bytes)?;
+    require(state.selected.context == context.into())?;
+    let selection = state.selected.intent()?;
+    let mut preferences = Vec::new();
+    for preference in state
+        .history_routes
+        .iter()
+        .filter(|preference| preference.matches_owner(custody, owner, context))
+    {
+        if preference.transport != ServiceTransport::Direct {
+            return Err(WalletError::ServiceTransportRequired);
+        }
+        let intent = preference.intent()?;
+        preferences.push((intent, last_operation(intent)));
+    }
+    Ok(hash(&encode(&(
+        "installed-live-direct-v1",
+        selection,
+        last_operation(selection),
+        preferences,
+    ))?))
+}
+
+fn stored_service_state(snapshot_bytes: &[u8]) -> Result<State> {
+    let state: State =
         serde_json::from_slice(snapshot_bytes).map_err(|_| WalletError::RecoveryGuarded)?;
     state.validate()?;
     require(encode(&state)? == snapshot_bytes)?;
-    Ok(state.history_routes.iter().any(|preference| {
-        preference.account.custody == custody
-            && preference.account.owner == owner
-            && preference.account.context == context.into()
-            && preference.transport == ServiceTransport::TorRequired
-    }))
+    Ok(state)
 }
 
 fn context(genesis: &ApplicationGenesis) -> AccountContext {

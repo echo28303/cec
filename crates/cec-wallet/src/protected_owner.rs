@@ -3308,6 +3308,15 @@ impl SelectedOwner {
         self.service_policy
             .direct_revision(self.vault_id, self.public_owner()?, self.account_context)
     }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn installed_direct_service_binding(&self) -> Result<Option<Id>> {
+        self.service_policy.installed_direct_binding(
+            self.vault_id,
+            self.public_owner()?,
+            self.account_context,
+        )
+    }
     pub(crate) fn check_store(&self, store: &mut WalletStore) -> Result<()> {
         if store.seed_copy()?.as_slice() != &self.secrets[..32]
             || crate::wallet_store::pndr_recovery::joint_enrollment(store)?.0 != self.original.0

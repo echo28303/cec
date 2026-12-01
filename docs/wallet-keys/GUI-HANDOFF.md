@@ -167,7 +167,10 @@ session, workspace, route and signed service deadline before returning. A
 fresh coherent native Sync and private scan govern current availability.
 Ephemeral chain grants, queued work and current presentations retire across
 the change. The protected draft and exact original records remain with the
-same owner.
+same owner. The active Direct binding tracks authenticated selection and
+transport preference operations. A protected draft revision leaves this
+binding in place, and selecting a network or transport again changes its
+owning operation identity.
 
 The [B06 contract](../dpos-b06-operational-trust.md) records the normal-host
 signed-history evidence, genuine admitted local financial caller and actual saved-kit

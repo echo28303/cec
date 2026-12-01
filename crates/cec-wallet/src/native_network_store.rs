@@ -264,6 +264,37 @@ impl ServicePolicyReader {
             }
         }
     }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn installed_direct_binding(
+        &self,
+        custody: Id,
+        owner: Id,
+        context: crate::wallet_accounts::AccountContext,
+    ) -> Result<Option<Id>> {
+        match self {
+            Self::Absent(current) if current() => Ok(None),
+            Self::Absent(_) => Err(refused()),
+            Self::Saved(store) => {
+                let snapshot = store.snapshot()?;
+                crate::native_network::stored_direct_service_binding(
+                    snapshot.bytes(),
+                    custody,
+                    owner,
+                    context,
+                    |intent| {
+                        snapshot
+                            .operations
+                            .iter()
+                            .rev()
+                            .find(|operation| operation.intent == intent)
+                            .map(|operation| operation.id)
+                    },
+                )
+                .map(Some)
+            }
+        }
+    }
 }
 /// Authenticated allocation identity, with an independently supplied local
 /// descriptor mapping. An uninitialized account does not imply runtime readiness.

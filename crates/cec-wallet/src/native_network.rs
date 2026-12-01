@@ -233,6 +233,11 @@ struct Selection {
     id: Id,
     context: Context,
 }
+impl Selection {
+    fn intent(&self) -> Result<Id> {
+        Ok(hash(&encode(&("selection-v1", self))?))
+    }
+}
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AccountIdentity {
@@ -1701,7 +1706,7 @@ impl NativeNetwork {
             context: n.context.into(),
         };
         state.locked_receiving = None;
-        let intent = hash(&encode(&("selection-v1", &state.selected))?);
+        let intent = state.selected.intent()?;
         self.update(operation, intent, state)
     }
     pub fn enable_testnet(&mut self, operation: Id, enabled: bool) -> Result<()> {
@@ -2574,6 +2579,8 @@ redact!(
 
 #[path = "native_service_routes.rs"]
 mod service_routes;
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) use service_routes::stored_direct_service_binding;
 pub(crate) use service_routes::stored_tor_required;
 pub use service_routes::*;
 

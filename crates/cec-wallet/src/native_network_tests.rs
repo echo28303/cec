@@ -305,6 +305,70 @@ fn draft(text: &str) -> DraftFields {
         fee: 1,
     }
 }
+#[cfg(feature = "pndr-local-network-candidate")]
+#[test]
+fn installed_direct_binding_survives_draft_save_and_rejects_route_changes() {
+    use crate::protected_setup::network_store::ServicePolicyReader;
+
+    let (fixture, mut custody) = Fixture::new();
+    let mut network = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();
+    let account = AccountRoute::authenticate(&custody, &binding(10)).unwrap();
+    let reader = ServicePolicyReader::Saved(network.store.as_ref().unwrap().clone());
+    let source = &account.identity;
+    let binding =
+        || reader.installed_direct_binding(source.custody, source.owner, account.context());
+    let revision = || reader.direct_revision(source.custody, source.owner, account.context());
+    let original = binding().unwrap().unwrap();
+    let original_revision = revision().unwrap();
+    drop(custody);
+    let (wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    let token = network.token().unwrap();
+    network
+        .edit_draft(
+            &token,
+            &account,
+            random(),
+            None,
+            random(),
+            draft("unapproved"),
+        )
+        .unwrap();
+    assert_eq!(binding().unwrap(), Some(original));
+    assert!(revision().unwrap() > original_revision);
+
+    network.enable_testnet(random(), true).unwrap();
+    assert_eq!(binding().unwrap(), Some(original));
+    network.select(random(), [2; 32]).unwrap();
+    assert!(binding().is_err());
+    network.select(random(), [1; 32]).unwrap();
+    let returned = binding().unwrap().unwrap();
+    assert_ne!(returned, original);
+
+    // Use the authenticated selection write in this stopped fixture. Live
+    // service route changes already require the stopped-owner writer lease.
+    let change = |network: &mut NativeNetwork, transport, route| {
+        let preference = service_routes::ServicePreference::new(&account, transport, route);
+        let intent = preference.intent().unwrap();
+        let mut state = network.state.clone();
+        preference.apply(&mut state);
+        network.update(random(), intent, state).unwrap();
+    };
+    change(&mut network, ServiceTransport::Direct, [21; 32]);
+    let direct = binding().unwrap().unwrap();
+    assert_ne!(direct, returned);
+    change(&mut network, ServiceTransport::TorRequired, [22; 32]);
+    assert!(matches!(
+        binding(),
+        Err(WalletError::ServiceTransportRequired)
+    ));
+    change(&mut network, ServiceTransport::Direct, [21; 32]);
+    assert_ne!(binding().unwrap(), Some(direct));
+}
+
 #[test]
 fn activity_publication_requires_same_saved_selection_privacy_and_session() {
     let (fixture, mut custody) = Fixture::new();
