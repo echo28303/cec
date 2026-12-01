@@ -156,6 +156,8 @@ pub(crate) struct ReceivingObservation {
     pub(crate) destination: Id,
     pub(crate) original: [u8; 160],
     pub(crate) bundle: Option<Zeroizing<Vec<u8>>>,
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) managed_successor: Option<Zeroizing<Vec<u8>>>,
     pub(crate) setup_state: setup::SetupState,
     pub(crate) protection_retained: bool,
     pub(crate) sources: ReceivingSources,
@@ -3086,13 +3088,7 @@ impl SelectedOwner {
                     max: usize|
          -> Result<Option<Zeroizing<Vec<u8>>>> {
             sources.check()?;
-            let bytes = crate::private_authority_store::read_selected_protected(
-                &self.directory.join(name),
-                canonical_record_max(&self.directory.join(name), max),
-                &self.records,
-            )
-            .map(|value| value.map(Zeroizing::new))
-            .map_err(|_| WalletError::RecoveryGuarded)?;
+            let bytes = self.read_selected_only(&self.directory.join(name), max)?;
             sources.check()?;
             Ok(bytes)
         };
@@ -3131,6 +3127,8 @@ impl SelectedOwner {
             destination,
             original,
             bundle,
+            #[cfg(feature = "pndr-local-network-candidate")]
+            managed_successor: None,
             setup_state: SetupState::RecoveryNeedsAttention,
             protection_retained: false,
             sources,
@@ -3216,6 +3214,12 @@ impl SelectedOwner {
         };
         observation.sources.add(selection.worker.clone())?;
         observation.sources.check()?;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            use crate::native_receiving::successor::{RECORD, RECORD_MAX};
+            observation.sources.add_record(self.directory.join(RECORD))?;
+            observation.managed_successor = read(&observation.sources, RECORD, RECORD_MAX)?;
+        }
         self.with_kit_custody(&trust, |custody| {
             crate::pndr_recovery_kit::SoftwareRecoveryKitV1::check_protected(
                 custody,
@@ -3704,15 +3708,22 @@ impl SelectedOwner {
                 .map_err(|_| WalletError::RecoveryGuarded)?;
             self.retain(path, &plain, canonical_max)?;
         }
+        self.read_selected_only(path, max)?
+            .ok_or(WalletError::RecoveryGuarded)
+    }
+    pub(crate) fn read_selected_only(
+        &self,
+        path: &Path,
+        max: usize,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
         let bytes = crate::private_authority_store::read_selected_protected(
             path,
-            canonical_max,
+            canonical_record_max(path, max),
             &self.records,
         )
         .map_err(|_| WalletError::RecoveryGuarded)?
-        .map(Zeroizing::new)
-        .ok_or(WalletError::RecoveryGuarded)?;
-        if bytes.len() > max {
+        .map(Zeroizing::new);
+        if bytes.as_ref().is_some_and(|bytes| bytes.len() > max) {
             return Err(WalletError::Limit);
         }
         Ok(bytes)

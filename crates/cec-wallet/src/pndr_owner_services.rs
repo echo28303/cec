@@ -912,6 +912,8 @@ pub(crate) struct PndrOwnerServices {
     enrolled_protection_assurance: Option<EnrolledProtectionAssurance>,
     reader_adoption: Option<cec_core::pndr_swaps_s08_extension::VerifiedReaderAdoption>,
     receiver_evidence: Option<crate::receiver_endpoint::Evidence>,
+    #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+    s22_initial_funding: Option<crate::pndr_owner_runtime::s22_funding::CheckedInitialFunding>,
     #[cfg(feature = "pndr-local-network-candidate")]
     gui_s18_receiver_discovery: Option<(WorkerPin, crate::receiver_endpoint::Evidence)>,
 }
@@ -4362,6 +4364,8 @@ impl PndrOwnerServices {
             reader_adoption: None,
             #[cfg(feature = "pndr-local-network-candidate")]
             gui_s18_receiver_discovery: None,
+            #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+            s22_initial_funding: None,
         };
         let original = services.original()?;
         let own_receiving = services.read_record(&services.config.receive_enrollment, 16384)?;
@@ -4398,6 +4402,145 @@ impl PndrOwnerServices {
             return Err(WalletError::Request);
         }
         Ok(services)
+    }
+
+    #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+    pub(crate) fn with_s22_initial_funding(
+        mut self,
+        config: &crate::pndr_owner_runtime::OwnerRuntimeConfig,
+        pin: &crate::pndr_owner_runtime::PinnedFile,
+        context: &cec_crypto::pndr_contacts::RequestContext,
+    ) -> Result<Self> {
+        use cec_core::pndr_dpos_s06_binding as route;
+        use cec_crypto::{pndr_contacts::ContactPublicKey, pndr_nd1::{Context, Purpose}};
+        use crate::pndr_owner_runtime::s22_funding::{
+            BODY_FILE, SIGNATURE_FILE, CheckedInitialFunding,
+        };
+        let run = Path::new(route::GUI_S18_R1_ROOT);
+        let expected_p = route::financial_owner_root(run, "p");
+        if config.owner_root != expected_p
+            || pin.path != run.join(BODY_FILE)
+            || self.config.replacement_bootstrap.is_some()
+            || self.protected.is_none()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let digest = |raw: &[u8]| -> Id { Sha256::digest(raw).into() };
+        let permit = self.genesis.ledger().descriptor().local_pndr_authorization()
+            .ok_or(WalletError::Network)?.manifest();
+        let binding = &permit["pndr_binding"];
+        if permit["schema_version"] != route::GUI_S18_AUTHORIZATION_SCHEMA
+            || binding["schema_version"] != route::GUI_S18_R1_BINDING_SCHEMA
+            || binding["runtime_roles"]["p"] != "ordinary"
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let binding = route::verify(binding).map_err(|_| WalletError::Network)?;
+        let selection = read(&run.join("selection.json"), 1024 * 1024)?;
+        let selected: serde_json::Value = serde_json::from_slice(&selection)
+            .map_err(|_| WalletError::Artifact)?;
+        let qualification = &selected["qualification"];
+        if qualification["schema"] != "cec-wallet-gui-s22-renewed-receiving-selection-v1"
+            || qualification["initial_action_seconds"] != 1800
+            || qualification["payer_action_seconds"] != 3600
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let installation = read(&run.join("public-retained/installation.json"), 65536)?;
+        let installed: serde_json::Value = serde_json::from_slice(&installation)
+            .map_err(|_| WalletError::Artifact)?;
+        let body = read(&pin.path, 8192)?;
+        if hex::encode(digest(&body)) != pin.sha256_hex {
+            return Err(WalletError::Artifact);
+        }
+        let signature = read(&run.join(SIGNATURE_FILE), 64)?;
+        let checked = CheckedInitialFunding::verify(
+            &body,
+            &signature,
+            binding.owners[1].owner_key,
+            digest(&selection),
+            digest(&installation),
+            binding.owners[0].owner_key,
+            &self.original()?.0,
+            context,
+            config.services.required_until,
+        )?;
+        let terms = checked.terms();
+        if installed["schema"] != "cec-isolated-linux-managed-installation-v2"
+            || installed["clock_seconds"] != terms.origin
+            || installed["funded_until"] != terms.required_until
+            || installed["admission_public_key"] != hex::encode(binding.owners[1].owner_key)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let provider = self.selected_original_service_authority()?.1
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let now = self.trusted_now()?;
+        checked.check_horizon(now, provider.max_funded_until)?;
+        let delivery = |role| Context::new(
+            context.network, context.config, context.profile, context.genesis,
+            Purpose::Delivery, role, 1,
+        ).map_err(|_| WalletError::Artifact);
+        let package = read(&run.join("exchange/receiving-share.bin"), 32768)?;
+        let q = crate::native_share::verify_complete_receiving(
+            &package,
+            ContactPublicKey::parse(terms.q_root).map_err(|_| WalletError::Artifact)?,
+            &delivery(1)?,
+            terms.q_destination,
+            now,
+        ).map_err(|_| WalletError::RecoveryGuarded)?;
+        let q = q.receiving();
+        let change = self.native_change_bundle()?;
+        let p = crate::pndr_send_contact::CheckedReceivingPolicy::verify(
+            &change,
+            cec_api::id(&config.own_change_root_hex).map_err(|_| WalletError::Artifact)?,
+            &delivery(2)?,
+            now,
+        )?;
+        if digest(&package) != terms.q_package
+            || digest(q.signed_bundle()) != terms.q_signed
+            || q.bundle_id() != terms.q_bundle
+            || q.generation() != 1
+            || q.policy_commitment() != terms.q_policy
+            || q.valid_until() != terms.required_until
+            || digest(&change) != terms.p_change_signed
+            || p.bundle_id() != terms.p_change_bundle
+            || p.generation() != 1
+            || p.policy_commitment() != terms.p_change_policy
+            || p.destination() != terms.p_owner
+            || p.valid_until() != terms.payer_until
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.s22_initial_funding = Some(checked);
+        Ok(self)
+    }
+
+    #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+    pub(crate) fn has_s22_funding(&self) -> bool {
+        self.s22_initial_funding.is_some()
+    }
+
+    #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+    pub(crate) fn check_s22_funding_confirm(
+        &self,
+        command: &str,
+        quote: &crate::pndr_api::Quote,
+        now: u64,
+    ) -> Result<()> {
+        if let Some(mandate) = &self.s22_initial_funding {
+            mandate.check_confirm(command, quote, now)?;
+        }
+        Ok(())
+    }
+
+    fn effective_service_until(&self, request: &SendRequestData) -> Result<u64> {
+        #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+        if let Some(mandate) = &self.s22_initial_funding {
+            return mandate.effective_until(request, self.trusted_now()?);
+        }
+        let _ = request;
+        Ok(self.config.required_until)
     }
 
     pub(crate) fn genesis(&self) -> &ApplicationGenesis {
@@ -5355,6 +5498,7 @@ impl PndrOwnerServices {
         route: Id,
     ) -> Result<WorkflowCapacityPreflight> {
         let command = request.command;
+        let required_until = self.effective_service_until(request)?;
         let stage = admission.stage();
         let completion = admission.binding();
         let current_local = self.current_local_capacity()?;
@@ -5460,7 +5604,7 @@ impl PndrOwnerServices {
         );
         check_workflow_horizon(
             now,
-            self.config.required_until,
+            required_until,
             selected
                 .iter()
                 .map(|leg| leg.recipient.until)
@@ -5569,7 +5713,7 @@ impl PndrOwnerServices {
                 .map_err(|_| WalletError::Limit)?
                 .to_be_bytes(),
         );
-        request_body.extend(self.config.required_until.to_be_bytes());
+        request_body.extend(required_until.to_be_bytes());
         request_body.extend(request.completion_reserve.to_be_bytes());
         request_body.push(u8::try_from(selected.len()).map_err(|_| WalletError::Limit)?);
         request_body.push(u8::try_from(request.changes.len()).map_err(|_| WalletError::Limit)?);
@@ -5657,7 +5801,7 @@ impl PndrOwnerServices {
                     eprintln!("PNDR_CAPACITY stage=CAPACITY_ORIGIN_DECODE class=DECODE");
                 }
             })?;
-            if !checked_s28_funding_coverage(origin, self.config.required_until) {
+            if !checked_s28_funding_coverage(origin, required_until) {
                 if dpos_diagnostic {
                     eprintln!("PNDR_CAPACITY stage=CAPACITY_ORIGIN class=ARTIFACT");
                 }
@@ -5701,7 +5845,7 @@ impl PndrOwnerServices {
             if dpos_diagnostic {
                 eprintln!("PNDR_CAPACITY stage=CAPACITY_UNTIL_DECODE class=DECODE");
             }
-        })? != self.config.required_until
+        })? != required_until
         {
             if dpos_diagnostic {
                 eprintln!("PNDR_CAPACITY stage=CAPACITY_UNTIL class=ARTIFACT");
@@ -6478,7 +6622,7 @@ impl PndrOwnerServices {
         wallet: &mut WalletV2,
         command: Id,
     ) -> Result<ProtectionJob> {
-        let (snapshot, protected, uploads) =
+        let (snapshot, protected, uploads, _) =
             self.prepare_protection_with_material(wallet, command, true)?;
         Ok(ProtectionJob::Upload {
             snapshot,
@@ -6547,7 +6691,7 @@ impl PndrOwnerServices {
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        let (snapshot, protected, _) =
+        let (snapshot, protected, _, required_until) =
             self.prepare_protection_with_material(wallet, command, false)?;
         let writer = self.connect()?;
         let (publication, generation, session) = writer
@@ -6563,7 +6707,7 @@ impl PndrOwnerServices {
             writer,
             publication,
             current,
-            required_until: self.config.required_until,
+            required_until,
         };
         selected.snapshot.check_current(wallet, command)?;
         Ok(selected)
@@ -6576,7 +6720,16 @@ impl PndrOwnerServices {
         wallet: &mut WalletV2,
         command: Id,
         prepare_upload: bool,
-    ) -> Result<(ProtectionSnapshot, ProtectedCommand, Vec<ProtectionUpload>)> {
+    ) -> Result<(ProtectionSnapshot, ProtectedCommand, Vec<ProtectionUpload>, u64)> {
+        let required_until = self.config.required_until;
+        #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+        let required_until = if self.has_s22_funding() {
+            let request = wallet.store.pndr_send_request(&command)?
+                .ok_or(WalletError::UnknownOperation)?;
+            self.effective_service_until(&request)?
+        } else {
+            required_until
+        };
         #[cfg(test)]
         eprintln!("PNDR_PROTECTION_PREPARE inventory");
         let snapshot = ProtectionSnapshot::capture(wallet, command)?;
@@ -6629,7 +6782,7 @@ impl PndrOwnerServices {
             obligation,
             archive.clone(),
             self.config.clock.clone(),
-            self.config.required_until,
+            required_until,
         ))?
         .with_receiver_endpoint_evidence(self.receiver_evidence.clone())?;
         Ok((
@@ -6641,6 +6794,7 @@ impl PndrOwnerServices {
                 original_sender,
             },
             uploads,
+            required_until,
         ))
     }
 

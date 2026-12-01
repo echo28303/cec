@@ -767,6 +767,7 @@ impl Fixture<'_> {
             seal_timeout_ms: 30_000,
             history_target: self.native.history_height,
             gui_s18_receiver_discovery: None,
+            s22_initial_funding: None,
         }
     }
 

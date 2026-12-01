@@ -13,6 +13,8 @@ use cec_wallet::{
 
 #[path = "gui_s18_accounting.rs"]
 mod accounting;
+#[path = "gui_s22_payer.rs"]
+mod s22;
 
 const INCOMING: u64 = 50;
 const ONWARD: u64 = 10;
@@ -106,6 +108,30 @@ pub(super) fn run(
             if flag == "--phase" && name == "gui-s18-installed-outbox-audit" =>
         {
             accounting::installed_outbox_audit(env, original, digest);
+        }
+        [flag, name] if flag == "--phase" && name == "gui-s22-protect-peer" => {
+            s22::protect_peer(env, workers, authorization);
+        }
+        [flag, name] if flag == "--phase" && name == "gui-s22-stage-initial-funding" => {
+            s22::stage_initial_funding(env, authorization);
+        }
+        [flag, name] if flag == "--phase" && name == "gui-s22-fund-installed" => {
+            s22::fund_installed(env, workers, authorization);
+        }
+        [flag, name, copy, proposal, until]
+            if flag == "--phase" && name == "gui-s22-pay-renewed" =>
+        {
+            s22::pay_renewed(env, workers, authorization, copy, proposal, until.parse().unwrap());
+        }
+        [flag, name, original, digest]
+            if flag == "--phase" && name == "gui-s22-read-peer-renewed" =>
+        {
+            s22::read_peer_renewed(env, original, digest);
+        }
+        [flag, name, signed_height, signed_hash]
+            if flag == "--phase" && name == "gui-s22-installed-receipt-audit" =>
+        {
+            accounting::installed_receipt_audit(env, signed_height.parse().unwrap(), signed_hash);
         }
         _ => panic!("expected one selected S18 peer phase"),
     }
@@ -221,7 +247,12 @@ fn read_peer_original(env: &SetupEnvironment<'_>, original: &str, request_sha256
     let candidate = observed.activity.transaction_id_hex.as_deref().unwrap();
     assert!(observed.proof_dispatched);
     let selection: Value = load("selection.json");
-    if selection["qualification"]["schema"] == S21_SELECTION {
+    let accounting_name = match selection["qualification"]["schema"].as_str() {
+        Some(S21_SELECTION) => Some(("s21-payer-stopped-accounting.json", "cec-wallet-gui-s21-payer-stopped-accounting-v1")),
+        Some(S22_SELECTION) => Some(("s22-payer-initial-stopped-accounting.json", "cec-wallet-gui-s22-payer-initial-stopped-accounting-v1")),
+        _ => None,
+    };
+    if let Some((path, schema)) = accounting_name {
         let signed: Value = load("peer-incoming-settlement.json");
         let exact = owner.wallet.fixture_guarded_gui_s02_accounting(
             &owner.session, env, hex::decode(original).unwrap().try_into().unwrap(),
@@ -234,8 +265,8 @@ fn read_peer_original(env: &SetupEnvironment<'_>, original: &str, request_sha256
         assert_eq!(activity_fixture::cec_funding(&exact.balances), (remainder, 0, remainder));
         assert_eq!(owner.wallet.fixture_gui_s02_guarded_reservation_count(&owner.session).unwrap(), 0);
         assert_eq!(client.financial_dispatch_counts(), (0, 0));
-        save("s21-payer-stopped-accounting.json", &json!({
-            "schema": "cec-wallet-gui-s21-payer-stopped-accounting-v1",
+        save(path, &json!({
+            "schema": schema,
             "original": original, "request_sha256": request_sha256, "candidate": candidate,
             "approved_principal_atoms": recipient.payment.amount, "collected_fee_atoms": quote.fee,
             "opening_atoms": OPENING, "remainder_atoms": remainder, "reserved_atoms": 0,
@@ -331,6 +362,15 @@ fn active_initial_until() -> u64 {
 }
 
 fn protect_peer(env: &SetupEnvironment<'_>, workers: &Workers, authorization: &Value) {
+    protect_peer_until(env, workers, authorization, active_initial_until());
+}
+
+fn protect_peer_until(
+    env: &SetupEnvironment<'_>,
+    workers: &Workers,
+    authorization: &Value,
+    until: u64,
+) {
     let keys = std::array::from_fn(|index| {
         cec_api::id(
             authorization["pndr_binding"]["owners"][index]["owner_key_hex"]
@@ -340,7 +380,6 @@ fn protect_peer(env: &SetupEnvironment<'_>, workers: &Workers, authorization: &V
         .unwrap()
     });
     let mut owner = open_retained_role_inner(env, Role::Payer, configuration, true);
-    let until = active_initial_until();
     let settings = owner
         .wallet
         .fixture_service_settings(&owner.session, fixture(), Role::Payer, workers, until)

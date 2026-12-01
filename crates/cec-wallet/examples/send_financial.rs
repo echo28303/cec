@@ -70,6 +70,7 @@ const PASSWORD: &[u8] = b"S03 disposable local monetary test custody";
 static GUI_PAYMENT_PASSWORD: OnceLock<Vec<u8>> = OnceLock::new();
 static GUI_S18_INITIAL_ACTION_SECONDS: OnceLock<u64> = OnceLock::new();
 const S20_SHORT_INITIAL_ACTION_SECONDS: u64 = 1_800;
+const S22_SELECTION: &str = "cec-wallet-gui-s22-renewed-receiving-selection-v1";
 const S21_SELECTION: &str = "cec-wallet-gui-s21-open-expiry-selection-v1";
 fn random() -> Id {
     random_package_id().unwrap()
@@ -621,6 +622,10 @@ fn main() {
             let (backing_prefix, first_run) = match qualification["schema"].as_str() {
                 Some("cec-wallet-gui-s20-renewal-selection-v1") => ("gui-s20-r1-", 3),
                 Some(S21_SELECTION) => ("gui-s21-r1-", 1),
+                Some(S22_SELECTION) => {
+                    assert_eq!(qualification["payer_action_seconds"], 3600);
+                    ("gui-s22-r1-", 1)
+                }
                 _ => panic!("expected a purpose-bound short installation term"),
             };
             assert_eq!(
@@ -664,7 +669,8 @@ fn main() {
                 phase.get(1).map(String::as_str),
                 Some("gui-s18-audit" | "gui-s18-installed-audit"
                     | "gui-s18-installed-predispatch-audit" | "gui-s18-installed-outbox-audit"
-                    | "gui-s20-installed-retained-attempt" | "gui-s21-installed-expiry-audit")
+                    | "gui-s20-installed-retained-attempt" | "gui-s21-installed-expiry-audit"
+                    | "gui-s22-installed-receipt-audit")
             ));
         if uses_peer_password {
             let path = root().join("password");

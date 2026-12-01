@@ -96,6 +96,29 @@ impl ReceivingPackage {
         })
     }
 
+    /// The installed fixed-role renewal preserves every signed predecessor
+    /// field apart from generation, parent and the reviewed interval.
+    #[cfg(all(
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate",
+        target_os = "linux"
+    ))]
+    pub(crate) fn check_exact_successor(&self, original: &[u8]) -> Result<()> {
+        let [first, successor] = self.records.as_slice() else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        let predecessor = CheckedReceivingPolicy::verify_archival_original(
+            original,
+            self.root(),
+            self.context(),
+        )?;
+        let body = predecessor.s18_successor_body(self.issued_at(), self.valid_until())?;
+        if first != original || successor.get(..BUNDLE_BODY_LEN) != Some(body.as_slice()) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+
     /// Exact canonical public bytes, prepared once at acquisition. Generation 1
     /// is the original unmodified PNDRS08B record. Later generations contain all
     /// fixed-length signed ancestors in ordinal order, never a bare latest row.

@@ -39,6 +39,10 @@ use zeroize::Zeroizing;
 #[cfg(test)]
 pub(crate) use crate::pndr_owner_backend::test_hold_b06_proof_completion;
 
+#[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+#[doc(hidden)]
+pub mod s22_funding;
+
 pub const SCHEMA: &str = "cec-pndr-owner-runtime-v3";
 pub(crate) const RESTORE_INCOMPLETE_MARKER: &str = "pndr-restore-incomplete";
 
@@ -1044,6 +1048,10 @@ pub struct OwnerRuntimeConfig {
     #[serde(default)]
     pub swap_fund_continuation: Option<PinnedFile>,
     pub services: ServiceSettings,
+    /// Exact signed initial funding selected by an isolated paying owner.
+    #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s22_initial_funding: Option<PinnedFile>,
     pub release: ReleaseSettings,
     pub requests: Option<RequestSettings>,
     pub startup_timeout_seconds: u64,
@@ -1767,6 +1775,8 @@ pub struct OwnerRuntimeReport {
 pub struct OwnerRuntimeHandle {
     actor: Option<RuntimeActor>,
     contact_recovery: Option<SyncSender<ContactTransferRecoveryRequest>>,
+    #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+    s22_initial_funding: Option<Arc<PndrOwnerServices>>,
 }
 
 fn id(raw: &str) -> Result<Id> {
@@ -2680,6 +2690,25 @@ fn compose_after_genesis(
             .with_gui_s18_receiver_discovery(discovery)
             .map_err(|error| {
                 startup_configuration_diagnostic("INSTALLED_RECEIVER_EVIDENCE", error);
+                Error::Configuration
+            })?
+    } else {
+        services
+    };
+    #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+    let services = if let Some(pin) = &config.s22_initial_funding {
+        if protected.is_none()
+            || config.restored_indexed_directory.is_some()
+            || reviewed_service_until.is_some()
+            || config.receive_only
+            || !matches!(config.release, ReleaseSettings::Local { .. })
+        {
+            return Err(Error::Configuration);
+        }
+        services
+            .with_s22_initial_funding(config, pin, &contact.context)
+            .map_err(|error| {
+                startup_configuration_diagnostic("S22_INITIAL_FUNDING", error);
                 Error::Configuration
             })?
     } else {
@@ -3852,6 +3881,8 @@ impl OwnerRuntimeHandle {
                 },
             )?;
         }
+        #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+        let s22_initial_funding = config.s22_initial_funding.is_some().then(|| services.clone());
         let s18_peer_intake = if let Some(successor) = contact_startup {
             match successor.purpose {
                 S18StartupUse::Change(rotate) => {
@@ -3989,7 +4020,29 @@ impl OwnerRuntimeHandle {
         Ok(Self {
             actor: Some(actor),
             contact_recovery,
+            #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+            s22_initial_funding,
         })
+    }
+
+    #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+    pub(crate) fn check_s22_initial_funding_command(
+        &self,
+        command: &crate::runtime_ipc::TypedRuntimeCommand,
+    ) -> crate::Result<()> {
+        use crate::{pndr_api::Command, runtime_ipc::TypedRuntimeCommand, WalletError};
+        let Some(services) = &self.s22_initial_funding else {
+            return Ok(());
+        };
+        match command {
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Confirm { command_id, quote },
+            } => services.check_s22_funding_confirm(command_id, quote, services.trusted_now()?),
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Reserve { .. },
+            } => Err(WalletError::RecoveryGuarded),
+            _ => Ok(()),
+        }
     }
 
     /// Private owner DATA, never an IPC grant or startup side effect. The caller
@@ -4142,6 +4195,8 @@ fn receive_only_runtime_has_no_recovery_injection_channel() {
     let handle = OwnerRuntimeHandle {
         actor: None,
         contact_recovery: None,
+        #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+        s22_initial_funding: None,
     };
     assert!(matches!(
         handle.contact_recovery_sender(),

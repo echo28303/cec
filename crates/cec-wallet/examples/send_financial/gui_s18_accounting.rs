@@ -200,6 +200,23 @@ pub(super) fn installed_expiry_audit(
     signed_height: u64,
     signed_hash: &str,
 ) {
+    installed_receipts_at_cut(env, signed_height, signed_hash, false);
+}
+
+pub(super) fn installed_receipt_audit(
+    env: &SetupEnvironment<'_>,
+    signed_height: u64,
+    signed_hash: &str,
+) {
+    installed_receipts_at_cut(env, signed_height, signed_hash, true);
+}
+
+fn installed_receipts_at_cut(
+    env: &SetupEnvironment<'_>,
+    signed_height: u64,
+    signed_hash: &str,
+    renewed: bool,
+) {
     use cec_wallet::{
         asset_activity::{AssetActivityAssociation, AssetActivityCoverage},
         native_network::{
@@ -210,7 +227,12 @@ pub(super) fn installed_expiry_audit(
     };
 
     let selection: Value = load("selection.json");
-    assert_eq!(selection["qualification"]["schema"], S21_SELECTION);
+    let schema = if renewed {
+        S22_SELECTION
+    } else {
+        S21_SELECTION
+    };
+    assert_eq!(selection["qualification"]["schema"], schema);
     let path = root().join("public-retained/installation.json");
     let installation_digest = sha(&path);
     let install = InstalledSetup::load(&path, installation_digest).unwrap();
@@ -220,7 +242,11 @@ pub(super) fn installed_expiry_audit(
     let funding_height = funding["height"].as_u64().unwrap();
     let candidate = funding["candidate"].as_str().unwrap();
     let output_index = usize::try_from(funding["output_index"].as_u64().unwrap()).unwrap();
-    assert!(signed_height > funding_height + 1);
+    let mut settled = vec![&funding];
+    let successor = renewed.then(|| load::<Value>("peer-renewed-settlement.json"));
+    settled.extend(successor.as_ref());
+    let last_payment_height = settled.last().unwrap()["height"].as_u64().unwrap();
+    assert!(signed_height > last_payment_height + 1);
     let replay = VerifiedReplay::replay(
         &env.genesis,
         env.history_helper,
@@ -234,16 +260,30 @@ pub(super) fn installed_expiry_audit(
     assert_eq!(hex::encode(tip.block_hash), signed_hash);
     let ledger = replay.ledger();
     let payments = ledger.committed_payments();
-    assert_eq!(payments.len(), 1);
-    let committed = payments.front().unwrap();
-    let payment = committed.payment();
-    assert_eq!(committed.height(), funding_height);
-    assert_eq!(hex::encode(payment.tx_id()), candidate);
-    assert_eq!(payment.fee(), funding["fee"].as_u64().unwrap());
-    assert_eq!(
-        hex::encode(payment.commitments()[output_index]),
-        funding["recipient_commitment"].as_str().unwrap()
-    );
+    assert_eq!(payments.len(), settled.len());
+    let mut amounts = Vec::new();
+    let mut receipt_pins = Vec::new();
+    for (committed, receipt) in payments.iter().zip(settled) {
+        let payment = committed.payment();
+        let received_height = receipt["height"].as_u64().unwrap();
+        let index = usize::try_from(receipt["output_index"].as_u64().unwrap()).unwrap();
+        assert_eq!(committed.height(), received_height);
+        assert_eq!(
+            hex::encode(payment.tx_id()),
+            receipt["candidate"].as_str().unwrap()
+        );
+        assert_eq!(payment.fee(), receipt["fee"].as_u64().unwrap());
+        assert_eq!(
+            hex::encode(payment.commitments()[index]),
+            receipt["recipient_commitment"].as_str().unwrap()
+        );
+        amounts.push(receipt["principal"].as_u64().unwrap());
+        receipt_pins.push(json!({
+            "candidate": receipt["candidate"], "height": received_height, "output_index": index,
+            "output_commitment": receipt["recipient_commitment"], "principal": receipt["principal"],
+        }));
+    }
+    amounts.sort_unstable();
 
     let (_setup, mut created, request) =
         open_installed_audit_owner(env, &install, installation_digest);
@@ -265,7 +305,7 @@ pub(super) fn installed_expiry_audit(
     let snapshot = assets
         .publish(network, |view| view.snapshot.unwrap())
         .unwrap();
-    let principal = funding["principal"].as_u64().unwrap();
+    let principal = amounts.iter().sum::<u64>();
     assert_eq!(
         activity_fixture::cec_funding(&snapshot.balances),
         (principal.into(), 0, principal.into())
@@ -279,10 +319,13 @@ pub(super) fn installed_expiry_audit(
     );
     assert!(snapshot.balances.coverage.local_enumeration_complete);
     assert!(snapshot.balances.coverage.scan_coherent);
-    assert_eq!(snapshot.balances.coverage.enumerated_notes, 1);
+    assert_eq!(
+        snapshot.balances.coverage.enumerated_notes as usize,
+        amounts.len()
+    );
     assert_eq!(snapshot.balances.coverage.spent_notes, 0);
     let cut = snapshot.owner_checkpoint.unwrap();
-    assert!(funding_height < cut.height && cut.height < signed_height);
+    assert!(last_payment_height < cut.height && cut.height < signed_height);
 
     // The stopped logical page covers outgoing originals. The separate
     // stopped Asset Detail reader independently checks the incoming note's
@@ -336,29 +379,36 @@ pub(super) fn installed_expiry_audit(
             assert_eq!(checkpoint, &cut);
             assert_eq!(activity.asset, NATIVE);
             assert_eq!(activity.coverage, AssetActivityCoverage::BoundedScannedPage);
-            assert!(activity.scanned_items == 1 && !activity.more_in_owner);
-            let [row] = activity.items.as_slice() else {
-                panic!("expected one authenticated retained CEC receipt")
-            };
-            assert_eq!(row.associations, [AssetActivityAssociation::PaymentLeg]);
             assert!(
-                row.direction == ActivityDirection::Incoming
-                    && row.financial == FinancialState::OwnedAwaitingEligibility
+                usize::from(activity.scanned_items) == amounts.len() && !activity.more_in_owner
             );
-            assert!(
-                row.freshness_at_acquisition == Freshness::Cached
-                    && row.owner_observed_height == cut.height
-            );
-            if let Some(amounts) = row.amounts.exact() {
-                let [leg] = amounts.selected_asset_legs.as_slice() else {
-                    panic!("expected a sole visible CEC leg")
-                };
-                assert_eq!(leg.atomic().0, u128::from(principal));
+            assert_eq!(activity.items.len(), amounts.len());
+            let mut retained_amounts = Vec::new();
+            for row in &activity.items {
+                assert_eq!(row.associations, [AssetActivityAssociation::PaymentLeg]);
                 assert!(
-                    amounts.approved_fee_cec.is_none() && amounts.selected_asset_burn.is_none()
+                    row.direction == ActivityDirection::Incoming
+                        && row.financial == FinancialState::OwnedAwaitingEligibility
                 );
-            } else {
-                assert!(view.context.hide_amounts);
+                assert!(
+                    row.freshness_at_acquisition == Freshness::Cached
+                        && row.owner_observed_height == cut.height
+                );
+                if let Some(exact) = row.amounts.exact() {
+                    let [leg] = exact.selected_asset_legs.as_slice() else {
+                        panic!("expected a sole visible CEC leg")
+                    };
+                    retained_amounts.push(u64::try_from(leg.atomic().0).unwrap());
+                    assert!(
+                        exact.approved_fee_cec.is_none() && exact.selected_asset_burn.is_none()
+                    );
+                } else {
+                    assert!(view.context.hide_amounts);
+                }
+            }
+            if !view.context.hide_amounts {
+                retained_amounts.sort_unstable();
+                assert_eq!(retained_amounts, amounts);
             }
             json!(activity)
         })
@@ -391,12 +441,13 @@ pub(super) fn installed_expiry_audit(
     }
     assert_eq!(approvals, 0);
     assert_eq!(client.financial_dispatch_counts(), (0, 0));
-    let evidence = json!({
-        "schema": "cec-wallet-gui-s21-installed-stopped-accounting-v1",
+    let mut evidence = json!({
+        "schema": if renewed { "cec-wallet-gui-s22-installed-stopped-accounting-v1" }
+                  else { "cec-wallet-gui-s21-installed-stopped-accounting-v1" },
         "installation_sha256": hex::encode(installation_digest),
         "funding_candidate": candidate, "funding_height": funding_height,
         "funding_output_index": output_index, "funding_output_commitment": funding["recipient_commitment"],
-        "signed_funding_transactions": 1, "owned_imports": 1,
+        "signed_funding_transactions": amounts.len(), "owned_imports": amounts.len(),
         "held_atoms": principal, "reserved_atoms": 0, "balance_cut": snapshot.balances.cut,
         "balance_coverage": snapshot.balances.coverage, "activity_coverage": activity_coverage,
         "retained_cec_activity": retained_cec_activity, "retained_incoming_identity_visible": false,
@@ -405,8 +456,39 @@ pub(super) fn installed_expiry_audit(
         "auditor_dispatch_counts": [0, 0], "service_actor_started": false,
     });
     drop(client);
+    if renewed {
+        let share = root().join("exchange/renewed-receiving-share.bin");
+        let share_sha = sha(&share);
+        let package = wallet
+            .acquire_receiving(session, network, account)
+            .unwrap()
+            .publish(network, wallet, session, account, |view, package| {
+                let successor = view
+                    .managed_successor
+                    .expect("retained managed receiving result");
+                assert_eq!(successor.package_sha256, share_sha);
+                let canonical =
+                    cec_wallet::native_share::encode_complete_receiving(package.unwrap())
+                        .expect("canonical complete receiving share");
+                assert_eq!(canonical, fs::read(&share).unwrap());
+                json!({
+                    "bundle_id": hex::encode(successor.bundle_id),
+                    "proposal_sha256": hex::encode(successor.proposal_sha256),
+                    "result_id": hex::encode(successor.result_id),
+                    "package_sha256": hex::encode(successor.package_sha256),
+                })
+            })
+            .unwrap();
+        evidence["retained_receiving"] = package;
+        evidence["signed_receipts"] = json!(receipt_pins);
+    }
     assert!(created.wallet.close().unwrap().is_none() && !actor.exists());
-    save("s21-installed-stopped-accounting.json", &evidence);
+    let output = if renewed {
+        "s22-installed-receipt-accounting.json"
+    } else {
+        "s21-installed-stopped-accounting.json"
+    };
+    save(output, &evidence);
 }
 
 pub(super) fn installed_retained_attempt(

@@ -286,6 +286,8 @@ pub struct NativeWallet {
     pub(crate) selected: Option<SelectedOwner>,
     runtime: Option<OwnerRuntimeHandle>,
     #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) managed_receiving_connection: Option<crate::installed_setup::ManagedReceivingConnection>,
+    #[cfg(feature = "pndr-local-network-candidate")]
     shared_writer: Option<shared_writer::SelectedUse>,
     pub(crate) configuration_generation: u64,
     pub(crate) views: NativeViews,
@@ -602,6 +604,8 @@ impl NativeWallet {
                 authority,
                 selected,
                 runtime: None,
+                #[cfg(feature = "pndr-local-network-candidate")]
+                managed_receiving_connection: None,
                 #[cfg(feature = "pndr-local-network-candidate")]
                 shared_writer: None,
                 configuration_generation: generation,
@@ -1165,6 +1169,10 @@ impl NativeWallet {
         command: &TypedRuntimeCommand,
     ) -> Result<ActionPreview> {
         self.runtime_records(session)?;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if let Some(runtime) = &self.runtime {
+            runtime.check_s22_initial_funding_command(command)?;
+        }
         if classify(command) != ActionClass::Ordinary
             || self.gui_receive_only
                 && !crate::pndr_owner_backend::receive_only_command(command, None)
@@ -1277,6 +1285,7 @@ impl NativeWallet {
         #[cfg(feature = "pndr-local-network-candidate")]
         {
             self.shared_writer = None;
+            self.managed_receiving_connection = None;
         }
         self.cleanup_failed |= local_node_failed;
         match stopped {

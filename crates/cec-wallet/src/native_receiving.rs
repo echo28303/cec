@@ -1,5 +1,5 @@
-//! Explicit read-only acquisition of the selected owner's original receiving
-//! policy. Retained setup, policy validity and present services are separate.
+//! Read-only acquisition of the selected owner's authenticated receiving policy.
+//! Retained setup, policy validity and present services are separate.
 use crate::{
     Id, Result, WalletError,
     interactive_authority::{InteractiveAuthority, Session},
@@ -18,6 +18,10 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(feature = "pndr-local-network-candidate")]
+#[path = "native_receiving_successor.rs"]
+pub(crate) mod successor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OriginalSetup {
@@ -48,6 +52,17 @@ pub enum EndpointDependency {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicySource {
     OriginalEnrollment,
+    ManagedSuccessor,
+}
+
+/// Identifiers from the owning retained issuance. The package digest covers
+/// the canonical complete sharing envelope copied by the native host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManagedReceivingResult {
+    pub proposal_sha256: Id,
+    pub package_sha256: Id,
+    pub bundle_id: Id,
+    pub result_id: Id,
 }
 
 /// Only deliberately public identifiers and qualified local observations.
@@ -65,6 +80,7 @@ pub struct ReceivingView {
     pub original_protection_retained: bool,
     pub policy_validity: PolicyValidity,
     pub policy_source: PolicySource,
+    pub managed_successor: Option<ManagedReceivingResult>,
     pub bundle_id: Option<Id>,
     pub delivery_generation: Option<u64>,
     pub generation: Option<u64>,
@@ -97,7 +113,7 @@ impl std::fmt::Debug for ReceivingView {
         f.write_str("ReceivingView([PUBLIC DATA REDACTED])")
     }
 }
-fn now() -> Result<u64> {
+pub(crate) fn now() -> Result<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|t| t.as_secs())
@@ -201,7 +217,7 @@ impl NativeWallet {
         // Protection can persist the signed candidate before its original saved
         // kit/card passes semantic verification. Do not issue or project that
         // candidate as receiving data until the owning read establishes Ready.
-        let package = observation
+        let original_package = observation
             .bundle
             .as_ref()
             .filter(|_| observation.setup_state == SetupState::ReadyToReceive)
@@ -215,6 +231,26 @@ impl NativeWallet {
                 )
             })
             .transpose()?;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let (package, managed_successor) = match observation.managed_successor.as_deref() {
+            Some(record) => {
+                let original = original_package.ok_or(WalletError::RecoveryGuarded)?;
+                let (package, result) = successor::authenticate(
+                    record,
+                    account_id,
+                    &observation.original,
+                    original.export(),
+                    ContactPublicKey::parse(observation.root).map_err(refused)?,
+                    &expected,
+                    observation.destination,
+                    acquired_at,
+                )?;
+                (Some(package), Some(result))
+            }
+            None => (original_package, None),
+        };
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        let (package, managed_successor) = (original_package, None);
         let original_setup = match observation.setup_state {
             SetupState::AwaitingServiceProtection => OriginalSetup::AwaitingProtection,
             SetupState::SaveRecoveryKit => OriginalSetup::SaveRecoveryKit,
@@ -235,7 +271,12 @@ impl NativeWallet {
             original_setup,
             original_protection_retained: observation.protection_retained,
             policy_validity: PolicyValidity::Missing,
-            policy_source: PolicySource::OriginalEnrollment,
+            policy_source: if managed_successor.is_some() {
+                PolicySource::ManagedSuccessor
+            } else {
+                PolicySource::OriginalEnrollment
+            },
+            managed_successor,
             bundle_id: package.as_ref().map(|p| p.bundle_id()),
             delivery_generation: package.as_ref().map(ReceivingPackage::delivery_generation),
             generation: package.as_ref().map(|p| p.generation()),

@@ -1519,6 +1519,7 @@ pub(crate) fn contact_issuers(original: &Original, plain: &[u8]) -> Result<[Cont
 #[derive(Clone, Copy)]
 enum S18ContactRole {
     InstalledChange,
+    InstalledReceiving,
     PeerReceiving,
 }
 
@@ -1567,6 +1568,7 @@ impl<'a> S18OwnedContact<'a> {
             route::verify(&permit.manifest()["pndr_binding"]).map_err(|_| WalletError::Network)?;
         let (owner_index, delivery_role, record, contact_offset) = match role {
             S18ContactRole::InstalledChange => (1, 2, "change-bundle", 192),
+            S18ContactRole::InstalledReceiving => (1, 1, "receive-bundle", 128),
             S18ContactRole::PeerReceiving => (0, 1, "receive-bundle", 128),
         };
         let owner = &binding.owners[owner_index];
@@ -1621,13 +1623,35 @@ impl<'a> S18OwnedContact<'a> {
         let [receiving, change] = contact_issuers(&self.original, &authority)?;
         let issuer = match self.role {
             S18ContactRole::InstalledChange => change,
-            S18ContactRole::PeerReceiving => receiving,
+            S18ContactRole::InstalledReceiving | S18ContactRole::PeerReceiving => receiving,
         };
         if issuer.public_key().contact_exchange_bytes() != self.root {
             return Err(WalletError::RecoveryGuarded);
         }
         Ok(issuer)
     }
+}
+
+/// Sign the exact role-1 successor for the admitted installed owner.
+#[cfg(all(
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+pub(crate) fn sign_s22_installed_receiving(
+    selected: &crate::protected_setup::SelectedOwner,
+    genesis: &ApplicationGenesis,
+    original_bundle: &[u8],
+    body: &[u8],
+    admit: impl FnOnce() -> Result<()>,
+) -> Result<[u8; 64]> {
+    let contact = S18OwnedContact::open(selected, genesis, S18ContactRole::InstalledReceiving)?;
+    if contact.bundle.as_slice() != original_bundle {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let issuer = contact.issuer()?;
+    admit()?;
+    issuer.sign_bundle(body).map_err(|_| WalletError::Crypto)
 }
 
 /// Extend only q's own change policy in the existing protected actor writer.

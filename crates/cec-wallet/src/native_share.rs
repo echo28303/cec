@@ -381,6 +381,34 @@ pub fn verify_complete_receiving(
     })
 }
 
+/// Verify the copied installed role-1 successor against the independently
+/// selected exact original Receive envelope. The original remains usable as
+/// historical trust evidence after its send-validity interval ends.
+#[cfg(all(
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+pub fn verify_complete_receiving_successor(
+    bytes: &[u8],
+    trusted_original_envelope: &[u8],
+    recipient: ContactPublicKey,
+    delivery: &Context,
+    destination: Id,
+    trusted_now: u64,
+) -> ShareResult<VerifiedShareProposal> {
+    let (purpose, original, _) = decode_complete(trusted_original_envelope)?;
+    if purpose != SharePurpose::Receiving {
+        return Err(ShareError::UnsupportedPurpose);
+    }
+    let value = verify_complete_receiving(bytes, recipient, delivery, destination, trusted_now)?;
+    value
+        .receiving()
+        .check_exact_successor(original)
+        .map_err(|_| ShareError::Authentication)?;
+    Ok(value)
+}
+
 /// Authenticate a saved receiving envelope for historical display. Spending
 /// callers separately enforce validity for any leg they intend to approve.
 pub(crate) fn authenticate_retained_complete_receiving(

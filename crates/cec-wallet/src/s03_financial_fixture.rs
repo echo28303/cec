@@ -2264,6 +2264,41 @@ impl NativeWallet {
         selected.retain(&path, &bytes, 40)?;
         Ok(digest_pin(path, &bytes))
     }
+    /// Reopen the isolated p public original and exact signed role-2 policy
+    /// from its actual selected protected account.
+    pub fn fixture_s22_payer_original(
+        &self,
+        session: &Session,
+        context: crate::wallet_accounts::AccountContext,
+        trusted_now: u64,
+    ) -> Result<crate::pndr_owner_runtime::s22_funding::PayerOriginal> {
+        use cec_crypto::pndr_nd1::{Context, Purpose};
+        use crate::pndr_owner_runtime::s22_funding::PayerOriginal;
+        let selected = self.selected(session)?;
+        let [_, change] = self.fixture_signed_policies(session, Fixture::GuiS18, Role::Payer)?;
+        let owner = selected.public_owner()?;
+        let delivery = Context::new(
+            context.network, context.configuration, context.profile, context.genesis,
+            Purpose::Delivery, 2, 1,
+        ).map_err(|_| WalletError::Artifact)?;
+        let policy = crate::pndr_send_contact::CheckedReceivingPolicy::verify(
+            &change,
+            change[11..43].try_into().map_err(|_| WalletError::Artifact)?,
+            &delivery,
+            trusted_now,
+        )?;
+        require(policy.destination() == owner)?;
+        Ok(PayerOriginal {
+            owner,
+            original: Sha256::digest(selected.original()?.0).into(),
+            saved_recovery: selected.saved_recovery_binding()?,
+            change_signed: Sha256::digest(&change).into(),
+            change_bundle: policy.bundle_id(),
+            change_policy: policy.policy_commitment(),
+            valid_until: policy.valid_until(),
+        })
+    }
+
     /// Signed public policy DATA only, issued by actual completed protection.
     pub fn fixture_signed_policies(
         &self,

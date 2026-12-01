@@ -902,6 +902,15 @@ class Journey:
         self.check_budget(self.root / "s20-funding-headroom.json", planned, self.initial_until,
                           self.cut(self.tick_initial), action_seconds=self.purpose["initial_active_seconds"])
 
+    def check_initial_peer_term(self, package):
+        if self.initial_seconds == SHORT_INITIAL_ACTION_SECONDS:
+            peer_until = package["valid_until"]
+            need(type(peer_until) is int and peer_until == self.initial_until,
+                 "S20_EXACT_PEER_INITIAL_ACTION_TERM")
+
+    def start_initial_funding(self, share_pin):
+        return self.peer_job("fund-installed")
+
     def initial_funding(self):
         label = self.FUNDING_PREFIX
         horizon = self.verify_provider_horizon(self.root, self.tick_initial)
@@ -924,9 +933,7 @@ class Journey:
              "S20_EXACT_PEER_PROTECTION_REQUEST")
         self.join_actor(self.peer_job("protect-peer"), "protect-peer", self.peer, self.tick_initial)
         peer_package = self.root / "peer-receiving.json"
-        if short_term:
-            peer_until = read_json(peer_package)["valid_until"]
-            need(type(peer_until) is int and peer_until == self.initial_until, "S20_EXACT_PEER_INITIAL_ACTION_TERM")
+        self.check_initial_peer_term(read_json(peer_package))
         peer_protect = self.root / "peer-protect-result.json"
         write_json(peer_protect, {"result": "PASS", "exit": 0, "request_sha256": self.owner.digest(protect),
                                 "owner_log_sha256": self.owner.digest(self.root / "peer-protect-peer.log"),
@@ -940,7 +947,7 @@ class Journey:
              and self.history.monetary_counts() == self.owner.s07.expected_counters(0),
              "S20_ONE_EXACT_PAYER_REQUEST_FROM_ZERO")
         self.funding_headroom()
-        self.join_actor(self.peer_job("fund-installed"), "fund-installed", self.peer, self.tick_initial)
+        self.join_actor(self.start_initial_funding(share_pin), "fund-installed", self.peer, self.tick_initial)
         peer_account = self.root / "custody/p/account"
         self.check_writer(peer_account)
         original = read_json(self.root / "peer-incoming-original.json")

@@ -1657,6 +1657,15 @@ Lock or Close through the existing native lifecycle. A cold reopen follows
 the same installed selector and later explicit Start. Query any retained
 outgoing original through its existing Activity or original-lookup owner.
 
+For an installed renewed connection, Receive may separately review and retain
+the [public receiving successor](GUI-S18-MANAGED-INSTALLATION.md#issue-the-installed-owners-public-receiving-successor).
+`acquire_receiving` and `acquire_receiving_read_only` select the authenticated
+retained policy. Publish its metadata through the normal native Receiving
+view and wrap its exact history with `encode_complete_receiving` for deliberate
+Copy. An independent caller can check the copied envelope against the trusted
+exact predecessor using `verify_complete_receiving_successor` before any
+separate payment review.
+
 ### Local password replacement for an installed Derived wallet
 
 Use the attached `NativeSetup`, `NativeWallet` and current `Session` from

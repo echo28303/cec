@@ -80,7 +80,7 @@ struct Proposal {
 #[derive(PartialEq, Eq)]
 pub(super) struct TermSuccessor {
     pub(super) view: ManagedSuccessorView,
-    signature_sha256: Id,
+    pub(super) signature_sha256: Id,
     pub(super) receiver_discovery_sha256: Id,
     pub(super) predecessor_admission_sha256: Id,
     pub(super) owner_q: Id,
@@ -110,13 +110,18 @@ impl TermSuccessor {
         // session. Expiry does not make this retained policy a new offer.
         let path = selected.directory().join("receive-bundle");
         let bundle = selected.read(&path, cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64)?;
-        let share = crate::native_share::encode_complete_receiving(&bundle)
-            .map_err(|_| WalletError::Artifact)?;
-        if digest(&share) != term.funding_recipient_package_sha256 {
-            return Err(WalletError::RecoveryGuarded);
-        }
+        term.check_receiving_original(&bundle)?;
         term.check_discovery_selection(install)?;
         Ok(term)
+    }
+
+    pub(super) fn check_receiving_original(&self, bundle: &[u8]) -> Result<()> {
+        let share = crate::native_share::encode_complete_receiving(bundle)
+            .map_err(|_| WalletError::Artifact)?;
+        if digest(&share) != self.funding_recipient_package_sha256 {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
     }
 
     fn check_bound_owner(

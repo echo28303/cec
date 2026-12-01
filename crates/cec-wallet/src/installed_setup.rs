@@ -42,6 +42,11 @@ use zeroize::Zeroizing;
 mod successor;
 use successor::TermSuccessor;
 pub use successor::{ManagedPeerTermReview, ManagedStartReview, ManagedSuccessorView};
+#[path = "installed_setup_receiving.rs"]
+mod receiving;
+pub(crate) use receiving::ManagedReceivingConnection;
+pub use receiving::{ManagedReceivingReview, ManagedReceivingView};
+pub use crate::native_receiving::ManagedReceivingResult;
 
 const ORIGINAL_HEIGHT: u64 = 1;
 const HISTORY_HEIGHT: u64 = 10;
@@ -1394,7 +1399,7 @@ impl InstalledSetup {
         stage!("CURRENT_BEFORE_TRUST", check(wallet, initial_receiver))?;
         stage!(
             "GUARDED_TRUST",
-            wallet.provision_chain_trust(session, admission.genesis, &pin, trust_deadline)
+            wallet.provision_chain_trust(session, admission.genesis.clone(), &pin, trust_deadline)
         )
         .map_err(|_| WalletError::History)?;
         // Once trust is installed, this session has consumed its Start
@@ -1432,6 +1437,14 @@ impl InstalledSetup {
                 return Err(error);
             }
         };
+        wallet.managed_receiving_connection = review.and_then(|review| {
+            Some(ManagedReceivingConnection::new(
+                review.term?,
+                review.selection,
+                review.account,
+                admission.genesis,
+            ))
+        });
         Ok(InstalledManaged {
             client,
             engine: self.engine.clone(),

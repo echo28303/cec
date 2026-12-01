@@ -197,6 +197,29 @@ the signed header remains current. The original engines must be running
 and ready before the owner approves a payment. Budget the final required
 inclusion and its signed successor against the remaining admitted heights.
 
+### Issue the installed owner's public receiving successor
+
+After q deliberately starts the authenticated renewed connection, the native
+host may call `InstalledSetup::review_managed_receiving` for the current
+installed wallet, session, network and account. The review identifies the
+exact signed renewal, original receiving bytes, parent bundle and successor
+interval. Present this review for separate native consent and pass its opaque
+handle to `apply_managed_receiving_reviewed`. The original setup lease and the
+current native session and network revision protect the durable transition.
+The role-1 successor advances the signed generation and retains the original
+root, destination, delivery and recovery data. Role-2 change keeps its own
+protected history.
+
+A successful apply retains one protected issuance record. An explicit exact
+retry can finish an authenticated stage or recover the original result. The
+result identifies the proposal, exact canonical sharing envelope and durable
+record. Passive receiving acquisition reads only fully selected records and
+fails closed during an unresolved stage. Its normal publication guards cover
+the original and successor source files. A cold owner can read the same
+record with the same original custody. Copy requires the selected policy to
+remain current at the clipboard boundary. Receipt discovery uses the reduced
+route established by Start.
+
 ### Qualify an installed renewal after real expiry
 
 Use `wallet-gui-s18-live.py seal-s20` with the immutable observe-first
@@ -253,3 +276,38 @@ and narrowly mounted read inputs. This path precedes the original controller's
 guarded `stop`. Independently replay the final stopped history and retain the
 signed accounting, original proof, provider inventory and closure receipts
 in private storage.
+
+### Qualify public receiving after the installed connection renews
+
+S22 selects the same stopped-expiry and signed installed renewal path. The
+initial q term is 1,800 seconds. Independent p enrolls with an original
+3,600-second sender term. The controller reads the actual staged funding
+mandate and signs the exact body for the independently requested funding
+action. The payer authenticates its unchanged protected configuration and
+saved kit before using the narrower effective end for that specific
+recipient, amount, fee, and original. Once the initial actor joins, a
+second p opening uses its own full current sender authority. Before the
+second exact financial consent, the payer verifies q's copied package
+against the trusted original and confirms that the entire payer horizon
+fits its successor and both provider ceilings.
+
+Use `seal-s22` with the S21 sealed selection for the compatible role
+catalog, the exact ordinary build receipt, the current isolated helper,
+the focused payer result, and any rebuilt compatible archive verifier.
+Generate the four ordinary launch plans with `plans-s22`. Each reopen
+uses the joined prior evidence and the same protected installation.
+After the initial funding and q import, `join-s22` joins the signers under
+the existing signing guard until real cutoff. After the expired lane,
+`renew-s22` resumes the retained signers and verifies fresh funding
+ancestry before issuing the q connection successor.
+
+The ordinary q owner deliberately starts the signed successor and
+separately reviews its linked public receiving policy. Native consent
+owns any staged repair and commits one retained issuance. Opening
+Receive and Copy use the authenticated passive owner read. Use the
+renewed desktop exchange to deliver the exact native Copy to p. After p
+approves and settles its second payment, q checks for payments and imports
+the exact owned output. A cold q process verifies the same receiving
+result and incoming original. After both writers join, `finish-s22`
+checks coherent retained balances, both signed effects, fee conservation
+and final process closure.
