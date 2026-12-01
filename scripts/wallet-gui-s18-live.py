@@ -1041,7 +1041,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
     fresh_s22 = s22.is_selected(selected)
     if fresh_s22 and continuation in s22.RECONCILIATIONS:
         return s22.reconcile_inside(sys.modules[__name__], selected, expected, retained, record)
-    if fresh_s23 and continuation == s23.COLD_CONTINUATION:
+    if fresh_s23 and s23.is_cold_continuation(continuation):
         return s23.resume_inside(sys.modules[__name__], selected, expected, retained, record)
     fresh_s19 = qualification in S19_SELECTIONS
     fresh_qualification = fresh_s20 or fresh_s21 or fresh_s22 or fresh_s23
@@ -2615,7 +2615,7 @@ def launch_namespace(root, main, memory, selected, expected, *, record=None):
             worker = selection["receiver_worker"]["path"]
             cmd += ["--ro-bind", worker, worker]
     cmd += ["--bind", str(main), str(ROOT)]
-    if record is not None and record.name in (*s22.RECONCILIATIONS, s23.COLD_CONTINUATION):
+    if record is not None and (record.name in s22.RECONCILIATIONS or s23.is_cold_continuation(record.name)):
         cmd += ["--bind", str(record / "exchange"), str(ROOT / "exchange")]
         if record.name == s22.reconcile_path.RECEIPT_NAME:
             helper = read_json(record / "selection.json")["receipt_helper"]["path"]
@@ -2944,7 +2944,11 @@ def main():
             group.add_argument("backing", type=Path)
         else:
             group.add_argument("--retained")
-            group.add_argument("--continuation", choices=(*CONTINUATIONS, *s22.RECONCILIATIONS, s23.COLD_CONTINUATION))
+            def continuation_name(name):
+                if name in (*CONTINUATIONS, *s22.RECONCILIATIONS) or s23.is_cold_continuation(name):
+                    return name
+                raise argparse.ArgumentTypeError("unknown retained continuation")
+            group.add_argument("--continuation", type=continuation_name)
     resumed = commands.add_parser("resume")
     resumed.add_argument("backing", type=Path)
     resumed.add_argument("--warm", type=Path, required=True)

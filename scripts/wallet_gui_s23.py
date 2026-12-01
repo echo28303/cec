@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 import time
 
 from cec_artifacts import Store, fsync_dir, need, read_json, write_json
@@ -35,12 +36,22 @@ AUDIT_PHASE = "installed-receipt-audit"
 PREFLIGHT_PHASE = "preflight-initial-funding"
 PREFLIGHT = "s23-payer-preflight.json"
 PREFLIGHT_JOIN = "s23-payer-preflight-join.json"
-COLD_CONTINUATION = "s23-cold-reattachment-01"
+COLD_CONTINUATION = re.compile(r"s23-cold-reattachment-(?:0[1-9]|[1-9][0-9]+)")
 TIMING = {**s22.TIMING, "trust_seconds": TRUST_SECONDS}
 
 
 def is_selected(selected):
     return selected.get("qualification", {}).get("schema") == SELECTION
+
+
+def is_cold_continuation(name):
+    return name is not None and COLD_CONTINUATION.fullmatch(name) is not None
+
+
+def continuation_record(main, attempt):
+    name = f"s23-cold-reattachment-{attempt:02d}"
+    need(is_cold_continuation(name), "S23_VERSIONED_COLD_REATTACHMENT")
+    return main / name
 
 
 def check_backing(owner, root):
@@ -260,7 +271,7 @@ def plans(owner, args):
 
 def finish(owner, args):
     main, memory, _ = scope(owner, args.backing)
-    continued = main / COLD_CONTINUATION if args.continued else None
+    continued = continuation_record(main, args.attempt) if args.continued else None
     cold_join = verify_host_join(owner, args.backing, main, memory, args.cold, "cold", continued=continued)
     need(cold_join["funded_sha256"] == owner.digest((continued or main) / "exchange/funded-initial.json"),
          "S23_COLD_JOIN_SAME_SIGNED_ORIGINAL")
@@ -290,6 +301,8 @@ def add_commands(commands):
     resume.add_argument("backing", type=Path)
     plan = commands.add_parser("plans-s23-cold-continued")
     plan.add_argument("backing", type=Path)
+    for command in (closed, resume, plan):
+        command.add_argument("--attempt", type=int, default=1)
 
 
 def same_guard(previous, current):
@@ -553,7 +566,7 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
 def resume_cold(owner, args):
     root = args.backing
     main, memory, expected = scope(owner, root)
-    record = main / COLD_CONTINUATION
+    record = continuation_record(main, args.attempt)
     owner.retired_namespace(root / "namespace.json")
     selected = read_json(main / "selection.json")
     head, tree = (selected["source"][key] for key in ("head", "tree"))
@@ -636,7 +649,7 @@ def resume_cold(owner, args):
 
 def continued_cold_plan(owner, args):
     main, memory, _ = scope(owner, args.backing)
-    record = main / COLD_CONTINUATION
+    record = continuation_record(main, args.attempt)
     exchange = record / "exchange"
     ready = read_json(exchange / "s23-cold-ready.json")
     need(ready["warm_join_sha256"] == owner.digest(exchange / "s23-warm-joined.json")
