@@ -1402,7 +1402,8 @@ impl NativeWallet {
     }
 
     /// Reconcile only the retained S22 payer original proved in independently
-    /// verified signed H111/H112. This local writer has no payment actor.
+    /// verified inclusion and its immediate signed successor. This local
+    /// writer has no payment actor.
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn fixture_reconcile_s22_released_history(
@@ -1414,20 +1415,23 @@ impl NativeWallet {
         original: [u8; 16],
         request_sha256: &str,
         candidate: Id,
+        inclusion_height: u64,
         proof: &cec_abci::observer::VerifiedReplay,
         deadline: Instant,
     ) -> Result<()> {
         let selected = self.selected(session)?;
         let root = Fixture::GuiS18.root();
+        let successor_height = inclusion_height.checked_add(1).ok_or(WalletError::Limit)?;
         require(
             self.runtime_is_finished()
                 && selected.directory() == root.join("custody/p/account")
                 && env.history_blocks == root.join("history")
                 && proof.engine_genesis_sha256() == env.genesis.engine_sha256()
-                && proof.ledger().height() == 112
+                && inclusion_height > 0
+                && proof.ledger().height() == successor_height
                 && proof.ledger().genesis_hash() == env.genesis.ledger().genesis_hash()
                 && proof.ledger().context() == env.genesis.ledger().context()
-                && proof.ledger().applied().get(&candidate).is_some_and(|entry| entry.0 == 111)
+                && proof.ledger().applied().get(&candidate).is_some_and(|entry| entry.0 == inclusion_height)
                 && original != [0; 16]
                 && candidate != [0; 32]
                 && Instant::now() < deadline,
@@ -1455,13 +1459,13 @@ impl NativeWallet {
                 && current.wallet.store.pndr_submission_acknowledgment(&native, Some(&outbox))?.is_some(),
         )?;
         let settings = crate::pndr_owner_setup::selected_services(selected, env, settings)?;
-        let height = 112.max(current.view.height());
+        let height = successor_height.max(current.view.height());
         settings.advance_recovered_original_history(
             &mut current.wallet, &mut current.view, height, deadline, native,
         )?;
         require(
             current.view.applied(&candidate).map_err(|_| WalletError::History)?
-                .is_some_and(|entry| entry.0 == 111)
+                .is_some_and(|entry| entry.0 == inclusion_height)
                 && current.wallet.store.inspection_locks()?.is_empty(),
         )?;
         selected.check_store(&mut current.wallet.store)?;

@@ -24,14 +24,14 @@ BACKING = re.compile(r"gui-s22-r1-(?:0[1-9]|[1-9][0-9])")
 REUSED_ROLES = "d2d665113d990dc1c6842549e76a7fe427502f068a63cbafa8dc62482f68a3eb"
 INITIAL_SECONDS = 1800
 PAYER_SECONDS = 3600
-RECEIVER_TAIL_SECONDS = 120
+RECEIVER_TAIL_SECONDS = 1800
 TIMING = {
     "block_seconds": s20.BLOCK_SECONDS,
     "epoch_blocks": s20.EPOCH_BLOCKS,
     "terminal_height": s20.SIGNER_MAX_HEIGHT,
 }
 PEER_PHASES = {"protect-peer", "stage-initial-funding", "fund-installed", "pay-renewed",
-               "read-peer-renewed", "installed-receipt-audit"}
+               "read-peer-renewed", "reconcile-released", "reconcile-payer-history", "installed-receipt-audit"}
 PHASES = ("initial", "expired", "renewed", "cold")
 FINAL = "renewed-observed.json"
 ORIGINAL_SHARE = "receiving-share.bin"
@@ -211,6 +211,7 @@ def seal(owner, args):
         "qualification": {
             "schema": SELECTION, "backing": str(root), "timing": TIMING,
             "initial_action_seconds": INITIAL_SECONDS, "payer_action_seconds": PAYER_SECONDS,
+            "receiver_tail_seconds": RECEIVER_TAIL_SECONDS,
             "initial_active_seconds": args.initial_active_seconds,
             "renewed_active_seconds": args.renewed_active_seconds,
             "approval_active_seconds": args.approval_active_seconds,
@@ -361,7 +362,10 @@ def renew(owner, args):
     horizon = read_json(main / "s20-provider-horizon.json")
     installation = read_json(main / "public-retained/installation.json")
     current = int(time.time())
-    until = installation["clock_seconds"] + PAYER_SECONDS + RECEIVER_TAIL_SECONDS
+    selection = read_json(main / "selection.json")
+    tail = selection["qualification"].get("receiver_tail_seconds", 120)
+    need(tail in (120, RECEIVER_TAIL_SECONDS), "S22_SEALED_RECEIVER_OBSERVATION_INTERVAL")
+    until = installation["clock_seconds"] + PAYER_SECONDS + tail
     need((main / "initial-expired.json").is_file()
          and installation["funded_until"] <= current < until
          and (args.valid_until is None or args.valid_until == until)
@@ -626,8 +630,25 @@ class Journey(s20.Journey):
                 self.owner.s13_setup.shut_down(payer, self.peer)
         self.check_writer(self.root / "custody/p/account")
         original = read_json(self.root / "peer-renewed-original.json")
-        self.join_actor(self.peer_job("read-peer-renewed", original["original"], original["request_sha256"]),
-                        "read-peer-renewed", self.peer, tick)
+        release = read_json(self.root / "peer-renewed-released.json")
+        candidate = release["candidate"]
+        need(release["schema"] == "cec-wallet-gui-s22-payer-released-v1"
+             and all(release[name] == value for name, value in original.items())
+             and original["recipient_package_sha256"] == package_sha
+             and s20.HEX256.fullmatch(candidate)
+             and (release["principal"], release["fee"]) == (10, 1)
+             and release["owner_submission_receipt_retained"] and release["proof_dispatched"]
+             and release["initial_protection"] == "established",
+             "S22_EXACT_PAYER_RELEASE_BEFORE_JOIN_INDEPENDENT_SIGNED_OBSERVATION")
+        while True:
+            tick()
+            included = self.owner.included_height(self.history, candidate)
+            if type(included) is int and self.history.last > included:
+                break
+            time.sleep(s20.SOCKET_WAIT)
+        args = (original["original"], original["request_sha256"], included, package_sha)
+        self.join_actor(self.peer_job("reconcile-released", *args), "reconcile-released", self.peer, tick)
+        self.join_actor(self.peer_job("reconcile-payer-history", *args), "reconcile-payer-history", self.peer, tick)
         self.check_writer(self.root / "custody/p/account")
         observation = self.root / "peer-renewed-stopped-observation.json"
         retained = read_json(observation)

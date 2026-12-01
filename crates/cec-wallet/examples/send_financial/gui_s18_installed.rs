@@ -123,15 +123,29 @@ pub(super) fn run(
         {
             s22::pay_renewed(env, workers, authorization, copy, proposal, until.parse().unwrap());
         }
+        [flag, name, original, digest, height, copy]
+            if flag == "--phase" && name == "gui-s22-reconcile-payer-history" =>
+        {
+            s22::reconcile_payer_history(
+                env, workers, original, digest, Some((height.parse().unwrap(), copy)),
+            );
+        }
+        [flag, name, original, digest, height, copy]
+            if flag == "--phase" && name == "gui-s22-reconcile-released" =>
+        {
+            s22::reconcile_released(
+                env, original, digest, Some((height.parse().unwrap(), copy)),
+            );
+        }
         [flag, name, original, digest]
             if flag == "--phase" && name == "gui-s22-reconcile-payer-history" =>
         {
-            s22::reconcile_payer_history(env, workers, original, digest);
+            s22::reconcile_payer_history(env, workers, original, digest, None);
         }
         [flag, name, original, digest]
             if flag == "--phase" && name == "gui-s22-reconcile-released" =>
         {
-            s22::reconcile_released(env, original, digest);
+            s22::reconcile_released(env, original, digest, None);
         }
         [flag, name, original, digest]
             if flag == "--phase" && name == "gui-s22-read-peer-renewed" =>

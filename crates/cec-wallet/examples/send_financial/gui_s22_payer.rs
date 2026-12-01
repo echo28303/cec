@@ -14,6 +14,8 @@ const STAGED: &str = "s22-initial-funding-mandate.json";
 const RENEWED_REVIEW: &str = "peer-renewed-review.json";
 const RENEWED_APPROVAL: &str = "s22-payer-renewed-approval.json";
 const RENEWED_AUTHORITY: &str = "s22-payer-renewed-authority.json";
+const RENEWED_RELEASE: &str = "peer-renewed-released.json";
+const RENEWED_RELEASE_SCHEMA: &str = "cec-wallet-gui-s22-payer-released-v1";
 
 struct OriginalTrust {
     root: ContactPublicKey,
@@ -290,10 +292,9 @@ fn balances(
     serde_json::to_value(value).unwrap()
 }
 
-fn await_confirmation(
+fn await_release(
     owner: &Owner,
     client: &Arc<RuntimeClient>,
-    env: &SetupEnvironment<'_>,
     original: &OriginalCommandRoute,
     until: u64,
 ) -> NativeOutgoingActivity {
@@ -329,8 +330,17 @@ fn await_confirmation(
             eprintln!("S22_PAYER_PHASE phase={phase}");
             last = Some(phase);
         }
-        (phase == "released").then_some(())
-    });
+        (phase == "released").then_some(view)
+    })
+}
+
+fn await_confirmation(
+    owner: &Owner,
+    client: &Arc<RuntimeClient>,
+    env: &SetupEnvironment<'_>,
+    original: &OriginalCommandRoute,
+    until: u64,
+) -> NativeOutgoingActivity {
     wait("S22 exact payer original signed confirmation", || {
         assert!(now() < until);
         sync(owner, client, env);
@@ -357,13 +367,12 @@ struct Pay<'a> {
     payer_until: u64,
 }
 
-fn payment(
-    owner: &mut Owner,
+fn submit_payment(
+    owner: &Owner,
     client: &Arc<RuntimeClient>,
-    env: &SetupEnvironment<'_>,
     selected: &Pay<'_>,
     approve: impl FnOnce(&str),
-) -> NativeOutgoingActivity {
+) -> (OriginalCommandRoute, Id, Id) {
     let tokens = owner.network.token().unwrap();
     let draft = owner
         .network
@@ -452,6 +461,18 @@ fn payment(
         ResponseStatus::Accepted | ResponseStatus::Unknown
     ));
     save(&format!("{}-receipt.json", selected.prefix), &receipt);
+    (original, draft.id, draft.revision)
+}
+
+fn payment(
+    owner: &mut Owner,
+    client: &Arc<RuntimeClient>,
+    env: &SetupEnvironment<'_>,
+    selected: &Pay<'_>,
+    approve: impl FnOnce(&str),
+) -> NativeOutgoingActivity {
+    let (original, draft, revision) = submit_payment(owner, client, selected, approve);
+    await_release(owner, client, &original, selected.effective_until);
     let confirmed = await_confirmation(owner, client, env, &original, selected.effective_until);
     owner
         .network
@@ -461,8 +482,8 @@ fn payment(
             &owner.account,
             client,
             &original,
-            draft.id,
-            draft.revision,
+            draft,
+            revision,
             random(),
             || Ok(()),
         )
@@ -562,27 +583,6 @@ pub(super) fn fund_installed(env: &SetupEnvironment<'_>, workers: &Workers, auth
         LifecycleEvent::WindowClosed,
     );
     owner.wallet.close().unwrap();
-}
-
-fn signed_renewed(env: &SetupEnvironment<'_>, confirmed: &NativeOutgoingActivity) -> Value {
-    assert!(confirmed.can_finish_confirmed_send());
-    assert!(
-        confirmed.approval_retained && confirmed.proof_dispatched && confirmed.candidate_prepared
-    );
-    let inclusion = &confirmed.confirmation.as_ref().unwrap().inclusion;
-    let evidence = signed_renewed_at(
-        env,
-        &confirmed.original_id,
-        &hex::encode(confirmed.request_hash),
-        cec_api::id(confirmed.transaction_id_hex.as_deref().unwrap()).unwrap(),
-        inclusion.height,
-        confirmed.initial_protection,
-    );
-    assert_eq!(
-        evidence["inclusion"],
-        serde_json::to_value(inclusion).unwrap()
-    );
-    evidence
 }
 
 fn signed_renewed_at(
@@ -759,7 +759,7 @@ pub(super) fn pay_renewed(
         effective_until: payer_until,
         payer_until,
     };
-    let confirmed = payment(&mut owner, &client, env, &selected, |review| {
+    let (original, _, _) = submit_payment(&owner, &client, &selected, |review| {
         save(
             RENEWED_AUTHORITY,
             &json!({
@@ -800,21 +800,41 @@ pub(super) fn pay_renewed(
         assert_eq!(file_id(RENEWED_SHARE), package_sha256);
         assert_eq!(file_id("admission/managed-successor-01.json"), term_sha256);
     });
-    let remainder = opening - u128::from(ONWARD + FEE);
+    // Leave the assigned draft and exact financial original in custody.
+    // The independent controller owns signed inclusion and the stopped payer
+    // consumes that signed history separately from the live financial actor.
+    let released = await_release(&owner, &client, &original, payer_until);
+    assert!(released.approval_retained && released.proof_dispatched && released.candidate_prepared);
+    assert!(released.submitted && released.initial_protection == InitialProtection::Established);
+    assert_eq!(released.original_id, original.local_request_id());
+    let request_sha256 = hex::encode(released.request_hash);
+    assert_eq!(request_sha256, original.request_sha256_hex());
+    let candidate = released.transaction_id_hex.as_deref().unwrap();
+    assert_eq!(hex::encode(cec_api::id(candidate).unwrap()), candidate);
+    assert_eq!(client.financial_dispatch_counts(), (1, 1));
     save(
-        "peer-after-renewed.json",
-        &balances(&owner, &client, env, remainder),
+        RENEWED_RELEASE,
+        &json!({
+            "schema": RENEWED_RELEASE_SCHEMA,
+            "original": released.original_id,
+            "request_sha256": request_sha256,
+            "recipient_package_sha256": package_sha256,
+            "candidate": candidate,
+            "principal": ONWARD, "fee": FEE,
+            "owner_observed_height": released.observation.as_ref().unwrap().checkpoint.height,
+            "owner_submission_receipt_retained": released.submitted,
+            "proof_dispatched": released.proof_dispatched,
+            "initial_protection": released.initial_protection,
+        }),
     );
-    save(
-        "peer-renewed-settlement.json",
-        &signed_renewed(env, &confirmed),
-    );
+    drop(original);
     drop(client);
-    activity_fixture::lock(
+    let report = activity_fixture::lock(
         &mut owner,
         "peer-renewed-payment-joined.json",
         LifecycleEvent::WindowClosed,
     );
+    assert_eq!(report.proof_jobs_started, 1);
     owner.wallet.close().unwrap();
 }
 
@@ -935,19 +955,50 @@ pub(super) fn read_peer_renewed(env: &SetupEnvironment<'_>, original: &str, requ
     owner.wallet.close().unwrap();
 }
 
-/// Read Run01's released original from the stopped owning p store, then join
-/// its retained candidate to the independent signed inclusion and follow-on.
-/// This phase has no live runtime, service settings, approval or dispatch.
-pub(super) fn reconcile_released(env: &SetupEnvironment<'_>, original: &str, request_sha256: &str) {
-    const INCLUSION: u64 = 111;
-    const RETAINED_COPY: &str = "s22-run01-reconcile-02/exchange/renewed-receiving-share.bin";
-    let selection: Value = load("selection.json");
-    let backing = Path::new(selection["qualification"]["backing"].as_str().unwrap());
-    assert_eq!(backing.file_name().unwrap(), "gui-s22-r1-01");
+/// Select the same approved original and exact copied bytes. Historical Run01
+/// used the part of the controller which guarded the second namespace.
+fn selected_reconciliation(
+    original: &str,
+    request_sha256: &str,
+    current: Option<(u64, &str)>,
+) -> (Value, u64, Option<Value>) {
     let prior: Value = load("peer-renewed-original.json");
     assert_eq!(prior["original"], original);
     assert_eq!(prior["request_sha256"], request_sha256);
-    assert_eq!(prior["recipient_package_sha256"], file_id(RETAINED_COPY));
+    if let Some((inclusion, copy_sha256)) = current {
+        assert_eq!(hex::encode(cec_api::id(copy_sha256).unwrap()), copy_sha256);
+        assert_eq!(file_id(RENEWED_SHARE), copy_sha256);
+        assert_eq!(prior["recipient_package_sha256"], copy_sha256);
+        let released: Value = load(RENEWED_RELEASE);
+        assert_eq!(released["schema"], RENEWED_RELEASE_SCHEMA);
+        assert_eq!(released["original"], original);
+        assert_eq!(released["request_sha256"], request_sha256);
+        assert_eq!(released["recipient_package_sha256"], copy_sha256);
+        assert_eq!(released["principal"], ONWARD);
+        assert_eq!(released["fee"], FEE);
+        assert_eq!(released["owner_submission_receipt_retained"], true);
+        assert_eq!(released["proof_dispatched"], true);
+        assert_eq!(released["initial_protection"], "established");
+        return (prior, inclusion, Some(released));
+    }
+    let selection: Value = load("selection.json");
+    let backing = Path::new(selection["qualification"]["backing"].as_str().unwrap());
+    assert_eq!(backing.file_name().unwrap(), "gui-s22-r1-01");
+    let copy = "s22-run01-reconcile-02/exchange/renewed-receiving-share.bin";
+    assert_eq!(prior["recipient_package_sha256"], file_id(copy));
+    (prior, 111, None)
+}
+
+/// Join a stopped p owner's exact released candidate to independently signed
+/// history. This phase has no live runtime, provider service, approval or dispatch.
+pub(super) fn reconcile_released(
+    env: &SetupEnvironment<'_>,
+    original: &str,
+    request_sha256: &str,
+    current: Option<(u64, &str)>,
+) {
+    let (prior, inclusion_height, release) =
+        selected_reconciliation(original, request_sha256, current);
     let approved: Value = load(RENEWED_APPROVAL);
     let authority: Value = load(RENEWED_AUTHORITY);
     assert_eq!(approved["original"], original);
@@ -1014,6 +1065,7 @@ pub(super) fn reconcile_released(env: &SetupEnvironment<'_>, original: &str, req
     assert_eq!(command_id, original);
     assert_eq!(leg.bundle_id_hex, authority["recipient_bundle_id"]);
     assert_eq!(leg.bundle_generation, 2);
+    assert_eq!(leg.payment.asset_hex, hex::encode(NATIVE));
     assert_eq!((leg.payment.amount, quote.fee), (ONWARD, FEE));
     assert!(quote.request_id.is_none() && quote.memo.is_empty());
     let observed = owner
@@ -1024,12 +1076,16 @@ pub(super) fn reconcile_released(env: &SetupEnvironment<'_>, original: &str, req
     assert!(observed.proof_dispatched && observed.submitted);
     assert!(observed.activity.initial_protection == InitialProtection::Established);
     let candidate = observed.activity.transaction_id_hex.as_deref().unwrap();
+    if let Some(release) = release {
+        assert_eq!(release["candidate"], candidate);
+        assert!(observed.observation.height >= release["owner_observed_height"].as_u64().unwrap());
+    }
     let signed = signed_renewed_at(
         env,
         original,
         request_sha256,
         cec_api::id(candidate).unwrap(),
-        INCLUSION,
+        inclusion_height,
         observed.activity.initial_protection,
     );
     if let Some(inclusion) = &observed.inclusion {
@@ -1064,23 +1120,29 @@ pub(super) fn reconcile_released(env: &SetupEnvironment<'_>, original: &str, req
     owner.wallet.close().unwrap();
 }
 
-/// Finish only signed local payer bookkeeping for the reconciled Run01 original.
+/// Finish only signed local payer bookkeeping for the reconciled original.
 pub(super) fn reconcile_payer_history(
     env: &SetupEnvironment<'_>,
     workers: &Workers,
     original: &str,
     request_sha256: &str,
+    current: Option<(u64, &str)>,
 ) {
+    let (prior, inclusion_height, release) =
+        selected_reconciliation(original, request_sha256, current);
+    let successor_height = inclusion_height.checked_add(1).unwrap();
     let signed: Value = load("peer-renewed-settlement.json");
     let stopped: Value = load("peer-renewed-stopped-observation.json");
-    let prior: Value = load("peer-renewed-original.json");
     for evidence in [&signed, &stopped, &prior] {
         assert_eq!(evidence["original"], original);
         assert_eq!(evidence["request_sha256"], request_sha256);
     }
     assert_eq!(signed["candidate"], stopped["candidate"]);
-    assert_eq!(signed["height"], 111);
-    assert_eq!(signed["signed_successor"], 112);
+    if let Some(release) = release {
+        assert_eq!(release["candidate"], signed["candidate"]);
+    }
+    assert_eq!(signed["height"], inclusion_height);
+    assert_eq!(signed["signed_successor"], successor_height);
     assert_eq!(signed["fee"], FEE);
     assert_eq!(signed["principal"], ONWARD);
     let (_, _, payer_until) = selected_until();
@@ -1100,7 +1162,7 @@ pub(super) fn reconcile_payer_history(
         env.history_helper,
         env.engine_genesis,
         env.history_blocks,
-        112,
+        successor_height,
         deadline,
     )
     .unwrap();
@@ -1120,6 +1182,7 @@ pub(super) fn reconcile_payer_history(
             original,
             request_sha256,
             candidate,
+            inclusion_height,
             &replay,
             deadline,
         )

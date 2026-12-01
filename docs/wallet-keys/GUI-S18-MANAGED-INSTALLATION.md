@@ -210,15 +210,17 @@ The role-1 successor advances the signed generation and retains the original
 root, destination, delivery and recovery data. Role-2 change keeps its own
 protected history.
 
-A successful apply retains one protected issuance record. An explicit exact
-retry can finish an authenticated stage or recover the original result. The
-result identifies the proposal, exact canonical sharing envelope and durable
-record. Passive receiving acquisition reads only fully selected records and
-fails closed during an unresolved stage. Its normal publication guards cover
-the original and successor source files. A cold owner can read the same
-record with the same original custody. Copy requires the selected policy to
-remain current at the clipboard boundary. Receipt discovery uses the reduced
-route established by Start.
+A successful apply retains one protected issuance record. The stable lock
+holds the exact authenticated signed intent before the stage can appear. An
+explicit exact retry can finish an interrupted selection from that intent or
+recover the original result without further signing. The result identifies
+the proposal, exact canonical sharing envelope and durable record. Passive
+receiving acquisition reads only fully selected records and fails closed
+during an unresolved stage. Its normal publication guards cover the original
+and successor source files. A cold owner can read the same record with the
+same original custody. Copy requires the selected policy to remain current
+at the clipboard boundary. Receipt discovery uses the reduced route
+established by Start.
 
 ### Qualify an installed renewal after real expiry
 
