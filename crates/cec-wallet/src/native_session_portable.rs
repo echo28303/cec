@@ -26,7 +26,7 @@ pub struct PortableRecoveryAction {
     approval: ActionPreview,
     operation: FrozenOperation,
     binding: Id,
-    unregistered_records: Option<SelectedRecordKey>,
+    continuation_key: Option<SelectedRecordKey>,
 }
 impl PortableRecoveryAction {
     pub fn authorization_preview(&self) -> &ActionPreview {
@@ -86,7 +86,7 @@ impl PortableRecoveryAction {
             .map_err(refused)
     }
     pub(super) fn retain_copy_plan(&self, wallet: &NativeWallet, session: &Session) -> Result<()> {
-        let Some(records) = &self.unregistered_records else {
+        let Some(records) = &self.continuation_key else {
             return Ok(());
         };
         wallet
@@ -274,17 +274,19 @@ impl FrozenOperation {
             root.join(format!("{stem}.candidate")),
         )
     }
-    fn retain_plan(&self, records: &SelectedRecordKey) -> Result<()> {
+    fn continuation_key(&self, records: &SelectedRecordKey) -> Result<SelectedRecordKey> {
         let parent = self
             .destination
             .path
             .parent()
             .ok_or(WalletError::Permissions)?;
-        let records = records
+        records
             .portable_continuation(self.plan.package_id(), parent)
-            .map_err(refused)?;
+            .map_err(refused)
+    }
+    fn retain_plan(&self, key: &SelectedRecordKey) -> Result<()> {
         let (pending, _) = self.paths();
-        retain_exact(&records, &pending, &self.encode()?, PLAN_MAX)
+        retain_exact(key, &pending, &self.encode()?, PLAN_MAX)
     }
 }
 fn protected_read(
@@ -568,7 +570,7 @@ impl NativeWallet {
         checker: &OfflineChecker,
         helpers: &cec_disclosure::account_view::PinnedHelpers,
     ) -> Result<PortableRecoveryAction> {
-        let (operation, records) = self.freeze_recovery(
+        let (operation, key) = self.freeze_recovery(
             session,
             current,
             own_original,
@@ -577,9 +579,9 @@ impl NativeWallet {
             checker,
             Some(helpers),
             None,
-            |_, records| Ok(records.clone()),
+            |operation, records| operation.continuation_key(records),
         )?;
-        self.portable_action(session, operation, Some(records))
+        self.portable_action(session, operation, Some(key))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -633,7 +635,7 @@ impl NativeWallet {
             |operation, records| {
                 before_retain(operation, records)?;
                 self.authority.check_session(session).map_err(refused)?;
-                operation.retain_plan(records)
+                operation.retain_plan(&operation.continuation_key(records)?)
             },
         )
         .map(|(operation, ())| operation)
@@ -691,7 +693,7 @@ impl NativeWallet {
         &self,
         session: &Session,
         operation: FrozenOperation,
-        unregistered_records: Option<SelectedRecordKey>,
+        continuation_key: Option<SelectedRecordKey>,
     ) -> Result<PortableRecoveryAction> {
         let binding = operation.binding()?;
         let approval = self
@@ -704,7 +706,7 @@ impl NativeWallet {
                 approval,
                 operation,
                 binding,
-                unregistered_records,
+                continuation_key,
             })
             .map_err(refused)
     }
