@@ -453,24 +453,43 @@ class Journey(s20.Journey):
         })
         return originals, pin
 
-    def guarded_node_facts(self):
+    def guarded_node_facts(self, phase):
         run = self.history.run
         selected = {}
+        diagnostics = {}
         for validator in run.manifest["validators"]:
             row = run.public_request(validator["api_address"], {"operation": "get_health"}, timeout=10)
-            financial = row["financial"]
-            need(row["config_hash_hex"] == run.manifest["config_hash_hex"]
-                 and row["profile_id_hex"] == run.manifest["profile_id_hex"]
-                 and not row["signing_halted"] and financial["ready"]
-                 and row["reserve_count"] == 0, "S21_PAUSED_READ_ONLY_NODE_CONTEXT")
-            selected[validator["operator_id"]] = {
+            financial = row["financial"] or {}
+            backlog = row["payment_backlog"]
+            name = validator["operator_id"]
+            selected[name] = {
                 "height": row["height"], "state": row["state_hash_hex"],
                 "config": row["config_hash_hex"], "profile": row["profile_id_hex"],
-                "completed_handovers": financial["completed_handovers"],
-                "remaining_handovers": financial["remaining_handovers"], "reserve_count": row["reserve_count"],
+                "completed_handovers": financial.get("completed_handovers"),
+                "remaining_handovers": financial.get("remaining_handovers"),
+                "lifetime_reservations": row["reserve_count"], "pending_payments": backlog["pending_total"],
             }
+            diagnostics[name] = {
+                **selected[name], "ready": row["ready"], "consensus_ready": row["consensus_ready"],
+                "financial_ready": financial.get("ready"), "signing_halted": row["signing_halted"],
+                "durable_sequence": row["durable_sequence"], "queued_or_active": row["backlog"],
+                "payment_backlog": {key: backlog[key] for key in (
+                    "state", "observation", "pending_total", "final_total", "retained_total", "unavailable_reason")},
+            }
+        write_json(self.root / f"s21-node-health-{phase}.json", {
+            "phase": phase, "observed_at_ns": time.time_ns(), "nodes": diagnostics,
+        })
+        need(all(row["config"] == run.manifest["config_hash_hex"]
+                 and row["profile"] == run.manifest["profile_id_hex"]
+                 and row["signing_halted"] is False and row["financial_ready"] is True
+                 and type(row["lifetime_reservations"]) is int
+                 and row["payment_backlog"]["state"] == "complete"
+                 and row["payment_backlog"]["observation"] == "durable_aggregate"
+                 and type(row["pending_payments"]) is int and row["pending_payments"] == 0
+                 for row in diagnostics.values()), "S21_GUARDED_NODE_CONTEXT_AND_SETTLED_RESERVATION_CENSUS")
         facts = list(selected.values())
-        need(all(row == facts[0] for row in facts), "S21_SAME_GUARDED_PUBLIC_CUT_ON_ALL_NODES")
+        if phase != "before-pause":
+            need(all(row == facts[0] for row in facts), "S21_SAME_GUARDED_PUBLIC_CUT_ON_ALL_NODES")
         return selected
 
     def guarded_endpoints(self, original):
@@ -498,15 +517,22 @@ class Journey(s20.Journey):
         self.check_budget(self.root / "s21-signer-headroom.json", 2 * s20.BLOCK_SECONDS,
                           self.initial_until, cut)
         run = self.history.run
+        before_pause = self.guarded_node_facts("before-pause")
+        # The sole payer consumed one lifetime reservation, which stays
+        # counted after settlement. Compare it across the guarded pause.
+        need(all(row["lifetime_reservations"] == 1 for row in before_pause.values()),
+             "S21_ONE_LIFETIME_PAYER_RESERVATION")
         pause = run.pause_native()
         need(pause["status"] == "NATIVE_PAUSED" and pause["history_preserved"]
              and pause["original_signing_stores_required_on_resume"], "S21_GUARDED_ORIGINAL_ENGINES_PAUSED")
-        nodes = self.guarded_node_facts()
+        nodes = self.guarded_node_facts("paused")
         common = next(iter(nodes.values()))
         head = common["height"]
         need(height <= head <= height + 1 and height // s20.EPOCH_BLOCKS == head // s20.EPOCH_BLOCKS
              and common["completed_handovers"] == cut["completed_handovers"]
-             and common["remaining_handovers"] == cut["remaining_handovers"],
+             and common["remaining_handovers"] == cut["remaining_handovers"]
+             and all(nodes[name]["lifetime_reservations"] == row["lifetime_reservations"]
+                     for name, row in before_pause.items()),
              "S21_PAUSE_PRESERVES_QUALIFIED_EPOCH_AND_SIGNER_COUNTS")
         self.owner.advance_ready_paid_tip(self.history, head)
         need(self.history.last == head and self.history.fresh_successor(head), "S21_PAUSED_FRESH_SIGNED_HEADER")
@@ -578,7 +604,7 @@ class Journey(s20.Journey):
         path = self.root / "s21-observation-selection.json"
         signature = path.with_suffix(".sig")
         self.owner.verify_signature(self.key, OBSERVATION_TAG + self.owner.owner_file(path, 16384), signature)
-        nodes = self.guarded_node_facts()
+        nodes = self.guarded_node_facts(f"{phase}-cutoff")
         endpoints = self.guarded_endpoints(self.original_bindings())
         counters = self.history.monetary_counts()
         stop_state = {row["kind"]: [] for row in self.history.run.processes()}
