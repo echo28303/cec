@@ -385,8 +385,12 @@ def reattach_renewed(owner, s22, journey, record, con, history, audit_path, fund
     cut = journey.cut(tick)
     receipt_only = record.name == RECEIPT_NAME
     if receipt_only:
-        # Previously measured steps are two ordinary opens and a detached audit.
-        journey.check_budget(record / "renewed-headroom.json", 240, term["valid_until"], cut)
+        now = int(time.time())
+        need(now < term["valid_until"] and cut["maximum_consensus_seconds"] > 2 * s20.BLOCK_SECONDS,
+             "S22_CURRENT_RECEIPT_ONLY_TERM_AND_SIGNED_SUCCESSOR_HEADROOM")
+        write_json(record / "renewed-headroom.json", {**cut, "observed_at": now,
+                   "action_valid_until": term["valid_until"], "remaining_wall_seconds": term["valid_until"] - now,
+                   "provider_ceiling": journey.storage_ceiling})
     else:
         journey.check_budget(record / "renewed-headroom.json", journey.purpose["renewed_active_seconds"],
                              journey.origin + s22.PAYER_SECONDS, cut)
@@ -427,6 +431,11 @@ def reattach_renewed(owner, s22, journey, record, con, history, audit_path, fund
                    "audit_sha256": owner.digest(audited),
                    "stopped_observation_sha256": owner.digest(root / "peer-renewed-stopped-observation.json")}
         write_json(root / "exchange/renewed-observed.json", receipt)
+        accounting = owner.isolated_child([helper, root / "selection.json", "--phase", "gui-s22-reconcile-payer-history",
+                                           exact["original"], exact["request_sha256"]],
+                                          "receipt-only-payer-history", custody="peer", record=record)
+        journey.join_actor(accounting, "receipt-only-payer-history", helper, tick)
+        journey.check_writer(root / "custody/p/account")
         return journey.close_and_verify(read_json(root / "initial-joined.json"), funded, receipt, tick, active_admissions=0)
     observed = journey.pay_renewed(term, funded, tick)
     journey.close_and_verify(read_json(root / "initial-joined.json"), funded, observed, tick)

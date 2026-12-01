@@ -1401,6 +1401,74 @@ impl NativeWallet {
             .with_read(|reader| reader.observe_original(original, request_sha256))
     }
 
+    /// Reconcile only the retained S22 payer original proved in independently
+    /// verified signed H111/H112. This local writer has no payment actor.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn fixture_reconcile_s22_released_history(
+        &self,
+        session: &Session,
+        request: &crate::pndr_owner_setup::CreateWallet,
+        env: &SetupEnvironment<'_>,
+        settings: &ServiceSettings,
+        original: [u8; 16],
+        request_sha256: &str,
+        candidate: Id,
+        proof: &cec_abci::observer::VerifiedReplay,
+        deadline: Instant,
+    ) -> Result<()> {
+        let selected = self.selected(session)?;
+        let root = Fixture::GuiS18.root();
+        require(
+            self.runtime_is_finished()
+                && selected.directory() == root.join("custody/p/account")
+                && env.history_blocks == root.join("history")
+                && proof.engine_genesis_sha256() == env.genesis.engine_sha256()
+                && proof.ledger().height() == 112
+                && proof.ledger().genesis_hash() == env.genesis.ledger().genesis_hash()
+                && proof.ledger().context() == env.genesis.ledger().context()
+                && proof.ledger().applied().get(&candidate).is_some_and(|entry| entry.0 == 111)
+                && original != [0; 16]
+                && candidate != [0; 32]
+                && Instant::now() < deadline,
+        )?;
+        let (mut current, _) = selected.open_current_for_direct_history_repair(
+            request, env, settings, deadline, None,
+        )?;
+        let operation = current.wallet.store.pndr_workflow_operation(&original)?
+            .ok_or(WalletError::UnknownOperation)?;
+        let native = operation.native_command;
+        let outbox = current.wallet.store.pndr_outbox(&native)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let committed = proof.ledger().committed_payments().iter()
+            .find(|row| *row.payment().tx_id() == candidate)
+            .ok_or(WalletError::History)?;
+        require(
+            operation.command == original
+                && operation.fee_original_hash()? == request_sha256
+                && matches!(operation.intent, crate::wallet_store::pndr_workflow_store::WorkflowIntent::Payment(_))
+                && outbox.command == native
+                && outbox.tx == candidate
+                && outbox.bytes == committed.payment().bytes()
+                && current.wallet.store.pndr_workflow_proof_dispatched(&native)?
+                && current.wallet.store.pndr_workflow_initial_protection(&native)?
+                && current.wallet.store.pndr_submission_acknowledgment(&native, Some(&outbox))?.is_some(),
+        )?;
+        let settings = crate::pndr_owner_setup::selected_services(selected, env, settings)?;
+        let height = 112.max(current.view.height());
+        settings.advance_recovered_original_history(
+            &mut current.wallet, &mut current.view, height, deadline, native,
+        )?;
+        require(
+            current.view.applied(&candidate).map_err(|_| WalletError::History)?
+                .is_some_and(|entry| entry.0 == 111)
+                && current.wallet.store.inspection_locks()?.is_empty(),
+        )?;
+        selected.check_store(&mut current.wallet.store)?;
+        self.selected(session)?;
+        Ok(())
+    }
+
     /// Read one settled S02 disposable payment from the authenticated stopped
     /// store. Only accounting facts leave this method, never payload openings,
     /// frames, proof bytes or a live owner handle.
@@ -1410,6 +1478,27 @@ impl NativeWallet {
         session: &Session,
         env: &SetupEnvironment<'_>,
         original: [u8; 16],
+    ) -> Result<GuiS02Accounting> {
+        self.fixture_guarded_gui_s02_accounting_inner(session, env, original, None)
+    }
+
+    #[doc(hidden)]
+    pub fn fixture_guarded_gui_s22_payer_accounting(
+        &self,
+        session: &Session,
+        env: &SetupEnvironment<'_>,
+        original: [u8; 16],
+        initial: [u8; 16],
+    ) -> Result<GuiS02Accounting> {
+        self.fixture_guarded_gui_s02_accounting_inner(session, env, original, Some(initial))
+    }
+
+    fn fixture_guarded_gui_s02_accounting_inner(
+        &self,
+        session: &Session,
+        env: &SetupEnvironment<'_>,
+        original: [u8; 16],
+        initial: Option<[u8; 16]>,
     ) -> Result<GuiS02Accounting> {
         use cec_nam::{note::NATIVE, operation::Candidate, private::Payload};
 
@@ -1448,9 +1537,15 @@ impl NativeWallet {
         )
         .map_err(|_| WalletError::History)?;
         let mut wallet = crate::wallet_v2::WalletV2::from_store(store);
-        let (operations, more) = wallet.store.pndr_workflow_operation_page(None, 2)?;
-        require(operations.len() == 1 && !more)?;
-        let operation = &operations[0];
+        let (operations, more) = wallet.store.pndr_workflow_operation_page(None, 3)?;
+        require(!more && operations.len() == 1 + usize::from(initial.is_some()))?;
+        if let Some(initial) = initial {
+            require(!installed && root == installed_root && initial != original
+                && operations.iter().any(|row| row.command == initial
+                    && matches!(row.intent, crate::wallet_store::pndr_workflow_store::WorkflowIntent::Payment(_))))?;
+        }
+        let operation = operations.iter().find(|row| row.command == original)
+            .ok_or(WalletError::UnknownOperation)?;
         require(
             operation.command == original
                 && matches!(

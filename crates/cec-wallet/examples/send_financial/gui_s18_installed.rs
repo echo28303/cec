@@ -124,6 +124,11 @@ pub(super) fn run(
             s22::pay_renewed(env, workers, authorization, copy, proposal, until.parse().unwrap());
         }
         [flag, name, original, digest]
+            if flag == "--phase" && name == "gui-s22-reconcile-payer-history" =>
+        {
+            s22::reconcile_payer_history(env, workers, original, digest);
+        }
+        [flag, name, original, digest]
             if flag == "--phase" && name == "gui-s22-reconcile-released" =>
         {
             s22::reconcile_released(env, original, digest);

@@ -593,7 +593,7 @@ fn signed_renewed_at(
     height: u64,
     initial_protection: InitialProtection,
 ) -> Value {
-    assert_eq!(initial_protection, InitialProtection::Established);
+    assert!(initial_protection == InitialProtection::Established);
     let prior: Value = load("peer-incoming-settlement.json");
     let replay = VerifiedReplay::replay(
         &env.genesis,
@@ -873,12 +873,17 @@ pub(super) fn read_peer_renewed(env: &SetupEnvironment<'_>, original: &str, requ
     let candidate = observed.activity.transaction_id_hex.as_deref().unwrap();
     assert!(observed.proof_dispatched);
     assert_eq!(signed["candidate"], candidate);
+    let first: Value = load("peer-incoming-original.json");
     let exact = owner
         .wallet
-        .fixture_guarded_gui_s02_accounting(
+        .fixture_guarded_gui_s22_payer_accounting(
             &owner.session,
             env,
             hex::decode(original).unwrap().try_into().unwrap(),
+            hex::decode(first["original"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
         )
         .unwrap();
     assert_eq!(hex::encode(exact.candidate), candidate);
@@ -1017,10 +1022,7 @@ pub(super) fn reconcile_released(env: &SetupEnvironment<'_>, original: &str, req
         .unwrap()
         .unwrap();
     assert!(observed.proof_dispatched && observed.submitted);
-    assert_eq!(
-        observed.activity.initial_protection,
-        InitialProtection::Established
-    );
+    assert!(observed.activity.initial_protection == InitialProtection::Established);
     let candidate = observed.activity.transaction_id_hex.as_deref().unwrap();
     let signed = signed_renewed_at(
         env,
@@ -1060,4 +1062,106 @@ pub(super) fn reconcile_released(env: &SetupEnvironment<'_>, original: &str, req
     drop(route);
     drop(client);
     owner.wallet.close().unwrap();
+}
+
+/// Finish only signed local payer bookkeeping for the reconciled Run01 original.
+pub(super) fn reconcile_payer_history(
+    env: &SetupEnvironment<'_>,
+    workers: &Workers,
+    original: &str,
+    request_sha256: &str,
+) {
+    let signed: Value = load("peer-renewed-settlement.json");
+    let stopped: Value = load("peer-renewed-stopped-observation.json");
+    let prior: Value = load("peer-renewed-original.json");
+    for evidence in [&signed, &stopped, &prior] {
+        assert_eq!(evidence["original"], original);
+        assert_eq!(evidence["request_sha256"], request_sha256);
+    }
+    assert_eq!(signed["candidate"], stopped["candidate"]);
+    assert_eq!(signed["height"], 111);
+    assert_eq!(signed["signed_successor"], 112);
+    assert_eq!(signed["fee"], FEE);
+    assert_eq!(signed["principal"], ONWARD);
+    let (_, _, payer_until) = selected_until();
+    let mut owner = open_retained_owner(env);
+    let settings = owner
+        .wallet
+        .fixture_service_settings(&owner.session, fixture(), Role::Payer, workers, payer_until)
+        .unwrap();
+    let deadline = Instant::now()
+        + Duration::from_secs(
+            payer_until
+                .checked_sub(now())
+                .expect("same current payer term"),
+        );
+    let replay = VerifiedReplay::replay_until(
+        &env.genesis,
+        env.history_helper,
+        env.engine_genesis,
+        env.history_blocks,
+        112,
+        deadline,
+    )
+    .unwrap();
+    assert_eq!(
+        hex::encode(replay.native_tip()),
+        signed["signed_successor_hash"]
+    );
+    let original = hex::decode(original).unwrap().try_into().unwrap();
+    let candidate = cec_api::id(signed["candidate"].as_str().unwrap()).unwrap();
+    owner
+        .wallet
+        .fixture_reconcile_s22_released_history(
+            &owner.session,
+            &owner.request,
+            env,
+            &settings,
+            original,
+            request_sha256,
+            candidate,
+            &replay,
+            deadline,
+        )
+        .unwrap();
+    let first: Value = load("peer-incoming-original.json");
+    let first = hex::decode(first["original"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let exact = owner
+        .wallet
+        .fixture_guarded_gui_s22_payer_accounting(&owner.session, env, original, first)
+        .unwrap();
+    assert_eq!(exact.candidate, candidate);
+    assert_eq!(exact.fees.original_request_sha256_hex, request_sha256);
+    assert_eq!(exact.fees.approved_fee, FEE);
+    assert_eq!(
+        exact.fees.collected.as_ref().unwrap().checkpoint.height,
+        signed["height"]
+    );
+    let opening = OPENING - INCOMING - FEE;
+    let remainder = u128::from(opening - ONWARD - FEE);
+    assert_eq!(
+        activity_fixture::cec_funding(&exact.balances),
+        (remainder, 0, remainder)
+    );
+    assert_eq!(
+        owner
+            .wallet
+            .fixture_gui_s02_guarded_reservation_count(&owner.session)
+            .unwrap(),
+        0
+    );
+    save(
+        "s22-payer-renewed-stopped-accounting.json",
+        &json!({
+            "schema": "cec-wallet-gui-s22-payer-renewed-stopped-accounting-v1",
+            "original": hex::encode(original), "request_sha256": request_sha256,
+            "candidate": hex::encode(candidate), "approved_principal_atoms": ONWARD,
+            "collected_fee_atoms": FEE, "opening_atoms": opening, "remainder_atoms": remainder,
+            "reserved_atoms": 0, "balance_cut": exact.balances.cut, "auditor_dispatch_counts": [0, 0],
+        }),
+    );
+    assert!(owner.wallet.close().unwrap().is_none());
 }
