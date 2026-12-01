@@ -503,43 +503,59 @@ class Journey(s20.Journey):
             "original_bindings": original,
         }
 
+    def current_commit_is_early(self, height):
+        if self.history.last != height or not self.history.fresh_successor(height):
+            return False
+        commit = read_json(self.owner.HISTORY / f"commit-{height}.json")
+        signatures = commit.get("result", commit)["signed_header"]["commit"]["signatures"]
+        observed = [datetime.fromisoformat(row["timestamp"].replace("Z", "+00:00")).timestamp()
+                    for row in signatures if row["block_id_flag"] == 2]
+        # Vote times are only a scheduling hint. Independent replay verifies
+        # the exact signed cut after the guarded stop.
+        return len(observed) >= 3 and 0 <= time.time() - max(observed) <= self.timing["block_seconds"] / 3
+
     def pause(self, originals, reattach):
-        self.await_time(self.initial_until - self.timing["pause_before_seconds"], self.tick_initial)
+        pause_target = self.initial_until - self.timing["pause_before_seconds"]
+        self.await_time(pause_target - self.timing["block_seconds"], self.tick_initial)
         need(self.actor.is_socket(), "S21_ORDINARY_Q_ACTOR_ATTACHED_BEFORE_PAUSE")
         while True:
             cut = self.cut(self.tick_initial)
             need(time.time() < self.initial_until - 30, "S21_FINAL_OBSERVATION_NEEDS_PRE_CUTOFF_MARGIN")
             height = cut["native_height"]
-            # The adjacent blocks within the same epoch use the same handover.
+            # Mirror the common signed header while the engine RPCs can still
+            # serve the raw block and commit. Stop early in the commit interval
+            # and away from a handover boundary.
             if height % s20.EPOCH_BLOCKS in (1, 2, 3):
-                break
+                self.owner.advance_ready_paid_tip(self.history, height)
+                if self.current_commit_is_early(height):
+                    break
             time.sleep(s20.SOCKET_WAIT)
+        self.owner.header_pin(self.history, self.key, self.installation)
         self.check_budget(self.root / "s21-signer-headroom.json", 2 * s20.BLOCK_SECONDS,
-                          self.initial_until, cut)
+                          self.initial_until, {**cut, "signed_through": self.history.last})
         run = self.history.run
         before_pause = self.guarded_node_facts("before-pause")
         # The sole payer consumed one lifetime reservation, which stays
         # counted after settlement. Compare it across the guarded pause.
         need(all(row["lifetime_reservations"] == 1 for row in before_pause.values()),
              "S21_ONE_LIFETIME_PAYER_RESERVATION")
+        pin = self.checked_pin(fresh=True)
+        need(pin["pin_height"] == height and reattach["pin_height"] < height,
+             "S21_EXACT_PREPAUSE_SIGNED_DESCENDANT")
         pause = run.pause_native()
         need(pause["status"] == "NATIVE_PAUSED" and pause["history_preserved"]
              and pause["original_signing_stores_required_on_resume"], "S21_GUARDED_ORIGINAL_ENGINES_PAUSED")
         nodes = self.guarded_node_facts("paused")
         common = next(iter(nodes.values()))
         head = common["height"]
-        need(height <= head <= height + 1 and height // s20.EPOCH_BLOCKS == head // s20.EPOCH_BLOCKS
+        need(height == head == self.history.last and self.history.fresh_successor(head)
              and common["completed_handovers"] == cut["completed_handovers"]
              and common["remaining_handovers"] == cut["remaining_handovers"]
              and all(nodes[name]["lifetime_reservations"] == row["lifetime_reservations"]
                      for name, row in before_pause.items()),
-             "S21_PAUSE_PRESERVES_QUALIFIED_EPOCH_AND_SIGNER_COUNTS")
-        self.owner.advance_ready_paid_tip(self.history, head)
-        need(self.history.last == head and self.history.fresh_successor(head), "S21_PAUSED_FRESH_SIGNED_HEADER")
-        self.owner.header_pin(self.history, self.key, self.installation)
-        pin = self.checked_pin(fresh=True)
-        need(pin["pin_height"] == head and reattach["pin_height"] < head
-             and self.original_bindings() == originals, "S21_PAUSED_CUT_DESCENDS_FROM_THE_REATTACHED_ORIGINAL")
+             "S21_PAUSE_PRESERVES_EXACT_SIGNED_HEAD_EPOCH_AND_SIGNER_COUNTS")
+        need(self.checked_pin(fresh=True) == pin and self.original_bindings() == originals,
+             "S21_PAUSED_CUT_DESCENDS_FROM_THE_REATTACHED_ORIGINAL")
 
         plan = self.native / "normalized-plan.json"
         need(self.owner.digest(plan) == run.manifest["immutable_files_sha256"][plan.name]
