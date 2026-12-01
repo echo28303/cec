@@ -4,13 +4,18 @@ use cec_wallet::{
     native_network::{ReceivingDraftEdit, ShareDraftChoice, ShareDraftOutcome},
     native_share::{VerifiedShareProposal, verify_complete_receiving_successor},
     pndr_api::Command as ContactCommand,
-    pndr_owner_runtime::s22_funding::{BODY_FILE, InitialFunding, PayerOriginal, SCHEMA},
+    pndr_owner_runtime::s22_funding::{
+        BODY_FILE, InitialFunding, PAYER_ACTION_SECONDS, PayerOriginal, SCHEMA,
+        validate_selection_qualification,
+    },
     runtime_client::OriginalCommandRoute,
 };
 
 const ORIGINAL_SHARE: &str = "exchange/receiving-share.bin";
 const RENEWED_SHARE: &str = "exchange/renewed-receiving-share.bin";
 const STAGED: &str = "s22-initial-funding-mandate.json";
+const S23_PREFLIGHT: &str = "s23-payer-preflight.json";
+const S23_PREFLIGHT_JOIN: &str = "s23-payer-preflight-join.json";
 const RENEWED_REVIEW: &str = "peer-renewed-review.json";
 const RENEWED_APPROVAL: &str = "s22-payer-renewed-approval.json";
 const RENEWED_AUTHORITY: &str = "s22-payer-renewed-authority.json";
@@ -37,16 +42,14 @@ fn read(path: &str) -> Vec<u8> {
 
 fn selected_until() -> (u64, u64, u64) {
     let selection: Value = load("selection.json");
-    assert!(matches!(
-        selection["qualification"]["schema"].as_str(),
-        Some(S22_SELECTION | S23_SELECTION)
-    ));
+    validate_selection_qualification(&selection["qualification"]).unwrap();
     let (origin, q_until) = original_action_interval();
-    let p_seconds = selection["qualification"]["payer_action_seconds"]
-        .as_u64()
-        .unwrap();
-    assert_eq!(p_seconds, 3600);
-    (origin, q_until, origin.checked_add(p_seconds).unwrap())
+    (origin, q_until, origin.checked_add(PAYER_ACTION_SECONDS).unwrap())
+}
+
+fn s23() -> bool {
+    let selection: Value = load("selection.json");
+    selection["qualification"]["schema"] == S23_SELECTION
 }
 
 fn original_trust() -> OriginalTrust {
@@ -198,18 +201,10 @@ fn connect(
     payer_until: u64,
     action_until: u64,
     initial: bool,
+    guard: GuardMode,
 ) -> Arc<RuntimeClient> {
     let height: u64 = load("peer-anchor.json");
-    trust(
-        owner,
-        env,
-        height,
-        if initial {
-            GuardMode::Create
-        } else {
-            GuardMode::Open
-        },
-    );
+    trust(owner, env, height, guard);
     let mut config = runtime_config_for_role(owner, env, workers, payer_until, None, Role::Payer);
     assert_eq!(config.services.required_until, payer_until);
     if initial {
@@ -495,6 +490,39 @@ fn payment(
     confirmed
 }
 
+/// Exercise the ordinary native Start with the exact S23 signed mandate.
+/// No funding review is prepared and the original is left for the real stale lane.
+pub(super) fn preflight_s23_initial_funding(env: &SetupEnvironment<'_>, workers: &Workers) {
+    assert!(s23());
+    let (_, until, payer_until) = selected_until();
+    let mut owner = open_retained_owner(env);
+    let client = connect(&mut owner, env, workers, payer_until, until, true, GuardMode::Create);
+    let status = client.status_details().unwrap();
+    assert!(!status.paused && !status.seed_only_guard && !status.contradiction_guard);
+    assert_eq!(client.financial_dispatch_counts(), (0, 0));
+    drop(client);
+    let joined = activity_fixture::lock(
+        &mut owner,
+        S23_PREFLIGHT_JOIN,
+        LifecycleEvent::WindowClosed,
+    );
+    assert_eq!(joined.proof_jobs_started, 0);
+    assert_eq!(joined.network_jobs_started, 0);
+    owner.wallet.close().unwrap();
+    save(
+        S23_PREFLIGHT,
+        &json!({
+            "schema": "cec-wallet-gui-s23-payer-preflight-v1",
+            "selection_sha256": file_id("selection.json"),
+            "mandate_sha256": file_id(BODY_FILE),
+            "joined_sha256": file_id(S23_PREFLIGHT_JOIN),
+            "verified_height": status.verified_height,
+            "private_scan_height": status.private_scan_height,
+            "financial_dispatches": 0,
+        }),
+    );
+}
+
 pub(super) fn fund_installed(env: &SetupEnvironment<'_>, workers: &Workers, authorization: &Value) {
     let (_, until, payer_until) = selected_until();
     let mut owner = open_retained_owner(env);
@@ -527,7 +555,18 @@ pub(super) fn fund_installed(env: &SetupEnvironment<'_>, workers: &Workers, auth
             Instant::now() + Duration::from_secs(180),
         )
         .unwrap();
-    let client = connect(&mut owner, env, workers, payer_until, until, true);
+    let guard = if s23() {
+        let preflight: Value = load(S23_PREFLIGHT);
+        assert_eq!(preflight["schema"], "cec-wallet-gui-s23-payer-preflight-v1");
+        assert_eq!(preflight["selection_sha256"], file_id("selection.json"));
+        assert_eq!(preflight["mandate_sha256"], file_id(BODY_FILE));
+        assert_eq!(preflight["joined_sha256"], file_id(S23_PREFLIGHT_JOIN));
+        assert_eq!(preflight["financial_dispatches"], 0);
+        GuardMode::Open
+    } else {
+        GuardMode::Create
+    };
+    let client = connect(&mut owner, env, workers, payer_until, until, true, guard);
     let [_, change] = owner
         .wallet
         .fixture_signed_policies(&owner.session, fixture(), Role::Payer)
@@ -743,7 +782,9 @@ pub(super) fn pay_renewed(
         )
         .is_err()
     );
-    let client = connect(&mut owner, env, workers, payer_until, payer_until, false);
+    let client = connect(
+        &mut owner, env, workers, payer_until, payer_until, false, GuardMode::Open,
+    );
     let opening = u128::from(OPENING - INCOMING - FEE);
     save(
         "peer-before-renewed.json",

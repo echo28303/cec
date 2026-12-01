@@ -124,8 +124,12 @@ independent pin unavailable, then publish a fresh signed descendant and its
 signed successor. Retry the same ordinary acquisition and require a coherent
 signed and private scan cut before reporting availability. The old checkpoint,
 original admission, service deadline, custody and writer lease remain bound to
-this run. Await the peer's single independently approved original and retain
-its signed inclusion and successor. Use a fresh current pin for cold readback
+this run. Original-authority qualification stages the peer's one exact signed funding
+mandate before the natural observation wait. The independently authorized
+peer exercises native Start and Status, then joins with zero approvals,
+proofs and dispatches. After the mounted q scope reports actual expiry,
+reopen the same p guard against a fresh independent pin and approve only
+that staged original. Retain its signed inclusion and successor. Use a fresh current pin for cold readback
 after normal close and a deliberate Start. Keep the wallet backup, provider,
 archive, writer and stopped-accounting protections in force.
 

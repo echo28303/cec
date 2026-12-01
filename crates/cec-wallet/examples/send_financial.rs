@@ -44,6 +44,9 @@ use cec_wallet::{
     native_session::{NativeWallet, Session},
     native_setup::{NativeSetup, ProtectionChoice, SetupIntent},
     pndr_owner_setup::{CreateWallet, SetupEnvironment},
+    pndr_owner_runtime::s22_funding::{
+        S22_SELECTION_SCHEMA as S22_SELECTION, S23_SELECTION_SCHEMA as S23_SELECTION,
+    },
     pndr_recovery_kit::{ArchiveWorkerPin, TransportMode},
     protected_setup::{Credential, Protection},
     s03_financial_fixture::{Fixture, Role, Services, Workers},
@@ -70,8 +73,6 @@ const PASSWORD: &[u8] = b"S03 disposable local monetary test custody";
 static GUI_PAYMENT_PASSWORD: OnceLock<Vec<u8>> = OnceLock::new();
 static GUI_S18_INITIAL_ACTION_SECONDS: OnceLock<u64> = OnceLock::new();
 const S20_SHORT_INITIAL_ACTION_SECONDS: u64 = 1_800;
-const S22_SELECTION: &str = "cec-wallet-gui-s22-renewed-receiving-selection-v1";
-const S23_SELECTION: &str = "cec-wallet-gui-s23-warm-chain-recovery-selection-v1";
 const S21_SELECTION: &str = "cec-wallet-gui-s21-open-expiry-selection-v1";
 fn random() -> Id {
     random_package_id().unwrap()

@@ -31,6 +31,9 @@ CLOSURE_SECONDS = 240
 WITHHOLD = "s23-hold-current-pin.json"
 NATIVE_STOPPED = "s23-native-stop.json"
 AUDIT_PHASE = "installed-receipt-audit"
+PREFLIGHT_PHASE = "preflight-initial-funding"
+PREFLIGHT = "s23-payer-preflight.json"
+PREFLIGHT_JOIN = "s23-payer-preflight-join.json"
 TIMING = {**s22.TIMING, "trust_seconds": TRUST_SECONDS}
 
 
@@ -319,6 +322,28 @@ class Journey(s22.Journey):
              "S23_SELECTED_NATIVE_GUARD_BINDS_SIGNED_PREFIX")
         return height, block_hash, block_time
 
+    def checked_payer_preflight(self, share_pin):
+        ready = read_json(self.root / PREFLIGHT)
+        joined = read_json(self.root / PREFLIGHT_JOIN)
+        body_path = self.root / "s22-initial-funding-mandate.body"
+        mandate = read_json(self.root / "s22-initial-funding-mandate.json")["mandate"]
+        report = joined["report"]
+        need(ready["schema"] == "cec-wallet-gui-s23-payer-preflight-v1"
+             and ready["selection_sha256"] == self.expected
+             and ready["mandate_sha256"] == self.owner.digest(body_path)
+             and bytes(mandate["q_package"]).hex() == share_pin
+             and ready["joined_sha256"] == self.owner.digest(self.root / PREFLIGHT_JOIN)
+             and ready["financial_dispatches"] == report["proof_jobs_started"] == report["network_jobs_started"] == 0
+             and not joined["access_active"] and not joined["cleanup_pending"] and not joined["cleanup_failed"]
+             and not (self.root / "peer-incoming-original.json").exists()
+             and self.history.monetary_counts() == self.owner.s07.expected_counters(0),
+             "S23_EXACT_PAYER_STARTED_AND_JOINED_WITHOUT_PAYMENT")
+        self.check_writer(self.root / "custody/p/account")
+
+    def start_initial_funding(self, share_pin):
+        self.checked_payer_preflight(share_pin)
+        return self.peer_job("fund-installed")
+
     def funding_headroom(self):
         self.check_budget(self.root / "s23-before-expiry-headroom.json",
                           TRUST_SECONDS + FUNDING_SECONDS + CLOSURE_SECONDS, self.initial_until,
@@ -354,6 +379,10 @@ class Journey(s22.Journey):
                               "old_anchor_unix_ms": old_time, "old_anchor_expiry_unix_ms": cutoff,
                               "service_until": self.initial_until, "warm_sha256": self.owner.digest(warm_path),
                               "old_replay_sha256": self.owner.digest(old_replay)})
+        share_pin = self.owner.digest(self.exchange / "receiving-share.bin")
+        self.stage_initial_funding(share_pin)
+        self.join_actor(self.peer_job(PREFLIGHT_PHASE), PREFLIGHT_PHASE, self.peer, self.tick_initial)
+        self.checked_payer_preflight(share_pin)
         stale = self.expect(self.exchange / "s23-stale-witness.json", self.tick_initial)
         stale_guard = stale["guard"]
         need(stale["withheld_sha256"] == self.owner.digest(withheld)

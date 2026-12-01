@@ -13,7 +13,26 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const SCHEMA: &str = "cec-wallet-gui-s22-initial-funding-v1";
+pub const S22_SELECTION_SCHEMA: &str = "cec-wallet-gui-s22-renewed-receiving-selection-v1";
+pub const S23_SELECTION_SCHEMA: &str = "cec-wallet-gui-s23-warm-chain-recovery-selection-v1";
+pub const INITIAL_ACTION_SECONDS: u64 = 1_800;
+pub const PAYER_ACTION_SECONDS: u64 = 3_600;
 const TAG: &[u8] = b"CEC-GUI-S22-INITIAL-FUNDING\x01";
+
+/// Check which explicit local qualification can use the initial-funding
+/// format. Its signed, exact selection and payment are verified separately.
+pub fn validate_selection_qualification(qualification: &serde_json::Value) -> Result<()> {
+    if !matches!(
+        qualification["schema"].as_str(),
+        Some(S22_SELECTION_SCHEMA | S23_SELECTION_SCHEMA)
+    ) || qualification["initial_action_seconds"].as_u64() != Some(INITIAL_ACTION_SECONDS)
+        || qualification["payer_action_seconds"].as_u64() != Some(PAYER_ACTION_SECONDS)
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+
 /// Public identity of the exact authenticated original p recovery and change setup.
 #[derive(Serialize)]
 pub struct PayerOriginal {
@@ -109,8 +128,8 @@ impl CheckedInitialFunding {
                     context.genesis,
                 ]
             || mandate.payer_until != required_until
-            || mandate.origin.checked_add(1800) != Some(mandate.required_until)
-            || mandate.origin.checked_add(3600) != Some(mandate.payer_until)
+            || mandate.origin.checked_add(INITIAL_ACTION_SECONDS) != Some(mandate.required_until)
+            || mandate.origin.checked_add(PAYER_ACTION_SECONDS) != Some(mandate.payer_until)
             || (mandate.principal, mandate.fee) != (50, 1)
             || mandate.original == [0; 16]
             || [
@@ -290,6 +309,44 @@ mod tests {
         let body = terms.encode().unwrap();
         let signature = signer.sign(&body).to_bytes();
         (body, signature, signer.verifying_key().to_bytes())
+    }
+
+    #[test]
+    fn initial_funding_only_admits_named_qualifications_with_exact_terms() {
+        use serde_json::json;
+
+        for schema in [S22_SELECTION_SCHEMA, S23_SELECTION_SCHEMA] {
+            let qualification = json!({
+                "schema": schema,
+                "initial_action_seconds": 1800,
+                "payer_action_seconds": 3600,
+            });
+            assert!(validate_selection_qualification(&qualification).is_ok());
+            for (field, value) in [
+                (
+                    "schema",
+                    json!("cec-wallet-gui-s23-warm-chain-recovery-selection-v2"),
+                ),
+                ("schema", json!(null)),
+                ("initial_action_seconds", json!(3600)),
+                ("initial_action_seconds", json!(1800.0)),
+                ("payer_action_seconds", json!(3599)),
+                ("payer_action_seconds", json!("3600")),
+            ] {
+                let mut changed = qualification.clone();
+                changed[field] = value;
+                assert!(matches!(
+                    validate_selection_qualification(&changed),
+                    Err(WalletError::RecoveryGuarded)
+                ));
+            }
+            let mut missing = qualification;
+            missing
+                .as_object_mut()
+                .unwrap()
+                .remove("payer_action_seconds");
+            assert!(validate_selection_qualification(&missing).is_err());
+        }
     }
 
     #[test]

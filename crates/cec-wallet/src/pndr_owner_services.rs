@@ -4414,7 +4414,7 @@ impl PndrOwnerServices {
         use cec_core::pndr_dpos_s06_binding as route;
         use cec_crypto::{pndr_contacts::ContactPublicKey, pndr_nd1::{Context, Purpose}};
         use crate::pndr_owner_runtime::s22_funding::{
-            BODY_FILE, SIGNATURE_FILE, CheckedInitialFunding,
+            BODY_FILE, SIGNATURE_FILE, CheckedInitialFunding, validate_selection_qualification,
         };
         let run = Path::new(route::GUI_S18_R1_ROOT);
         let expected_p = route::financial_owner_root(run, "p");
@@ -4439,13 +4439,7 @@ impl PndrOwnerServices {
         let selection = read(&run.join("selection.json"), 1024 * 1024)?;
         let selected: serde_json::Value = serde_json::from_slice(&selection)
             .map_err(|_| WalletError::Artifact)?;
-        let qualification = &selected["qualification"];
-        if qualification["schema"] != "cec-wallet-gui-s22-renewed-receiving-selection-v1"
-            || qualification["initial_action_seconds"] != 1800
-            || qualification["payer_action_seconds"] != 3600
-        {
-            return Err(WalletError::RecoveryGuarded);
-        }
+        validate_selection_qualification(&selected["qualification"])?;
         let installation = read(&run.join("public-retained/installation.json"), 65536)?;
         let installed: serde_json::Value = serde_json::from_slice(&installation)
             .map_err(|_| WalletError::Artifact)?;

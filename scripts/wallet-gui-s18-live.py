@@ -1238,7 +1238,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
                                publish_current=not fresh_s23 or not (ROOT / s23.WITHHOLD).exists())
 
         def peer_job(name, *arguments, custody="peer", output=ROOT, renewal_approval=None):
-            if fresh_s23 and name == s23.AUDIT_PHASE:
+            if fresh_s23 and name in (s23.AUDIT_PHASE, s23.PREFLIGHT_PHASE):
                 series = "s23"
             elif (fresh_s22 or fresh_s23) and name in s22.PEER_PHASES:
                 series = "s22"

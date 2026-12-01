@@ -115,6 +115,9 @@ pub(super) fn run(
         [flag, name] if flag == "--phase" && name == "gui-s22-stage-initial-funding" => {
             s22::stage_initial_funding(env, authorization);
         }
+        [flag, name] if flag == "--phase" && name == "gui-s23-preflight-initial-funding" => {
+            s22::preflight_s23_initial_funding(env, workers);
+        }
         [flag, name] if flag == "--phase" && name == "gui-s22-fund-installed" => {
             s22::fund_installed(env, workers, authorization);
         }

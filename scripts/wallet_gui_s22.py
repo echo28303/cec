@@ -526,7 +526,7 @@ class Journey(s20.Journey):
         need(package["valid_until"] == self.origin + PAYER_SECONDS > self.initial_until,
              "S22_AUTHENTICATED_LONGER_ORIGINAL_PEER_TERM")
 
-    def start_initial_funding(self, share_pin):
+    def stage_initial_funding(self, share_pin):
         staged = self.peer_job("stage-initial-funding")
         self.join_actor(staged, "stage-initial-funding", self.peer, self.tick_initial)
         self.check_writer(self.root / "custody/p/account")
@@ -562,6 +562,9 @@ class Journey(s20.Journey):
         signature = self.root / "s22-initial-funding-mandate.signature"
         self.owner.stable_publish(signature, self.owner.sign(self.key, body))
         self.owner.verify_signature(self.key, body, signature)
+
+    def start_initial_funding(self, share_pin):
+        self.stage_initial_funding(share_pin)
         return self.peer_job("fund-installed")
 
     def pay_renewed(self, term, funding, tick):
