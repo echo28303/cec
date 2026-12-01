@@ -5162,6 +5162,12 @@ impl PndrOwnerBackend {
                     }
                     Command::Reserve { command_id, quote } => {
                         let id = local(&command_id)?;
+                        #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+                        if self.services.has_s22_funding()
+                            && self.wallet.store.pndr_workflow_operation(&id)?.is_none()
+                        {
+                            return Err(WalletError::RecoveryGuarded);
+                        }
                         self.check_payment_lane(id)?;
                         self.check_reviewed_change_quote(&quote)?;
                         let (operation, _) = self.contact.confirm_payment(

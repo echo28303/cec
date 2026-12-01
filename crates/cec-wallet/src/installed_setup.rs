@@ -244,6 +244,54 @@ fn admission_message(
     message
 }
 
+/// Authenticate the installed q's original recipient directly from the same
+/// held admission used at Start. The peer opens no q custody or effect route.
+pub(crate) fn verify_managed_funding_recipient(
+    run: &Path,
+    selection: Id,
+    signer: Id,
+    destination: Id,
+    contact_root: Id,
+    required_until: u64,
+) -> Result<()> {
+    if run != Path::new(managed::GUI_S18_R1_ROOT) {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let setup_admission = setup::read(&run.join("w/q/setup-admission"), 160)?;
+    let [selected, owner, original, root, _]: [Id; 5] =
+        std::array::from_fn(|i| {
+            setup_admission.get(i * 32..(i + 1) * 32)
+                .and_then(|bytes| bytes.try_into().ok())
+                .unwrap_or([0; 32])
+        });
+    if setup_admission.len() != 160 || selected != selection || owner != destination
+        || root != contact_root || original == [0; 32]
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let admission = run.join("admission");
+    let history = setup::read(&admission.join("history-trust"), MAX_PUBLIC)?;
+    let runtime = setup::read(&admission.join("runtime.json"), MAX_PUBLIC)?;
+    let signature = setup::read(&admission.join("signature"), 64)?;
+    let signature = Signature::from_slice(&signature).map_err(|_| WalletError::Artifact)?;
+    VerifyingKey::from_bytes(&signer).map_err(|_| WalletError::Artifact)?
+        .verify_strict(
+            &admission_message(selected, owner, original, digest(&history), Some(digest(&runtime))),
+            &signature,
+        )
+        .map_err(|_| WalletError::Network)?;
+    let config: OwnerRuntimeConfig = serde_json::from_slice(&runtime)
+        .map_err(|_| WalletError::Artifact)?;
+    if config.owner_root != managed::financial_owner_root(run, "q")
+        || id(&config.own_contact_root_hex)? != contact_root
+        || config.services.required_until != required_until
+        || config.s22_initial_funding.is_some()
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+
 fn id(value: &str) -> Result<Id> {
     let bytes: Id = hex::decode(value)
         .map_err(|_| WalletError::Artifact)?
@@ -1054,6 +1102,7 @@ impl InstalledSetup {
             || config.restored_indexed_directory.is_some()
             || config.receive_only
             || config.receive_only_external_abort_trade_hex.is_some()
+            || config.s22_initial_funding.is_some()
             || config.escrow_worker.is_some()
             || config.swap_external.is_some()
             || config.swap_claim_continuation.is_some()

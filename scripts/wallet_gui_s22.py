@@ -455,7 +455,8 @@ class Journey(s20.Journey):
              and bytes(mandate["installation"]).hex() == self.owner.digest(self.installation)
              and bytes(mandate["p_owner"]).hex() == owners[0]["owner_key_hex"]
              and bytes(mandate["q_destination"]).hex() == owners[1]["owner_key_hex"] == self.setup[32:64].hex()
-             and bytes(mandate["p_original"]).hex() == self.owner.digest(self.root / "p/original")
+             and bytes(mandate["p_original"]).hex()
+                 == self.owner.digest(self.root / "p/original") == self.owner.digest(self.root / "w/p/original")
              and bytes(mandate["q_root"]).hex() == self.setup[96:128].hex()
              and bytes(mandate["q_package"]).hex() == share_pin
              and [bytes(part).hex() for part in mandate["context"]] == [permit[name] for name in
@@ -596,6 +597,10 @@ class Journey(s20.Journey):
         desktop = self.verify_handshake(request)
         self.check_writer(self.root / "custody/p/account")
         self.check_original_provider(cutoff)
+        joined_head = self.history.last
+        while self.history.last <= joined_head:
+            tick()
+            time.sleep(s20.SOCKET_WAIT)
         cut = self.cut(tick)
         signed_height = cut["signed_through"]
         signed_hash = self.history.checkpoint_hash(signed_height)
@@ -649,10 +654,11 @@ class Journey(s20.Journey):
         self.close_and_verify(cutoff, funding, observed, tick)
 
 
-def run_journey(owner, selected, expected, *args):
-    installation = args[8]
+def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
+                provider, peer, peer_job, installation, key, setup, tick):
     term = initial_installation(owner, selected, installation)
     try:
-        return Journey(owner, selected, expected, *args, installation_term=term).run()
+        return Journey(owner, selected, expected, ctl, lab, runner, history, handover, provider,
+                       peer, peer_job, installation, key, setup, tick, installation_term=term).run()
     except s20.StopRequested:
         return

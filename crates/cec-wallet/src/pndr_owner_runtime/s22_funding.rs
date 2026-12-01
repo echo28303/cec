@@ -1,6 +1,11 @@
 //! Signed, single-original service horizon for the isolated installed-wallet fixture.
 use crate::{
-    Id, Result, WalletError, pndr_api::Quote, wallet_store::pndr_send_store::SendRequestData,
+    Id, Result, WalletError,
+    pndr_api::Quote,
+    wallet_store::{
+        pndr_send_store::SendRequestData,
+        pndr_workflow_store::{WorkflowIntent, WorkflowOperation},
+    },
 };
 use cec_crypto::pndr_contacts::RequestContext;
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -171,12 +176,25 @@ impl CheckedInitialFunding {
         Ok(())
     }
 
-    pub(crate) fn effective_until(&self, request: &SendRequestData, now: u64) -> Result<u64> {
+    pub(crate) fn effective_until(
+        &self,
+        request: &SendRequestData,
+        operation: &WorkflowOperation,
+        now: u64,
+    ) -> Result<u64> {
         let terms = &self.0;
         let [leg] = request.legs.as_slice() else {
             return Err(WalletError::RecoveryGuarded);
         };
-        if request.local_command != terms.original
+        let WorkflowIntent::Payment(quote) = &operation.intent else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        // The encrypted workflow reverse map joins the actual native command
+        // with its public original. The low-level request has a separate
+        // random, durable local command used by the proof path.
+        if operation.command != terms.original
+            || operation.native_command != request.command
+            || quote.request_id.is_some()
             || request.reserve_only
             || request.supply.is_some()
             || request.contribution.is_some()
@@ -346,7 +364,7 @@ mod tests {
         SendRequestData {
             admission: None,
             command: [25; 32],
-            local_command: terms.original,
+            local_command: [26; 16],
             legs: vec![SendLegData {
                 asset: cec_nam::note::NATIVE,
                 amount: terms.principal,
@@ -391,9 +409,31 @@ mod tests {
         let command = hex::encode(terms.original);
         let approved = quote(&terms);
         assert!(checked.check_confirm(&command, &approved, 1100).is_ok());
+        let operation = WorkflowOperation {
+            request_association: None,
+            command: terms.original,
+            intent: WorkflowIntent::Payment(approved.clone()),
+            native_command: [25; 32],
+        };
         assert_eq!(
-            checked.effective_until(&request(&terms), 2799).unwrap(),
+            checked
+                .effective_until(&request(&terms), &operation, 2799)
+                .unwrap(),
             2800
+        );
+        let mut crossed = operation.clone();
+        crossed.command[0] ^= 1;
+        assert!(
+            checked
+                .effective_until(&request(&terms), &crossed, 1100)
+                .is_err()
+        );
+        let mut reserved = operation.clone();
+        reserved.intent = WorkflowIntent::ReservedPayment(approved.clone());
+        assert!(
+            checked
+                .effective_until(&request(&terms), &reserved, 1100)
+                .is_err()
         );
         assert!(
             checked
@@ -401,7 +441,11 @@ mod tests {
                 .is_err()
         );
         assert!(checked.check_confirm(&command, &approved, 1600).is_err());
-        assert!(checked.effective_until(&request(&terms), 2800).is_err());
+        assert!(
+            checked
+                .effective_until(&request(&terms), &operation, 2800)
+                .is_err()
+        );
         for change in [
             |row: &mut Quote| row.legs[0].payment.amount += 1,
             |row: &mut Quote| row.fee += 1,
@@ -418,7 +462,7 @@ mod tests {
             assert!(checked.check_confirm(&command, &changed, 1100).is_err());
         }
         for change in [
-            |row: &mut SendRequestData| row.local_command[0] ^= 1,
+            |row: &mut SendRequestData| row.command[0] ^= 1,
             |row: &mut SendRequestData| row.reserve_only = true,
             |row: &mut SendRequestData| row.fee += 1,
             |row: &mut SendRequestData| row.legs[0].amount += 1,
@@ -430,7 +474,7 @@ mod tests {
         ] {
             let mut changed = request(&terms);
             change(&mut changed);
-            assert!(checked.effective_until(&changed, 1100).is_err());
+            assert!(checked.effective_until(&changed, &operation, 1100).is_err());
         }
     }
 }

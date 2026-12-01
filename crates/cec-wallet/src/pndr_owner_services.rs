@@ -4473,6 +4473,14 @@ impl PndrOwnerServices {
         {
             return Err(WalletError::RecoveryGuarded);
         }
+        crate::installed_setup::verify_managed_funding_recipient(
+            run,
+            terms.installation,
+            binding.owners[1].owner_key,
+            terms.q_destination,
+            terms.q_root,
+            terms.required_until,
+        )?;
         let provider = self.selected_original_service_authority()?.1
             .ok_or(WalletError::RecoveryGuarded)?;
         let now = self.trusted_now()?;
@@ -4534,12 +4542,21 @@ impl PndrOwnerServices {
         Ok(())
     }
 
-    fn effective_service_until(&self, request: &SendRequestData) -> Result<u64> {
+    fn effective_service_until(
+        &self,
+        wallet: Option<&mut WalletV2>,
+        request: &SendRequestData,
+    ) -> Result<u64> {
         #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
         if let Some(mandate) = &self.s22_initial_funding {
-            return mandate.effective_until(request, self.trusted_now()?);
+            let operation = wallet
+                .ok_or(WalletError::RecoveryGuarded)?
+                .store
+                .pndr_workflow_native_operation(request.command)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            return mandate.effective_until(request, &operation, self.trusted_now()?);
         }
-        let _ = request;
+        let _ = (wallet, request);
         Ok(self.config.required_until)
     }
 
@@ -5491,14 +5508,14 @@ impl PndrOwnerServices {
     }
     fn preflight_route(
         &self,
-        wallet: Option<&mut WalletV2>,
+        mut wallet: Option<&mut WalletV2>,
         request: &SendRequestData,
         remaining_native_publications: usize,
         admission: &WorkflowAdmission,
         route: Id,
     ) -> Result<WorkflowCapacityPreflight> {
         let command = request.command;
-        let required_until = self.effective_service_until(request)?;
+        let required_until = self.effective_service_until(wallet.as_deref_mut(), request)?;
         let stage = admission.stage();
         let completion = admission.binding();
         let current_local = self.current_local_capacity()?;
@@ -6726,7 +6743,7 @@ impl PndrOwnerServices {
         let required_until = if self.has_s22_funding() {
             let request = wallet.store.pndr_send_request(&command)?
                 .ok_or(WalletError::UnknownOperation)?;
-            self.effective_service_until(&request)?
+            self.effective_service_until(Some(wallet), &request)?
         } else {
             required_until
         };
