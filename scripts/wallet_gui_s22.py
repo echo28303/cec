@@ -10,11 +10,13 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 import time
 
 from cec_artifacts import Store, need, read_json, write_json
 import wallet_gui_s20 as s20
 import wallet_gui_s21 as s21
+import wallet_gui_s22_reconcile as reconcile_path
 
 
 SELECTION = "cec-wallet-gui-s22-renewed-receiving-selection-v1"
@@ -36,6 +38,7 @@ ORIGINAL_SHARE = "receiving-share.bin"
 RENEWED_SHARE = "renewed-receiving-share.bin"
 RENEWED_COPY = "renewed-receiving-copied.json"
 FUNDING_TAG = b"CEC-GUI-S22-INITIAL-FUNDING\x01"
+RECONCILIATION = reconcile_path.NAME
 
 
 def is_selected(selected):
@@ -240,16 +243,34 @@ def scope(owner, root):
     maps = read_json(root / "backing.json")
     selection = main / "selection.json"
     selected = read_json(selection)
+    reconciliation = main / RECONCILIATION
+    original = not reconciliation.exists()
     need(Path(maps["main"]) == main and Path(maps["memory"]) == memory
          and all(path.is_dir() and path.stat().st_uid == os.getuid() and not path.stat().st_mode & 0o077
                  for path in (root, main, memory))
          and is_selected(selected) and Path(selected["qualification"]["backing"]) == root
-         and selected["script_sha256"] == owner.digest(Path(owner.__file__))
-         and selected["qualification"]["controller_sha256"] == owner.digest(Path(__file__))
          and maps["selection_sha256"] == owner.digest(selection), "S22_EXACT_OWNED_BACKING")
-    receipt = read_json(root / "namespace.json")
+    if original:
+        need(selected["script_sha256"] == owner.digest(Path(owner.__file__))
+             and selected["qualification"]["controller_sha256"] == owner.digest(Path(__file__)),
+             "S22_EXACT_ORIGINAL_CONTROLLER")
+    else:
+        amended = read_json(reconciliation / "selection.json")
+        need(reconcile_path.exact_controller(owner, amended, maps["selection_sha256"]),
+             "S22_EXACT_RECONCILIATION_CONTROLLER")
+    receipt = read_json(namespace_path(root))
     need(owner.s13_setup.proc_identity(receipt["pid"]) == receipt, "S22_CURRENT_NAMESPACE")
     return main, memory, maps["selection_sha256"], selected["qualification"]
+
+
+def namespace_path(root):
+    amended = root / "main" / RECONCILIATION
+    return (amended if amended.exists() else root) / "namespace.json"
+
+
+def exchange_path(main):
+    amended = main / RECONCILIATION
+    return (amended if amended.exists() else main) / "exchange"
 
 
 def joined_wallet(owner, args, path, digest, phase, app):
@@ -261,7 +282,19 @@ def joined_wallet(owner, args, path, digest, phase, app):
     effects = writer["effect_totals"]
     main = args.backing / "main"
     installation = owner.digest(main / "public-retained/installation.json")
-    namespace = owner.digest(args.backing / "namespace.json")
+    namespace = owner.digest(namespace_path(args.backing))
+    if phase == "initial" and (main / RECONCILIATION).exists():
+        receipt = read_json(main / RECONCILIATION / "initial-reconciled.json")
+        initial = receipt["initial"]
+        need(path == args.backing / "desktop-initial/journey.json"
+             and receipt["result"] == "PASS" and initial["app_sha256"] == app
+             and digest == initial["journey_sha256"] == owner.digest(path)
+             and initial["cleanup_sha256"] == owner.digest(cleanup)
+             and initial["owner_join_sha256"] == owner.digest(joined),
+             "S22_ONLY_EXACT_PREVIOUSLY_RECONCILED_INITIAL_PHASE")
+        return {key: initial[key] for key in
+                ("journey_sha256", "cleanup_sha256", "owner_join_sha256", "namespace_sha256")} | {
+                    "installation_sha256": initial["selection_sha256"]}
     need(s20.record_digest(owner, path) == digest == writer["journey_sha256"]
          and data["lane"] == f"s22-{phase}" and data["result"] == "PASS"
          and data["bindings"]["selection_sha256"] == installation
@@ -338,7 +371,7 @@ def renew(owner, args):
 def finish(owner, args):
     main, _, request = wallet_request(owner, args, "cold")
     prior = read_json(main / "renewed-before-cold.json")
-    need(s20.record_digest(owner, main / "exchange" / FINAL) == prior["observation_sha256"],
+    need(s20.record_digest(owner, exchange_path(main) / FINAL) == prior["observation_sha256"],
          "S22_EXACT_SIGNED_COLD_RECEIPT")
     write_json(main / s20.RENEWAL / "cold-audit-request.json", request)
 
@@ -370,19 +403,20 @@ def plans(owner, args):
                 need(all(request[key] == value for key, value in pins.items()), "S22_EXACT_EXPIRED_REFUSAL")
             else:
                 registered = main / "renewed-before-cold.json"
-                observed = main / "exchange" / FINAL
+                observed = exchange_path(main) / FINAL
                 journey = read_json(args.prior)
                 need(journey["checks"]["checked_renewed_receiving"]["public_share_sha256"]
                      == read_json(observed)["recipient_package_sha256"], "S22_SAME_SETTLED_COPIED_PACKAGE")
                 write_json(registered, {"desktop": handoff, "observation_sha256": s20.record_digest(owner, observed)})
     original = argparse.Namespace(backing=args.backing, lane="create" if phase == "initial" else "cold",
                                   warm=None if args.prior is None else args.prior.parent, retained=None)
-    owner.plans(original, output=args.backing / f"launch-s22-{phase}.json")
+    owner.plans(original, output=args.backing / f"launch-s22-{phase}.json",
+                namespace_receipt=namespace_path(args.backing))
 
 
 def exchange(owner, args):
     main, _, _, _ = scope(owner, args.backing)
-    inbox = main / "exchange"
+    inbox = exchange_path(main)
     evidence = args.evidence
     need(evidence.resolve(strict=True) == evidence and evidence.is_dir() and evidence.parent == args.backing,
          "S22_EXISTING_OWNED_DESKTOP_EXCHANGE")
@@ -412,8 +446,22 @@ def exchange(owner, args):
         time.sleep(s20.SOCKET_WAIT)
 
 
+def stop(owner, args):
+    main, _, _, _ = scope(owner, args.backing)
+    owner.publish(exchange_path(main) / "stop", b"join\n")
+
+
+def reconcile(owner, args):
+    return reconcile_path.launch(owner, sys.modules[__name__], args.backing)
+
+
+def reconcile_inside(owner, selected, expected, retained, record):
+    return reconcile_path.inside(owner, sys.modules[__name__], selected, expected, retained, record)
+
+
 COMMANDS = {"seal-s22": seal, "protect-s22": protect, "fund-s22": fund, "join-s22": join_initial,
-            "renew-s22": renew, "finish-s22": finish, "plans-s22": plans, "exchange-s22": exchange}
+            "renew-s22": renew, "finish-s22": finish, "plans-s22": plans, "exchange-s22": exchange,
+            "reconcile-s22": reconcile, "stop-s22": stop}
 
 
 def add_commands(commands):

@@ -1,0 +1,305 @@
+"""Continue the exact stopped S22 Run01 after its terminal witness assertion."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import time
+
+from cec_artifacts import need, read_json, write_json
+import wallet_gui_s20 as s20
+
+
+NAME = "s22-run01-reconcile-01"
+SCHEMA = "cec-wallet-gui-s22-stopped-reconciliation-v1"
+ASSERTION = "AssertionError: the native Copy contains the canonical signed original identified by the ordinary Receive owner"
+SCRIPT_PATHS = {
+    "scripts/wallet-gui-s18-live.py",
+    "scripts/wallet_gui_s22.py",
+    "scripts/wallet_gui_s22_reconcile.py",
+}
+GUI_PATHS = {"scripts/s22-desktop.py", "scripts/s22-visible.py"}
+
+
+def exact_controller(owner, continuation, expected):
+    return (continuation["schema"] == SCHEMA
+            and continuation["original_selection_sha256"] == expected
+            and continuation["controller_sha256"] == {
+                name: owner.digest(owner.SOURCE / name) for name in SCRIPT_PATHS})
+
+
+def changed_paths(root, start):
+    cmd = ["git", "-C", root]
+    subprocess.run([*cmd, "merge-base", "--is-ancestor", start, "HEAD"], check=True)
+    need(not subprocess.check_output([*cmd, "status", "--porcelain"]), "S22_RECONCILE_CLEAN_SOURCE")
+    return set(subprocess.check_output([*cmd, "diff", "--name-only", start, "HEAD"], text=True).splitlines())
+
+
+def ordinary_receipt(owner, selected, root, main, memory, funding):
+    desktop = root / "desktop-initial"
+    journey_path = desktop / "journey.json"
+    cleanup_path = desktop / "cleanup.json"
+    join_path = desktop / "native-owner-join.json"
+    log_path = desktop / "desktop.log"
+    journey, cleanup, join = (read_json(path) for path in (journey_path, cleanup_path, join_path))
+    witnessed = journey["checks"]
+    app = selected["qualification"]["ordinary_app"]
+    app_sha = app["executable"]["sha256_hex"]
+    install = main / "public-retained/installation.json"
+    installation_sha = owner.digest(install)
+    namespace_sha = owner.digest(root / "namespace.json")
+    log = owner.owner_file(log_path, 2**20).decode(errors="strict")
+    term = journey["bindings"]["initial_term"]
+    runtime = memory / "admission/runtime.json"
+    runtime_sha = owner.digest(runtime)
+    observed = read_json(main / "peer-incoming-stopped-observation.json")
+    audit = main / "s20-initial-audit.json"
+    audit_sha = owner.digest(audit)
+    need(journey["result"] == join["result"] == "FAIL"
+         and journey["lane"] == "s22-initial"
+         and journey["executable_sha256"] == app_sha
+         and journey["bindings"]["selection_sha256"] == installation_sha
+         and journey["bindings"]["namespace_sha256"] == namespace_sha
+         and "original_receiving_policy" not in witnessed
+         and ASSERTION in log and log.count("Traceback (most recent call last):") == 1
+         and witnessed["incoming"]["row"]["transaction_id"] == funding["candidate"] == observed["candidate"]
+         and witnessed["funding_handoff"]["audit_sha256"] == audit_sha
+         and witnessed["checked_receiving"]["public_share_sha256"] == observed["recipient_package_sha256"]
+         and join["journey_sha256"] == owner.digest(journey_path)
+         and not cleanup["forced"] and cleanup["relay_socket_removed"]
+         and join["writer"]["actor_socket_absent"] and join["writer"]["writer_lock_released"]
+         and join["native_stops"] == 1
+         and join["effect_totals"] == {"dispatch_attempts": 0, "dispatch_writes": 0,
+                                      "proof_jobs_started": 0, "discovery_imported_payments": 1}
+         and term["installer_sha256"] == installation_sha
+         and term["authorized_seconds"] == term["observed_seconds"] == 1800
+         and witnessed["initial_admission_sha256"]["runtime.json"] == runtime_sha
+         and read_json(runtime)["services"]["required_until"] == term["valid_until"],
+         "S22_EXACT_TERMINAL_WITNESS_FAILURE_AND_ALREADY_IMPORTED_ORIGINAL")
+    gui = owner.SOURCE.parent / "cec-tauri"
+    witness = gui / "scripts/s22-visible.py"
+    sys.path.insert(0, str(witness.parent))
+    try:
+        spec = importlib.util.spec_from_file_location("s22_reconciliation_witness", witness)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        policy = module.read_original_policy(memory / "desktop/source/account/receive-bundle",
+                                             desktop / "receiving-share.bin", witnessed["checked_receiving"])
+    finally:
+        sys.path.pop(0)
+    need(owner.digest(main / "exchange/receiving-share.bin") == policy["public_share_sha256"]
+         == observed["recipient_package_sha256"], "S22_SAME_EXACT_ORIGINAL_PAYER_CLIPBOARD")
+    return {"schema": "cec-wallet-gui-s22-initial-reconciled-v1", "result": "PASS",
+            "initial": {"journey_sha256": owner.digest(journey_path), "cleanup_sha256": owner.digest(cleanup_path),
+                        "owner_join_sha256": owner.digest(join_path), "desktop_log_sha256": owner.digest(log_path),
+                        "witness_sha256": owner.digest(witness), "namespace_sha256": namespace_sha,
+                        "selection_sha256": installation_sha, "app_sha256": app_sha},
+            "initial_policy": policy,
+            "initial_signed_term": {**term, "signed_runtime_sha256": runtime_sha,
+                                    "service_required_until": term["valid_until"]},
+            "signed_funding": {"audit_sha256": audit_sha, "candidate": funding["candidate"],
+                               "height": funding["height"], "successor_height": funding["signed_successor"],
+                               "recipient_package_sha256": policy["public_share_sha256"]}}
+
+
+def launch(owner, s22, root):
+    s22.check_backing(owner, root)
+    need(root.name == "gui-s22-r1-01", "S22_EXACT_RECONCILIATION_RUN")
+    main = root / "main"
+    memory = Path("/dev/shm") / f"cec-{root.name}"
+    record = main / NAME
+    original = main / "selection.json"
+    mappings = read_json(root / "backing.json")
+    selected = read_json(original)
+    expected = mappings["selection_sha256"]
+    need(s22.is_selected(selected) and Path(selected["qualification"]["backing"]) == root
+         and expected == owner.digest(original)
+         and mappings["main"] == str(main) and mappings["memory"] == str(memory)
+         and not os.path.lexists(record) and not os.path.lexists(main / "initial-joined.json")
+         and not os.path.lexists(memory / "admission/managed-successor-01.json"),
+         "S22_SINGLE_STOPPED_RECONCILIATION_OF_SETTLED_INITIAL_RUN")
+    owner.retired_namespace(root / "namespace.json")
+    app = selected["qualification"]["ordinary_app"]
+    s22.immutable_role(owner, app["executable"])
+    s22.immutable_role(owner, selected["executable"])
+    binding_path = Path(app["binding_path"])
+    need(s20.record_digest(owner, binding_path) == app["binding_sha256"], "S22_SAME_ORDINARY_BINDING")
+    binding = read_json(binding_path)["source"]
+    need(changed_paths(owner.SOURCE, binding["cec"]["commit"]) == SCRIPT_PATHS
+         and changed_paths(owner.SOURCE.parent / "cec-tauri", binding["gui"]["commit"]) == GUI_PATHS,
+         "S22_COMPATIBLE_CONTROLLER_AND_WITNESS_ONLY_AMENDMENT")
+    closed = read_json(main / "joined.json")
+    stopped = main / "native-stop.log"
+    stop = read_json(stopped)
+    installation = main / "public-retained/installation.json"
+    origin, end = s22.initial_installation(owner, selected, installation)
+    stopped_at = int(stopped.stat().st_mtime)
+    counters = read_json(main / "monetary-counters-after.json")
+    need(closed["provider_exit"] == 0 and closed["sockets_remaining"] == []
+         and closed["native_stop_sha256"] == owner.digest(stopped)
+         and stop["status"] == "STOPPED" and stop["history_preserved"]
+         and (main / "exchange/stop").is_file() and origin <= stopped_at < end
+         and counters == owner.s07.expected_counters(1),
+         "S22_ORIGINAL_JOIN_AND_ONE_ADMISSION_BEFORE_REAL_EXPIRY")
+    funding = read_json(main / "peer-incoming-settlement.json")
+    audit = ordinary_receipt(owner, selected, root, main, memory, funding)
+    record.mkdir(mode=0o700)
+    (record / "exchange").mkdir(mode=0o700)
+    owner.publish(record / "exchange/receiving-share.bin", owner.owner_file(main / "exchange/receiving-share.bin", 32768))
+    write_json(record / "initial-reconciled.json", audit)
+    con = {"schema": SCHEMA, "original_selection_sha256": expected,
+           "controller_sha256": {name: owner.digest(owner.SOURCE / name) for name in SCRIPT_PATHS},
+           "initial_reconciled_sha256": owner.digest(record / "initial-reconciled.json"),
+           "original_stop_sha256": owner.digest(stopped), "original_join_sha256": owner.digest(main / "joined.json"),
+           "original_counter_sha256": owner.digest(main / "monetary-counters-after.json"),
+           "original_stopped_at": stopped_at,
+           "native_run_id": stop["run_id"], "native_process_registry_sha256": owner.digest(main / "native/processes.json"),
+           "original_admission": owner.admission_snapshot(main, memory),
+           "original_provider": owner.provider_snapshot(main, memory)}
+    write_json(record / "selection.json", con)
+    print(f"S22 retained reconciliation {owner.digest(record / 'selection.json')}", flush=True)
+    return owner.launch_namespace(root, main, memory, selected, expected, record=record)
+
+
+def inside(owner, s22, selected, expected, retained, record):
+    con_path = record / "selection.json"
+    con = read_json(con_path)
+    root = owner.ROOT
+    need(retained == owner.digest(con_path) and exact_controller(owner, con, expected)
+         and con["original_stop_sha256"] == owner.digest(root / "native-stop.log")
+         and con["original_join_sha256"] == owner.digest(root / "joined.json")
+         and con["native_process_registry_sha256"] == owner.digest(owner.NATIVE / "processes.json")
+         and con["original_admission"] == owner.admission_snapshot(root, root)
+         and con["original_provider"] == owner.provider_snapshot(root, root),
+         "S22_EXACT_RETAINED_RECONCILIATION")
+    q = read_json(record / "initial-reconciled.json")
+    need(con["initial_reconciled_sha256"] == owner.digest(record / "initial-reconciled.json"),
+         "S22_AUTHENTICATED_CORRECTION_RECEIPT")
+    installation = root / "public-retained/installation.json"
+    origin, cutoff = s22.initial_installation(owner, selected, installation)
+    setup = owner.owner_file(root / "w/q/setup-admission", 160)
+    key = root / "issuer/key.pem"
+    need(setup[:32].hex() == owner.digest(installation)
+         and owner.public_key(key).hex() == read_json(installation)["admission_public_key"],
+         "S22_ORIGINAL_SETUP_AND_ISSUER")
+    horizon = read_json(root / "s20-provider-horizon.json")
+    ceiling = horizon["minimum_provider_ceiling"]
+    ctl = owner.s07.load_controller()
+    ctl.ROOT, ctl.NATIVE, ctl.HISTORY, ctl.RECORD, ctl.PRIOR_REPLAY = root, owner.NATIVE, owner.HISTORY, record, None
+    ctl.FUNDED_SECONDS = owner.WINDOW
+    runner = owner.NATIVE / "bin/cec-lab-driver.py"
+    lab = ctl.load("gui_s22_reconciliation_frozen_lab", runner)
+    native = lab.Run(owner.NATIVE)
+    history = ctl.History(lab, native)
+    plan = read_json(root / "installed-plan.json")
+    need(native.manifest["run_id"] == con["native_run_id"]
+         and native.manifest["resources"]["checkpoint_interval_ms"] == ctl.BLOCK_INTERVAL_MS
+         and history.manifest["schema_version"] == owner.AUTHORIZATION
+         and history.manifest["pndr_binding"] == plan["dpos_s06_binding"]
+         and history.manifest["local_profile_hex"] == ctl.LOCAL_PROFILE
+         and all(not native.check_process(process) for process in native.processes()),
+         "S22_SAME_STOPPED_AUTHENTICATED_SIGNER_RUN")
+    handover = ctl.FinancialAuthority(lab, native, history.manifest)
+    peer = Path(selected["executable"]["path"])
+    driver = Path(selected["workers"]["coordinator"]["path"])
+    provider = None
+    def storage_tick():
+        if (root / "exchange/stop").exists():
+            raise s20.StopRequested
+        owner.clock_update(origin, ceiling)
+    def peer_job(name, *arguments, custody="peer", output=record, renewal_approval=None):
+        series = "s22" if name in s22.PEER_PHASES else "s18"
+        return owner.isolated_child([peer, root / "selection.json", "--phase", f"gui-{series}-{name}", *arguments],
+                                    f"peer-{name}", custody=custody, record=output, renewal_approval=renewal_approval)
+    try:
+        provider = owner.isolated_child([driver, "--local-current", root / "provider-setup-plan"], "provider", record=record)
+        signals = [root / role / "c.sock" for role in owner.ROLES] + [root / "q" / name for name in owner.SOCKETS[1:]]
+        while not all(path.exists() for path in signals):
+            need(provider.poll() is None, "S22_RETAINED_PROVIDER_RESTART")
+            storage_tick()
+            time.sleep(s20.SOCKET_WAIT)
+        owner.project_provider()
+        need(con["original_provider"] == owner.provider_snapshot(root, root),
+             "S22_NO_PROVIDER_REENROLLMENT_OR_CONFIG_REPLACEMENT")
+        journey = s22.Journey(owner, selected, expected, ctl, lab, runner, history, handover, provider, peer,
+                              peer_job, installation, key, setup, storage_tick, installation_term=(origin, cutoff))
+        journey.storage_ceiling = ceiling
+        journey.check_writer(root / "custody/p/account")
+        journey.check_writer(root / "desktop/source/account")
+        signed_height = history.last
+        signed_hash = history.checkpoint_hash(signed_height)
+        funding = read_json(root / "peer-incoming-settlement.json")
+        stopped = read_json(root / "peer-incoming-stopped-observation.json")
+        funded = read_json(root / "funded-initial.json")
+        ctl.RECORD = root
+        try:
+            audit_path, audit = journey.replay(signed_height - 1, "s22-reconciled-stopped-replay")
+        finally:
+            ctl.RECORD = record
+        [effect] = audit["monetary_records"]
+        need(audit["operation_count"] == 1 and effect["transaction"] == funding["candidate"] == stopped["candidate"]
+             and effect["height"] == funding["height"] and effect["fee"] == funding["fee"]
+             and effect["outputs"] == [funding["recipient_commitment"], funding["change_commitment"]]
+             and history.checkpoint_hash(funding["signed_successor"]) == funding["signed_successor_hash"],
+             "S22_INDEPENDENT_REPLAY_OF_THE_ONE_EXACT_RETAINED_FUNDING")
+        final_handover = read_json(root / "results/handover-10.json")
+        # Run01 retained this authenticated handover before shutting down.
+        need(signed_height == 51 and final_handover.get("current_ready") is True
+             and final_handover.get("pinned_release_success") is True,
+             "S22_EXACT_STOPPED_RUN01_SIGNER_BUDGET")
+        counter_path = root / "monetary-counters-after.json"
+        prior_count = read_json(counter_path)
+        need(con["original_counter_sha256"] == owner.digest(counter_path)
+             and prior_count == owner.s07.expected_counters(1), "S22_SAME_ORIGINAL_ADMISSION_CENSUS")
+        desktop = {key: q["initial"][key] for key in ("journey_sha256", "cleanup_sha256", "owner_join_sha256")}
+        sidecars = {name: s20.record_digest(owner, root / "admission" / name, 131072)
+                    for name in ("receiver-discovery-initial-v1.json", "receiver-endpoint-evidence-initial-v1")}
+        joined = {"schema": "cec-wallet-gui-s22-reconciled-stopped-cutoff-v1", "desktop": desktop,
+                  "amendment_sha256": retained, "installed_receipt_sha256": con["initial_reconciled_sha256"],
+                  "independent_stopped_replay_sha256": owner.digest(audit_path), "installation_sha256": owner.digest(installation),
+                  "observed_at": con["original_stopped_at"], "original_valid_until": cutoff, "initial_action_seconds": 1800,
+                  "original_admission": con["original_admission"], "same_provider_inputs": con["original_provider"],
+                  "original_receiver_sidecars": sidecars, "signed_through": signed_height, "signed_hash": signed_hash,
+                  "native_run_id": con["native_run_id"], "native_stop_sha256": con["original_stop_sha256"],
+                  "native_process_registry_sha256": con["native_process_registry_sha256"],
+                  "completed_handovers": 10, "remaining_handovers": 40, "monetary_counters": prior_count}
+        write_json(root / "initial-joined.json", joined)
+        while int(time.time()) < cutoff:
+            journey.tick_storage_only()
+            time.sleep(min(1, max(0, cutoff - time.time())))
+        journey.tick_storage_only()
+        now = int(time.time())
+        need(int.from_bytes(owner.owner_file(root / "clock", 8), "big") >= cutoff and cutoff <= now < ceiling,
+             "S22_REAL_RECONCILED_SIGNED_EXPIRY")
+        write_json(root / "initial-expired.json", {"schema": "cec-wallet-gui-s22-real-retained-expiry-v1",
+            "initial_join_sha256": owner.digest(root / "initial-joined.json"), "observed_at": now,
+            "original_valid_until": cutoff, "provider_ceiling": ceiling,
+            "waited_since_join_seconds": now - con["original_stopped_at"],
+            "signed_through": signed_height, "signed_hash": signed_hash, "initial_action_seconds": 1800})
+        term, _ = journey.start_renewal(horizon, joined, stopped, funding, effect, funded)
+        tick = journey.renewed_tick(term)
+        observed = journey.pay_renewed(term, funded, tick)
+        journey.close_and_verify(joined, funded, observed, tick)
+    except s20.StopRequested:
+        return
+    finally:
+        exit_code = None if provider is None else owner.s13_setup.shut_down(provider, driver)
+        for name in owner.SOCKETS:
+            alias = root / "public-view/q" / name
+            if os.path.lexists(alias):
+                owner.private_inode(alias, stat.S_ISSOCK)
+                alias.unlink()
+        try:
+            handover.stop()
+        finally:
+            ctl.RECORD = record
+            ctl.invoke(lab, [sys.executable, "-B", runner, "stop", "--run", owner.NATIVE], "native-stop", 90)
+        sockets = [str(path.relative_to(root)) for role in owner.ROLES
+                   for path in (root / role).rglob("*") if path.is_socket()]
+        write_json(record / "joined.json", {"provider_exit": exit_code, "sockets_remaining": sockets,
+                                             "native_stop_sha256": owner.digest(record / "native-stop.log")})
+        need(exit_code in (None, 0) and not sockets, "S22_RECONCILED_PROVIDER_AND_SOCKET_CLEANUP")
