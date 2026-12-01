@@ -133,6 +133,16 @@ that staged original. Retain its signed inclusion and successor. Use a fresh cur
 after normal close and a deliberate Start. Keep the wallet backup, provider,
 archive, writer and stopped-accounting protections in force.
 
+An earlier Discover acknowledgment can retire while its imported note remains
+owned. Preserve the observed acknowledgment count and verify the exact input,
+receipt, and stopped inventory independently. If the original warm witness
+passed and its owner and controller already joined, `resume-s23-cold` can
+reattach the same stopped signer history and provider under the original
+unexpired term. It admits only the cold readback and stopped accounting for
+the retained original. Use the same attempt number with
+`plans-s23-cold-continued` and `finish-s23 --continued`. Keep each attempt's
+plan, desktop evidence and process registry alongside the earlier records.
+
 ## Direct release readiness
 
 The installed payment release reads financial readiness from the admitted

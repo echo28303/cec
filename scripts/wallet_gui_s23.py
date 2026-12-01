@@ -226,9 +226,13 @@ def validate_desktop_join(owner, evidence, joined, lane, *, app_sha256, installa
         need((actual["boot_id"], actual["start_ticks"]) != (previous["boot"], previous["start_ticks"]),
              "S23_EXACT_DESKTOP_PROCESS_JOINED")
     totals = writer["effect_totals"]
+    # An epoch transition can retire a Discover acknowledgment while its
+    # committed import remains owned. The stopped auditor counts inventory.
+    acknowledgments = (0, 1) if lane == "warm" else (0,)
     need(joined["funded_sha256"] == journey["checks"]["funded_original"]["funded_sha256"]
          and writer["journey_sha256"] == joined["journey_sha256"] and totals == joined["effect_totals"]
-         and totals["discovery_imported_payments"] == int(lane == "warm")
+         and totals["discovery_imported_payments"] in acknowledgments
+         and journey["checks"]["incoming"]["row"]["transaction_id"] == journey["checks"]["funded_original"]["candidate"]
          and all(totals[key] == 0 for key in ("dispatch_attempts", "dispatch_writes", "proof_jobs_started")),
          "S23_EXACT_SAME_ORIGINAL_AND_DESKTOP_EFFECTS")
 
@@ -237,7 +241,8 @@ def verify_host_join(owner, root, main, memory, evidence, lane, *, continued=Non
     markers = {"warm": "s23-warm-joined.json", "cold": "s23-cold-closed.json"}
     marker = (continued or main) / "exchange" / markers[lane]
     joined = read_json(marker)
-    need(evidence.resolve(strict=True) == evidence == root / f"desktop-{lane}"
+    directory = root / (f"desktop-cold-{continued.name}" if continued else f"desktop-{lane}")
+    need(evidence.resolve(strict=True) == evidence == directory
          and joined["evidence_dir"] == str(evidence), "S23_EXACT_JOINED_DESKTOP_DIRECTORY")
     selected = read_json(main / "selection.json")
     app = selected["qualification"]["ordinary_app"]["executable"]["sha256_hex"]
@@ -564,6 +569,13 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
 
 
 def resume_cold(owner, args):
+    main, _, _ = scope(owner, args.backing)
+    with (main / "s23-cold-reattachment.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return resume_cold_owned(owner, args)
+
+
+def resume_cold_owned(owner, args):
     root = args.backing
     main, memory, expected = scope(owner, root)
     record = continuation_record(main, args.attempt)
@@ -576,6 +588,12 @@ def resume_cold(owner, args):
             ("scripts/wallet_gui_s23.py", selected["qualification"]["controller_sha256"])):
         need(owner.git_file_digest(head, name) == expected_sha, "S23_ORIGINAL_CONTROLLER_BINDING")
     purpose = selected["qualification"]
+    store = Store(selected["artifact_export"], create=False)
+    _, build = store.select(selected["artifact_build"])
+    s21.check_catalog(owner, selected, build)
+    for pin in (selected["wallet"], selected["history_helper"], selected["initial_receiver_worker"],
+                *(pin for name, pin in selected["workers"].items() if name != "verifier")):
+        need(store.verify(pin["sha256_hex"]) == Path(pin["path"]), "S23_RETAINED_COMPATIBLE_ROLE_PIN")
     for label, check, required in (("peer", s20.check_peer_helper_artifact, s21.AUDIT_INPUTS | s20.SHORT_INITIAL_NATIVE_INPUTS | s20.REVIEWED_CHANGE_INPUTS),
                                    ("archive", s20.check_archive_verifier_artifact, s20.REVIEWED_CHANGE_VERIFIER_INPUTS)):
         original = purpose[label]
@@ -584,16 +602,35 @@ def resume_cold(owner, args):
         check(owner, original["role"]["artifact"])
         s20.exact_compiler_inputs(owner, original["role"], head, required, original["pin"]["sha256_hex"])
     s22.immutable_role(owner, purpose["ordinary_app"]["executable"])
+    app = purpose["ordinary_app"]
+    need(s20.record_digest(owner, Path(app["binding_path"])) == app["binding_sha256"], "S23_RETAINED_ORDINARY_BINDING")
     initial = main / "public-retained/installation.json"
     origin, until = initial_installation(owner, selected, initial)
-    stop = read_json(main / "native-stop.log")
+    stopped_path = main / "native-stop.log"
+    for prior in sorted(main.iterdir(), key=lambda p: int(p.name.rsplit("-", 1)[-1])
+                        if is_cold_continuation(p.name) else 0):
+        if not is_cold_continuation(prior.name):
+            continue
+        prior_namespace = prior / "namespace.json"
+        if prior_namespace.is_file():
+            owner.retired_namespace(prior_namespace)
+        prior_join = prior / "joined.json"
+        prior_stop = prior / "native-stop.log"
+        if prior_stop.is_file():
+            closure = read_json(prior_join)
+            need(closure == {"provider_exit": 0, "sockets_remaining": [],
+                             "native_stop_sha256": owner.digest(prior_stop)}, "S23_PREDECESSOR_CONTINUATION_JOINED")
+            stopped_path = prior_stop
+    stop = read_json(stopped_path)
     registry = read_json(main / "native/processes.json")
     counters = read_json(main / "monetary-counters-after.json")
     need(origin <= time.time() < until and not os.path.lexists(record)
+         and not (main / "s23-final-journey.json").exists()
          and read_json(main / "joined.json") == {"provider_exit": 0, "sockets_remaining": [],
                    "native_stop_sha256": owner.digest(main / "native-stop.log")}
          and stop["status"] == "STOPPED" and stop["history_preserved"]
-         and registry["run_id"] == stop["run_id"] and counters == owner.s07.expected_counters(1),
+         and registry["run_id"] == stop["run_id"] and stop["process_records"] == len(registry["processes"])
+         and counters == owner.s07.expected_counters(1),
          "S23_RETAINED_CURRENT_TERM_AND_ONE_STOPPED_ORIGINAL")
     warm = root / "desktop-warm"
     journey = read_json(warm / "journey.json")
@@ -610,6 +647,8 @@ def resume_cold(owner, args):
          and journey["closed"] == [row["local"] for row in journey["processes"]]
          and journey["checks"]["warm_recovered"] == read_json(recovered_path)
          and journey["checks"]["funded_original"]["funded_sha256"] == owner.digest(funded_path)
+         and journey["checks"]["incoming"]["row"]["transaction_id"] == signed["candidate"]
+         and len(journey["checks"]["incoming"]["receipt"]["outputs"]) == 1
          and journey["checks"]["incoming"]["receipt"]["outputs"][0]["amount"] ==
              {"state": "visible", "atoms": str(signed["principal"])}
          and (signed["candidate"], signed["height"], signed["fee"]) == (effect["transaction"], effect["height"], effect["fee"])
@@ -626,6 +665,8 @@ def resume_cold(owner, args):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             need(not os.path.lexists(account / "actor.sock"), "S23_ORIGINAL_WRITER_JOINED")
     record.mkdir(mode=0o700)
+    registry_path = main / "native/processes.json"
+    owner.publish(record / "original-process-registry.json", owner.owner_file(registry_path, 131072), mode=0o400)
     exchange = record / "exchange"
     exchange.mkdir(mode=0o700)
     for name in ("funded-initial.json", "receiving-share.bin", recovered_path.name):
@@ -637,8 +678,8 @@ def resume_cold(owner, args):
     write_json(exchange / "s23-warm-joined.json", warm_join)
     write_json(record / "selection.json", {"schema": "cec-wallet-gui-s23-reconciled-warm-join-v1",
         "original_selection_sha256": expected, "native_run_id": stop["run_id"],
-        "stopped_result_sha256": owner.digest(main / "native-stop.log"),
-        "process_registry_sha256": owner.digest(main / "native/processes.json"),
+        "stopped_result_path": str(stopped_path.relative_to(main)), "stopped_result_sha256": owner.digest(stopped_path),
+        "process_registry_sha256": owner.digest(record / "original-process-registry.json"),
         "original_admission": owner.admission_snapshot(main, memory),
         "original_provider": owner.provider_snapshot(main, memory), "installation_sha256": owner.digest(initial),
         "warm_namespace_sha256": owner.digest(root / "namespace.json"), "warm_join": warm_join,
@@ -656,7 +697,7 @@ def continued_cold_plan(owner, args):
          and ready["fresh_pin_sha256"] == owner.digest(memory / "admission/current-pin.json"), "S23_BOUND_COLD_CONTINUATION_PIN")
     warm = args.backing / "desktop-warm"
     native = argparse.Namespace(backing=args.backing, lane="cold", warm=warm, retained=None)
-    return owner.plans(native, output=args.backing / "launch-s23-cold.json", namespace_receipt=record / "namespace.json",
+    return owner.plans(native, output=record / "launch-cold.json", namespace_receipt=record / "namespace.json",
                        recovery_exchange=True, exchange_path=exchange)
 
 
@@ -666,9 +707,13 @@ def resume_inside(owner, selected, expected, retained, record):
     root = owner.ROOT
     installation = root / "public-retained/installation.json"
     origin, until = initial_installation(owner, selected, installation)
-    need(owner.digest(con_path) == retained and con["original_selection_sha256"] == expected
-         and con["stopped_result_sha256"] == owner.digest(root / "native-stop.log")
+    stopped_path = Path(con["stopped_result_path"])
+    need(not stopped_path.is_absolute() and stopped_path.name == "native-stop.log"
+         and (len(stopped_path.parts) == 1 or (len(stopped_path.parts) == 2 and is_cold_continuation(stopped_path.parent.name)))
+         and owner.digest(con_path) == retained and con["original_selection_sha256"] == expected
+         and con["stopped_result_sha256"] == owner.digest(root / stopped_path)
          and con["process_registry_sha256"] == owner.digest(owner.NATIVE / "processes.json")
+         == owner.digest(record / "original-process-registry.json")
          and con["installation_sha256"] == owner.digest(installation)
          and con["original_admission"] == owner.admission_snapshot(root, root)
          and con["original_provider"] == owner.provider_snapshot(root, root), "S23_EXACT_REATTACHMENT_INPUTS")
@@ -695,7 +740,7 @@ def resume_inside(owner, selected, expected, retained, record):
     ready = owner.s13.LiveReadiness("S23-cold")
     exchange = root / "exchange"
     provider = owner.isolated_child([driver, "--local-current", root / "provider-setup-plan"], "provider", record=record)
-    started = False
+    started, start_attempted = False, False
     try:
         def tick():
             if (exchange / "stop").is_file():
@@ -715,6 +760,7 @@ def resume_inside(owner, selected, expected, retained, record):
         owner.project_provider()
         need(owner.provider_snapshot(root, root) == con["original_provider"], "S23_SAME_PROJECTED_PROVIDER")
         old_height = history.last
+        start_attempted = True
         ctl.start_retained(lab, [sys.executable, "-B", runner, "start", "--run", owner.NATIVE], handover)
         started = True
         while history.last <= old_height or not history.fresh_successor(history.last):
@@ -753,7 +799,7 @@ def resume_inside(owner, selected, expected, retained, record):
                 need(stat.S_ISSOCK(alias.lstat().st_mode), "S23_RETAINED_PROVIDER_SOCKET_TYPE")
                 alias.unlink()
         ctl.RECORD = record
-        if started:
+        if start_attempted:
             try:
                 handover.stop()
             finally:
@@ -761,7 +807,7 @@ def resume_inside(owner, selected, expected, retained, record):
         sockets = [str(path.relative_to(root)) for role in owner.ROLES for path in (root / role).rglob("*")
                    if stat.S_ISSOCK(path.lstat().st_mode)]
         write_json(record / "joined.json", {"provider_exit": code, "sockets_remaining": sockets,
-                    "native_stop_sha256": owner.digest(record / "native-stop.log") if started else None})
+                    "native_stop_sha256": owner.digest(record / "native-stop.log") if start_attempted else None})
         need(code == 0 and not sockets, "S23_RETAINED_PROVIDER_JOINED")
 
 
