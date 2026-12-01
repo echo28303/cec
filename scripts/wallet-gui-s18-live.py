@@ -1041,6 +1041,8 @@ def run_inside(selection, expected, retained=None, continuation=None):
     fresh_s22 = s22.is_selected(selected)
     if fresh_s22 and continuation in s22.RECONCILIATIONS:
         return s22.reconcile_inside(sys.modules[__name__], selected, expected, retained, record)
+    if fresh_s23 and continuation == s23.COLD_CONTINUATION:
+        return s23.resume_inside(sys.modules[__name__], selected, expected, retained, record)
     fresh_s19 = qualification in S19_SELECTIONS
     fresh_qualification = fresh_s20 or fresh_s21 or fresh_s22 or fresh_s23
     need(not (fresh_s19 or fresh_qualification) or retained is None, "GUI_FRESH_INSTALLATION_ONLY")
@@ -2613,7 +2615,7 @@ def launch_namespace(root, main, memory, selected, expected, *, record=None):
             worker = selection["receiver_worker"]["path"]
             cmd += ["--ro-bind", worker, worker]
     cmd += ["--bind", str(main), str(ROOT)]
-    if record is not None and record.name in s22.RECONCILIATIONS:
+    if record is not None and record.name in (*s22.RECONCILIATIONS, s23.COLD_CONTINUATION):
         cmd += ["--bind", str(record / "exchange"), str(ROOT / "exchange")]
         if record.name == s22.reconcile_path.RECEIPT_NAME:
             helper = read_json(record / "selection.json")["receipt_helper"]["path"]
@@ -2661,7 +2663,7 @@ def launch_namespace(root, main, memory, selected, expected, *, record=None):
                 process.wait()
 
 
-def plans(args, *, output=None, namespace_receipt=None, recovery_exchange=False):
+def plans(args, *, output=None, namespace_receipt=None, recovery_exchange=False, exchange_path=None):
     root = args.backing
     maps = read_json(root / "backing.json")
     main, memory = Path(maps["main"]), Path(maps["memory"])
@@ -2692,7 +2694,7 @@ def plans(args, *, output=None, namespace_receipt=None, recovery_exchange=False)
     }
     if recovery_exchange:
         need(s23.is_selected(selected), "S23_EXACT_RECOVERY_EXCHANGE_SELECTION")
-        mounts["exchange"] = item(main / "exchange", ROOT / "exchange", "directory", True)
+        mounts["exchange"] = item(exchange_path or main / "exchange", ROOT / "exchange", "directory", True)
     for field in (selected["history_helper"], *selected["workers"].values()):
         path = Path(field["path"])
         mounts[path.name] = item(path, path, "executable", sha=field["sha256_hex"])
@@ -2942,7 +2944,7 @@ def main():
             group.add_argument("backing", type=Path)
         else:
             group.add_argument("--retained")
-            group.add_argument("--continuation", choices=(*CONTINUATIONS, *s22.RECONCILIATIONS))
+            group.add_argument("--continuation", choices=(*CONTINUATIONS, *s22.RECONCILIATIONS, s23.COLD_CONTINUATION))
     resumed = commands.add_parser("resume")
     resumed.add_argument("backing", type=Path)
     resumed.add_argument("--warm", type=Path, required=True)
