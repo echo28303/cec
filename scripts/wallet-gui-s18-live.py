@@ -1029,7 +1029,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
     fresh_s20 = qualification == s20.SELECTION
     fresh_s21 = s21.is_selected(selected)
     fresh_s22 = s22.is_selected(selected)
-    if fresh_s22 and continuation == s22.RECONCILIATION:
+    if fresh_s22 and continuation in s22.RECONCILIATIONS:
         return s22.reconcile_inside(sys.modules[__name__], selected, expected, retained, record)
     fresh_s19 = qualification in S19_SELECTIONS
     need(not (fresh_s19 or fresh_s20 or fresh_s21 or fresh_s22) or retained is None, "GUI_FRESH_INSTALLATION_ONLY")
@@ -2593,7 +2593,7 @@ def launch_namespace(root, main, memory, selected, expected, *, record=None):
             worker = selection["receiver_worker"]["path"]
             cmd += ["--ro-bind", worker, worker]
     cmd += ["--bind", str(main), str(ROOT)]
-    if record is not None and record.name == s22.RECONCILIATION:
+    if record is not None and record.name in s22.RECONCILIATIONS:
         cmd += ["--bind", str(record / "exchange"), str(ROOT / "exchange")]
     for name in (*TMP_DIRS, "admission", "desktop", "issuer", "clock"):
         cmd += ["--bind", str(memory / name), str(ROOT / name)]
@@ -2916,7 +2916,7 @@ def main():
             group.add_argument("backing", type=Path)
         else:
             group.add_argument("--retained")
-            group.add_argument("--continuation", choices=(*CONTINUATIONS, s22.RECONCILIATION))
+            group.add_argument("--continuation", choices=(*CONTINUATIONS, *s22.RECONCILIATIONS))
     resumed = commands.add_parser("resume")
     resumed.add_argument("backing", type=Path)
     resumed.add_argument("--warm", type=Path, required=True)

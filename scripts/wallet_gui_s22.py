@@ -39,6 +39,7 @@ RENEWED_SHARE = "renewed-receiving-share.bin"
 RENEWED_COPY = "renewed-receiving-copied.json"
 FUNDING_TAG = b"CEC-GUI-S22-INITIAL-FUNDING\x01"
 RECONCILIATION = reconcile_path.NAME
+RECONCILIATIONS = (RECONCILIATION, reconcile_path.RENEWED_NAME)
 
 
 def is_selected(selected):
@@ -243,7 +244,7 @@ def scope(owner, root):
     maps = read_json(root / "backing.json")
     selection = main / "selection.json"
     selected = read_json(selection)
-    reconciliation = main / RECONCILIATION
+    reconciliation = reconcile_path.latest(main)
     original = not reconciliation.exists()
     need(Path(maps["main"]) == main and Path(maps["memory"]) == memory
          and all(path.is_dir() and path.stat().st_uid == os.getuid() and not path.stat().st_mode & 0o077
@@ -264,12 +265,12 @@ def scope(owner, root):
 
 
 def namespace_path(root):
-    amended = root / "main" / RECONCILIATION
+    amended = reconcile_path.latest(root / "main")
     return (amended if amended.exists() else root) / "namespace.json"
 
 
 def exchange_path(main):
-    amended = main / RECONCILIATION
+    amended = reconcile_path.latest(main)
     return (amended if amended.exists() else main) / "exchange"
 
 
@@ -283,6 +284,8 @@ def joined_wallet(owner, args, path, digest, phase, app):
     main = args.backing / "main"
     installation = owner.digest(main / "public-retained/installation.json")
     namespace = owner.digest(namespace_path(args.backing))
+    if phase == "expired" and (main / reconcile_path.RENEWED_NAME).exists():
+        namespace = owner.digest(main / RECONCILIATION / "namespace.json")
     if phase == "initial" and (main / RECONCILIATION).exists():
         receipt = read_json(main / RECONCILIATION / "initial-reconciled.json")
         initial = receipt["initial"]
@@ -410,7 +413,8 @@ def plans(owner, args):
                 write_json(registered, {"desktop": handoff, "observation_sha256": s20.record_digest(owner, observed)})
     original = argparse.Namespace(backing=args.backing, lane="create" if phase == "initial" else "cold",
                                   warm=None if args.prior is None else args.prior.parent, retained=None)
-    owner.plans(original, output=args.backing / f"launch-s22-{phase}.json",
+    prefix = "launch-s22-renewed-retry" if (main / reconcile_path.RENEWED_NAME).exists() else "launch-s22"
+    owner.plans(original, output=args.backing / f"{prefix}-{phase}.json",
                 namespace_receipt=namespace_path(args.backing))
 
 
@@ -455,13 +459,17 @@ def reconcile(owner, args):
     return reconcile_path.launch(owner, sys.modules[__name__], args.backing)
 
 
+def reconcile_renewed(owner, args):
+    return reconcile_path.launch_renewed(owner, sys.modules[__name__], args.backing)
+
+
 def reconcile_inside(owner, selected, expected, retained, record):
     return reconcile_path.inside(owner, sys.modules[__name__], selected, expected, retained, record)
 
 
 COMMANDS = {"seal-s22": seal, "protect-s22": protect, "fund-s22": fund, "join-s22": join_initial,
             "renew-s22": renew, "finish-s22": finish, "plans-s22": plans, "exchange-s22": exchange,
-            "reconcile-s22": reconcile, "stop-s22": stop}
+            "reconcile-s22": reconcile, "resume-renewed-s22": reconcile_renewed, "stop-s22": stop}
 
 
 def add_commands(commands):
