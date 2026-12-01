@@ -432,6 +432,7 @@ def launch_settled(owner, s22, root):
          and observed["stopped_observation_sha256"] == owner.digest(main / "peer-renewed-stopped-observation.json")
          and second["height"] == observed["height"] < observed["successor_height"] == second["signed_successor_height"]
          and observed["successor_height"] == observed["height"] + 1
+         and owner.digest(main / "exchange" / s22.RENEWED_SHARE) == observed["recipient_package_sha256"]
          and first["candidate"] == ready["settled_candidate"] and first["height"] < second["height"]
          and not (main / "renewed-before-cold.json").exists(), "S22_ONLY_EXACT_ALREADY_SETTLED_PAYER_ORIGINAL")
     need(ready["term_proposal_sha256"] == owner.digest(term)
@@ -444,6 +445,7 @@ def launch_settled(owner, s22, root):
     record.mkdir(mode=0o700)
     exchange.mkdir(mode=0o700)
     owner.publish(exchange / s22.FINAL, owner.owner_file(observed_path, 65536))
+    owner.publish(exchange / s22.RENEWED_SHARE, owner.owner_file(main / "exchange" / s22.RENEWED_SHARE, 32768))
     write_json(record / "selection.json", {
         "schema": SCHEMA, "original_selection_sha256": expected,
         "controller_sha256": {name: owner.digest(owner.SOURCE / name) for name in SCRIPT_PATHS},
@@ -514,6 +516,7 @@ def reattach_renewed(owner, s22, journey, record, con, history, audit_path, fund
     if record.name == SETTLED_RECEIPT:
         receipt = journey.exchange / s22.FINAL
         need(owner.digest(receipt) == con["observation_sha256"]
+             and owner.digest(journey.exchange / s22.RENEWED_SHARE) == read_json(receipt)["recipient_package_sha256"]
              and owner.digest(root / "s22-payer-renewed-stopped-accounting.json") == con["payer_accounting_sha256"],
              "S22_EXACT_STILL_SETTLED_PAYER_ORIGINAL_AND_ACCOUNTING")
         return journey.close_and_verify(read_json(root / "initial-joined.json"), funded, read_json(receipt), tick,
