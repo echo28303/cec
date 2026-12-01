@@ -39,7 +39,8 @@ RENEWED_SHARE = "renewed-receiving-share.bin"
 RENEWED_COPY = "renewed-receiving-copied.json"
 FUNDING_TAG = b"CEC-GUI-S22-INITIAL-FUNDING\x01"
 RECONCILIATION = reconcile_path.NAME
-RECONCILIATIONS = (RECONCILIATION, reconcile_path.RENEWED_NAME, reconcile_path.RECEIPT_NAME)
+RECONCILIATIONS = (RECONCILIATION, reconcile_path.RENEWED_NAME, reconcile_path.RECEIPT_NAME,
+                   reconcile_path.SETTLED_RECEIPT)
 
 
 def is_selected(selected):
@@ -287,6 +288,8 @@ def joined_wallet(owner, args, path, digest, phase, app):
     namespace = owner.digest(namespace_path(args.backing))
     if phase == "expired" and (main / reconcile_path.RENEWED_NAME).exists():
         namespace = owner.digest(main / RECONCILIATION / "namespace.json")
+    elif phase == "expired" and (main / reconcile_path.SETTLED_RECEIPT).exists():
+        namespace = owner.digest(args.backing / "namespace.json")
     if phase == "initial" and (main / RECONCILIATION).exists():
         receipt = read_json(main / RECONCILIATION / "initial-reconciled.json")
         initial = receipt["initial"]
@@ -417,7 +420,9 @@ def plans(owner, args):
                 write_json(registered, {"desktop": handoff, "observation_sha256": s20.record_digest(owner, observed)})
     original = argparse.Namespace(backing=args.backing, lane="create" if phase == "initial" else "cold",
                                   warm=None if args.prior is None else args.prior.parent, retained=None)
-    if (main / reconcile_path.RECEIPT_NAME).exists():
+    if (main / reconcile_path.SETTLED_RECEIPT).exists():
+        prefix = "launch-s22-settled-receipt"
+    elif (main / reconcile_path.RECEIPT_NAME).exists():
         prefix = "launch-s22-receipt-continued"
     else:
         prefix = "launch-s22-renewed-retry" if (main / reconcile_path.RENEWED_NAME).exists() else "launch-s22"
@@ -474,6 +479,10 @@ def reconcile_receipt(owner, args):
     return reconcile_path.launch_receipt(owner, sys.modules[__name__], args)
 
 
+def resume_settled_receipt(owner, args):
+    return reconcile_path.launch_settled(owner, sys.modules[__name__], args.backing)
+
+
 def reconcile_inside(owner, selected, expected, retained, record):
     return reconcile_path.inside(owner, sys.modules[__name__], selected, expected, retained, record)
 
@@ -481,7 +490,8 @@ def reconcile_inside(owner, selected, expected, retained, record):
 COMMANDS = {"seal-s22": seal, "protect-s22": protect, "fund-s22": fund, "join-s22": join_initial,
             "renew-s22": renew, "finish-s22": finish, "plans-s22": plans, "exchange-s22": exchange,
             "reconcile-s22": reconcile, "resume-renewed-s22": reconcile_renewed,
-            "resume-receipt-s22": reconcile_receipt, "stop-s22": stop}
+            "resume-receipt-s22": reconcile_receipt, "resume-settled-receipt-s22": resume_settled_receipt,
+            "stop-s22": stop}
 
 
 def add_commands(commands):
