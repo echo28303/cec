@@ -761,8 +761,10 @@ class StopRequested(Exception):
 
 
 class Journey:
+    FUNDING_PREFIX = "s20"
+
     def __init__(self, owner, selected, expected, ctl, lab, runner, history, handover,
-                 provider, peer, peer_job, installation, key, setup, initial_tick):
+                 provider, peer, peer_job, installation, key, setup, initial_tick, *, installation_term=None):
         self.owner = owner
         self.selected = selected
         self.expected = expected
@@ -775,7 +777,7 @@ class Journey:
         self.exchange = self.root / "exchange"
         self.record = self.root / RENEWAL
         self.native = owner.NATIVE
-        self.origin, self.initial_until = initial_installation(owner, selected, installation)
+        self.origin, self.initial_until = installation_term or initial_installation(owner, selected, installation)
         self.initial_seconds = self.initial_until - self.origin
         self.purpose = selected["qualification"]
         self.helper = Path(self.purpose["native_helper"]["path"])
@@ -892,11 +894,19 @@ class Journey:
              and checked["monetary_records_complete"], "S20_INDEPENDENT_SIGNED_REPLAY")
         return path, checked
 
+    def provider_headroom_until(self):
+        return self.initial_until + self.purpose["renewed_active_seconds"]
+
+    def funding_headroom(self):
+        planned = self.purpose["initial_active_seconds"] + self.purpose["renewed_active_seconds"]
+        self.check_budget(self.root / "s20-funding-headroom.json", planned, self.initial_until,
+                          self.cut(self.tick_initial), action_seconds=self.purpose["initial_active_seconds"])
+
     def initial_funding(self):
+        label = self.FUNDING_PREFIX
         horizon = self.verify_provider_horizon(self.root, self.tick_initial)
         self.storage_ceiling = horizon["minimum_provider_ceiling"]
-        need(self.storage_ceiling - PROVIDER_ISSUANCE_RESERVE_SECONDS >
-             self.initial_until + self.purpose["renewed_active_seconds"],
+        need(self.storage_ceiling - PROVIDER_ISSUANCE_RESERVE_SECONDS > self.provider_headroom_until(),
              "S20_DISTINCT_ORIGINAL_AND_PROVIDER_TERMS")
         short_term = self.initial_seconds == SHORT_INITIAL_ACTION_SECONDS
         if short_term:
@@ -907,7 +917,7 @@ class Journey:
                  and signed_admission["initial_action_seconds"] == SHORT_INITIAL_ACTION_SECONDS
                  and signed_admission["runtime_sha256"] == self.owner.digest(runtime),
                  "S20_EXACT_SIGNED_INITIAL_RUNTIME")
-        write_json(self.root / "s20-provider-horizon.json", horizon)
+        write_json(self.root / f"{label}-provider-horizon.json", horizon)
         protect = self.root / "peer-protect-request.json"
         request = self.expect(protect, self.tick_initial)
         need(request == self.owner.peer_protect_request(self.root, self.root / "installed-admission.json", self.peer),
@@ -929,9 +939,7 @@ class Journey:
              and not os.path.lexists(self.root / "peer-incoming-original.json")
              and self.history.monetary_counts() == self.owner.s07.expected_counters(0),
              "S20_ONE_EXACT_PAYER_REQUEST_FROM_ZERO")
-        planned = self.purpose["initial_active_seconds"] + self.purpose["renewed_active_seconds"]
-        self.check_budget(self.root / "s20-funding-headroom.json", planned, self.initial_until,
-                          self.cut(self.tick_initial), action_seconds=self.purpose["initial_active_seconds"])
+        self.funding_headroom()
         self.join_actor(self.peer_job("fund-installed"), "fund-installed", self.peer, self.tick_initial)
         peer_account = self.root / "custody/p/account"
         self.check_writer(peer_account)
@@ -943,7 +951,7 @@ class Journey:
         stopped = read_json(observation)
         signed = read_json(self.root / "peer-incoming-settlement.json")
         height = signed["height"]
-        path, replay = self.replay(height, "s20-independent-funding-replay", tick=self.tick_initial)
+        path, replay = self.replay(height, f"{label}-independent-funding-replay", tick=self.tick_initial)
         [effect] = replay["monetary_records"]
         follow_on = replay["signed_state_checkpoint"]
         need(all(stopped[name] == original[name] for name in original)
@@ -959,7 +967,7 @@ class Journey:
              and effect["nullifiers"] == [signed["nullifier"]]
              and self.history.monetary_counts() == self.owner.s07.expected_counters(1),
              "S20_ONE_AUTHENTICATED_SIGNED_PAYER_ORIGINAL")
-        audit = self.root / "s20-initial-audit.json"
+        audit = self.root / f"{label}-initial-audit.json"
         write_json(audit, {"schema": "cec-wallet-gui-s18-peer-original-signed-cut-v1",
                            "candidate": signed["candidate"], "height": height, "signed_successor": height + 1,
                            "amounts": {"principal": 50, "fee": 1}, "ordinary_submissions": 1,
@@ -979,7 +987,7 @@ class Journey:
             need(self.origin <= observed_at < self.initial_until, "S20_EXACT_FUNDING_BEFORE_REAL_EXPIRY")
         term = {} if not short_term else {"initial_action_seconds": self.initial_seconds,
             "initial_valid_until": self.initial_until, "observed_at": observed_at}
-        write_json(self.root / "s20-funding-joined.json", {
+        write_json(self.root / f"{label}-funding-joined.json", {
             "funding_sha256": self.owner.digest(self.root / "peer-incoming-settlement.json"),
             "audit_sha256": self.owner.digest(audit),
             "payer_writer_released": True, "proofs": 1, "principal_atoms": 50, "fee_atoms": 1,
