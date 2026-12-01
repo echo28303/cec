@@ -1619,9 +1619,20 @@ impl InstalledSetup {
         account: &AccountRoute,
         client: &RuntimeClient,
         current: impl Fn() -> bool,
+        commit_current: impl Fn(
+            &mut dyn FnMut() -> std::result::Result<(), ClientTrustError>,
+        ) -> std::result::Result<(), ClientTrustError>,
     ) -> ManagedChainResult<CurrentObservation> {
         self.acquire_managed_chain(
-            setup, wallet, session, network, account, client, None, current,
+            setup,
+            wallet,
+            session,
+            network,
+            account,
+            client,
+            None,
+            current,
+            commit_current,
         )
     }
 
@@ -1637,6 +1648,9 @@ impl InstalledSetup {
         client: &RuntimeClient,
         height: u64,
         current: impl Fn() -> bool,
+        commit_current: impl Fn(
+            &mut dyn FnMut() -> std::result::Result<(), ClientTrustError>,
+        ) -> std::result::Result<(), ClientTrustError>,
     ) -> ManagedChainResult<CurrentObservation> {
         self.acquire_managed_chain(
             setup,
@@ -1647,6 +1661,7 @@ impl InstalledSetup {
             client,
             Some(height),
             current,
+            commit_current,
         )
     }
 
@@ -1725,6 +1740,9 @@ impl InstalledSetup {
         client: &RuntimeClient,
         renew_to: Option<u64>,
         current: impl Fn() -> bool,
+        commit_current: impl Fn(
+            &mut dyn FnMut() -> std::result::Result<(), ClientTrustError>,
+        ) -> std::result::Result<(), ClientTrustError>,
     ) -> ManagedChainResult<CurrentObservation> {
         let route =
             || self.managed_chain_route(setup, wallet, session, network, account, client, &current);
@@ -1734,30 +1752,58 @@ impl InstalledSetup {
             .as_ref()
             .ok_or(ManagedChainTrustError::Unavailable)?;
         let admission = self.run.join("admission");
-        let check_transition = || {
-            route()?;
+        let selected_owner = self
+            .selected(wallet, session)
+            .map_err(|_| ManagedChainTrustError::Unavailable)?;
+        let unavailable = |_| ManagedChainTrustError::Unavailable;
+        // No session or workspace reentry. These retained file and route
+        // checks also run within the short native/host commit admission.
+        let check_retained = || {
+            binding.check_interval()?;
             binding
                 .admission
                 .check_current(&admission)
-                .map_err(|_| ManagedChainTrustError::Unavailable)?;
+                .map_err(unavailable)?;
             if let Some(receiver) = binding.initial_receiver {
-                receiver
-                    .check_current(&admission)
-                    .map_err(|_| ManagedChainTrustError::Unavailable)?;
+                receiver.check_current(&admission).map_err(unavailable)?;
+            }
+            if let Some(term) = term {
+                term.check_current(self).map_err(unavailable)?;
+                term.check_discovery_selection(self).map_err(unavailable)?;
             }
             let selected = setup::read(
                 &self.run.join("public-retained/installation.json"),
                 MAX_PUBLIC,
             )
-            .map_err(|_| ManagedChainTrustError::Unavailable)?;
-            if digest(&selected) != binding.installation {
+            .map_err(unavailable)?;
+            if digest(&selected) != binding.installation
+                || wallet.runtime_is_finished()
+                || selected_owner
+                    .direct_service_route_revision()
+                    .map_err(unavailable)?
+                    != binding.route_revision
+            {
                 return Err(ManagedChainTrustError::Unavailable);
             }
-            binding.check_interval()?;
+            binding.check_interval()
+        };
+        let check_transition = || {
+            route()?;
+            check_retained()?;
             if !current() {
                 return Err(ManagedChainTrustError::Unavailable);
             }
             Ok(())
+        };
+        let helper = PinnedFile {
+            path: self.helper.clone(),
+            sha256_hex: hex::encode(self.history_helper),
+        };
+        let check_helper = || {
+            helper
+                .worker()
+                .map(|_| ())
+                .map_err(|_| ManagedChainTrustError::Unavailable)
         };
         let retired = std::cell::Cell::new(None);
         let still_current = || match check_transition() {
@@ -1767,9 +1813,33 @@ impl InstalledSetup {
                 false
             }
         };
+        let select_current =
+            |select: &mut dyn FnMut() -> std::result::Result<(), ClientTrustError>| {
+                // Long replay/staging precedes this call. Verify helper bytes
+                // before acquiring publication locks, then hold both revocation
+                // owners only for local admission and the checked selector rename.
+                if let Err(error) = check_helper() {
+                    retired.set(Some(error));
+                    return Err(ClientTrustError::Retired);
+                }
+                let mut native_select = || {
+                    wallet
+                        .authority
+                        .publish_session(session, || {
+                            if let Err(error) = check_retained() {
+                                retired.set(Some(error));
+                                return Err(ClientTrustError::Retired);
+                            }
+                            select()
+                        })
+                        .map_err(|_| ClientTrustError::Retired)?
+                };
+                commit_current(&mut native_select)
+            };
         let bounded = || (Instant::now() + Duration::from_secs(120)).min(binding.deadline);
         let result = if let Some(height) = renew_to {
             check_transition()?;
+            check_helper()?;
             wallet.transition_installed_chain_trust(session, |chain| {
                 chain.renew_guarded(
                     &self.engine,
@@ -1777,6 +1847,7 @@ impl InstalledSetup {
                     height,
                     bounded(),
                     still_current,
+                    select_current,
                 )
             })
         } else {
@@ -1794,12 +1865,7 @@ impl InstalledSetup {
             Err(error) => return Err(error.into()),
         }
         check_transition()?;
-        PinnedFile {
-            path: self.helper.clone(),
-            sha256_hex: hex::encode(self.history_helper),
-        }
-        .worker()
-        .map_err(|_| ManagedChainTrustError::Unavailable)?;
+        check_helper()?;
         let guard = self
             .selected(wallet, session)
             .map_err(|_| ManagedChainTrustError::Unavailable)?
@@ -1809,7 +1875,7 @@ impl InstalledSetup {
             .current_pin(&guard, term, false)
             .map_err(ManagedChainTrustError::Pin)?;
         let result = wallet.transition_installed_chain_trust(session, |chain| {
-            chain.rebootstrap_guarded(&pin, bounded(), still_current)
+            chain.rebootstrap_guarded(&pin, bounded(), still_current, select_current)
         });
         if let Some(error) = retired.take() {
             return Err(error);

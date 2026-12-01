@@ -1542,12 +1542,28 @@ impl InteractiveAuthority {
         wire: Option<&WireAuthorization>,
         command: &TypedRuntimeCommand,
     ) -> Result<Option<Id>> {
+        self.admit_runtime_at_epoch(wire, command, None)
+    }
+
+    /// Spend the exact grant only under the captured actor admission epoch.
+    /// Grant retirement takes the same state lock before advancing that epoch.
+    pub(crate) fn admit_runtime_at_epoch(
+        &self,
+        wire: Option<&WireAuthorization>,
+        command: &TypedRuntimeCommand,
+        epoch: Option<u64>,
+    ) -> Result<Option<Id>> {
         self.check_chain(command)?;
         if classify(command) == ActionClass::Cleanup {
             return Ok(None);
         }
         let digest = self.digest(command)?;
         let mut s = self.checked_state()?;
+        if let Some(expected) = epoch
+            && self.chain_epoch()? != expected
+        {
+            return Err(AuthorityError::Refused);
+        }
         let (class, selection) = Self::runtime_scope(&s, command)?;
         self.check_private_token(&s, command)?;
         let review =

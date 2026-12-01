@@ -595,6 +595,12 @@ impl NativeWallet {
         self.current_chain_observation(session)
     }
 
+    #[cfg(all(test, feature = "pndr-local-network-candidate"))]
+    pub(crate) fn test_chain_transition_session(directory: &Path) -> (Self, Session) {
+        Self::from_authenticated(directory, [1; 32], 1, true, None, false, Arc::new(|| true))
+            .expect("component native authority")
+    }
+
     fn from_authenticated(
         directory: &Path,
         vault_id: Id,

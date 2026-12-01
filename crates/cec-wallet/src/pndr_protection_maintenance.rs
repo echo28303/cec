@@ -440,9 +440,21 @@ impl PndrOwnerBackend {
             return Err(WalletError::RecoveryGuarded);
         }
         let gate = self.authority.clone().ok_or(WalletError::RecoveryGuarded)?;
-        gate.admit_runtime(self.authorization.as_ref(), &command)
+        let chain = if self.config.installed_chain {
+            let selected = self.chain_dispatch()?.ok_or(WalletError::RecoveryGuarded)?;
+            gate.admit_runtime_at_epoch(
+                self.authorization.as_ref(),
+                &command,
+                Some(selected.epoch()),
+            )
             .map_err(|_| WalletError::RecoveryGuarded)?;
-        let chain = self.chain_dispatch()?;
+            self.check_installed_admission(&selected)?;
+            Some(selected)
+        } else {
+            gate.admit_runtime(self.authorization.as_ref(), &command)
+                .map_err(|_| WalletError::RecoveryGuarded)?;
+            self.chain_dispatch()?
+        };
         let request = request.clone();
         if request.action == ProtectionAction::StartObserve
             && self

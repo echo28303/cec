@@ -646,7 +646,7 @@ pub(crate) struct ChainDispatch {
     state_hash: Id,
     root: Id,
     epoch: u64,
-    exact_snapshot: bool,
+    installed_sync_block: Option<Id>,
 }
 impl ChainDispatch {
     pub(crate) fn capture_startup(
@@ -671,13 +671,58 @@ impl ChainDispatch {
             state_hash,
             root,
             epoch,
-            exact_snapshot: true,
+            installed_sync_block: None,
         };
         chain.check()?;
         Ok(chain)
     }
+    fn capture_installed_sync(
+        gate: Arc<crate::interactive_authority::InteractiveAuthority>,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+    ) -> Result<Self> {
+        let epoch = gate
+            .chain_epoch()
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let (height, state_hash, root, block) = gate
+            .chain_trust()
+            .map_err(|_| WalletError::RecoveryGuarded)?
+            .ok_or(WalletError::RecoveryGuarded)?
+            .startup_cut_block(&genesis)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let captured = Self {
+            gate,
+            genesis,
+            height,
+            state_hash,
+            root,
+            epoch,
+            installed_sync_block: Some(block),
+        };
+        captured.check()?;
+        Ok(captured)
+    }
+    pub(crate) fn check_installed_sync_base(&self, view: &mut VerifiedIncremental) -> Result<()> {
+        self.check()?;
+        let block = self
+            .installed_sync_block
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let (state, actual_block, _) = view
+            .native_block_anchor_at(self.height)
+            .map_err(|_| WalletError::History)?;
+        if state != self.state_hash || actual_block != block {
+            return Err(WalletError::History);
+        }
+        if view.height() == self.height {
+            self.check_selected_view(view)
+        } else {
+            self.check()
+        }
+    }
     pub(crate) fn height(&self) -> u64 {
         self.height
+    }
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
     }
     pub(crate) fn check_selected_view(&self, view: &VerifiedIncremental) -> Result<()> {
         self.check()?;
@@ -698,6 +743,9 @@ impl ChainDispatch {
             || completed.root() != self.root
             || completed.context() != self.genesis.ledger().context()
             || completed.genesis_hash() != self.genesis.ledger().genesis_hash()
+            || self
+                .installed_sync_block
+                .is_some_and(|block| completed.native_tip().ok() != Some(block))
         {
             return Err(WalletError::History);
         }
@@ -706,23 +754,16 @@ impl ChainDispatch {
     pub(crate) fn check(&self) -> Result<()> {
         self.gate
             .check_chain_epoch(self.epoch)
-            .map_err(|_| WalletError::RecoveryGuarded)?;
-        if self.exact_snapshot {
-            self.gate
-                .check_chain_snapshot(&self.genesis, self.height, self.state_hash, self.root)
-                .map_err(|_| WalletError::RecoveryGuarded)?;
-            self.gate
-                .check_chain_epoch(self.epoch)
-                .map_err(|_| WalletError::RecoveryGuarded)?;
-        } else if self
-            .gate
-            .chain_epoch()
-            .map_err(|_| WalletError::RecoveryGuarded)?
-            != self.epoch
-        {
-            return Err(WalletError::RecoveryGuarded);
-        }
-        Ok(())
+            .and_then(|()| {
+                self.gate.check_chain_snapshot(
+                    &self.genesis,
+                    self.height,
+                    self.state_hash,
+                    self.root,
+                )
+            })
+            .and_then(|()| self.gate.check_chain_epoch(self.epoch))
+            .map_err(|_| WalletError::RecoveryGuarded)
     }
 }
 
@@ -4158,7 +4199,11 @@ impl PndrOwnerBackend {
             _ => false,
         })
     }
-    fn commands(&mut self, command: TypedRuntimeCommand) -> Result<RuntimeResponse> {
+    fn commands(
+        &mut self,
+        command: TypedRuntimeCommand,
+        installed_admission: Option<&ChainDispatch>,
+    ) -> Result<RuntimeResponse> {
         if !matches!(
             &command,
             TypedRuntimeCommand::ContactPayment {
@@ -4391,6 +4436,20 @@ impl PndrOwnerBackend {
                 });
                 Ok(response)
             }
+            TypedRuntimeCommand::Sync if self.config.installed_chain => {
+                if self.inflight.is_some() {
+                    return Ok(RuntimeResponse::refused(ResponseCode::TransportBusy));
+                }
+                let chain = installed_admission.ok_or(WalletError::RecoveryGuarded)?;
+                let deadline = self.owner_history_deadline()?;
+                self.services.advance_installed_history(
+                    &mut self.wallet,
+                    &mut self.view,
+                    chain,
+                    deadline,
+                )?;
+                Ok(RuntimeResponse::new(ResponseStatus::Accepted))
+            }
             TypedRuntimeCommand::Sync
                 if self.config.history_target.is_none() && self.services.is_w16_w20_s05_history() =>
             {
@@ -4601,8 +4660,9 @@ impl PndrOwnerBackend {
             TypedRuntimeCommand::CommandStatus { command_id } => {
                 self.commands(TypedRuntimeCommand::ContactPayment {
                     operation: Command::Query { command_id },
-                })
-            }
+                },
+                None,
+            ),
             TypedRuntimeCommand::Swap { operation } => self.swap_command(operation),
             TypedRuntimeCommand::ContactPayment { operation } => {
                 if !operation.valid() {
@@ -9346,6 +9406,13 @@ impl PndrOwnerBackend {
             .as_ref()
             .ok_or(WalletError::RecoveryGuarded)?
             .clone();
+        if self.config.installed_chain && acquisition {
+            return ChainDispatch::capture_installed_sync(
+                gate,
+                self.config.staking_genesis.clone(),
+            )
+            .map(Some);
+        }
         let chain = ChainDispatch {
             epoch: gate
                 .chain_epoch()
@@ -9355,9 +9422,7 @@ impl PndrOwnerBackend {
             height: self.view.height(),
             state_hash: self.view.state_hash(),
             root: self.view.root(),
-            // Installed acquisition can run while the actor is still
-            // applying the verified suffix behind the independent pin.
-            exact_snapshot: !self.config.installed_chain || !acquisition,
+            installed_sync_block: None,
         };
         chain.check()?;
         Ok(Some(chain))
@@ -9401,9 +9466,29 @@ impl PndrOwnerBackend {
             || self.control_jobs.active_plan().is_some()
             || self.snapshot_jobs.active_plan().is_some()
     }
-    fn stage_chain_work(&mut self, command: &TypedRuntimeCommand) -> Result<()> {
-        let Some(chain) = self.chain_dispatch_for_acquisition(acquisition_command(command))? else {
-            return Ok(());
+    fn check_installed_admission(&self, chain: &ChainDispatch) -> Result<()> {
+        if chain.installed_sync_block.is_some() {
+            chain.check()
+        } else {
+            chain.check_selected_view(&self.view)
+        }
+    }
+    fn stage_chain_work(
+        &mut self,
+        command: &TypedRuntimeCommand,
+        installed_admission: Option<&ChainDispatch>,
+    ) -> Result<()> {
+        let chain = if self.config.installed_chain {
+            let admitted = installed_admission.ok_or(WalletError::RecoveryGuarded)?;
+            self.check_installed_admission(admitted)?;
+            // No fresh lookup is allowed to rebase a held, already consumed
+            // grant onto a later chain epoch.
+            admitted.clone()
+        } else {
+            let Some(chain) = self.chain_dispatch()? else {
+                return Ok(());
+            };
+            chain
         };
         // Renewal alone cannot revive queued work. Exact fresh user consent
         // may reselect only a previously audited original in this new epoch.
@@ -9574,13 +9659,7 @@ impl PndrOwnerBackend {
     }
 }
 fn acquisition_command(command: &TypedRuntimeCommand) -> bool {
-    matches!(
-        command,
-        TypedRuntimeCommand::Sync
-            | TypedRuntimeCommand::ContactPayment {
-                operation: Command::Discover { .. }
-            }
-    )
+    matches!(command, TypedRuntimeCommand::Sync)
 }
 
 // A complete 60-second helper audit plus the existing 15-second Stop reserve.
@@ -10344,6 +10423,7 @@ impl Backend for PndrOwnerBackend {
             TypedRuntimeCommand::ContactPayment { operation: Command::Confirm { .. } }
         );
         let acquisition = acquisition_command(&request.command);
+        let requires_current = crate::native_chain_trust::requires_current(&request.command);
         if !self.config.s18_peer_intake
             && matches!(
                 request.command,
@@ -10361,15 +10441,21 @@ impl Backend for PndrOwnerBackend {
             response.command_id = request.command.command_id().map(str::to_owned);
             return Ok(response);
         }
-        if self.current_chain_selected()
-            && crate::native_chain_trust::requires_current(&request.command)
-            && self.chain_dispatch_for_acquisition(acquisition).is_err()
-        {
-            if confirming {
-                eprintln!("PNDR_CONFIRM stage=execute_chain status=FAIL class=current_chain");
+        let installed_admission = if self.current_chain_selected() && requires_current {
+            match self.chain_dispatch_for_acquisition(acquisition) {
+                Ok(chain) => chain.filter(|_| self.config.installed_chain),
+                Err(_) => {
+                    if confirming {
+                        eprintln!(
+                            "PNDR_CONFIRM stage=execute_chain status=FAIL class=current_chain"
+                        );
+                    }
+                    return Ok(RuntimeResponse::refused(ResponseCode::ChainTrustGuarded));
+                }
             }
-            return Ok(RuntimeResponse::refused(ResponseCode::ChainTrustGuarded));
-        }
+        } else {
+            None
+        };
         if self.recovered_observation
             && !self
                 .recovered_observation_command(&request.command)
@@ -10520,10 +10606,14 @@ impl Backend for PndrOwnerBackend {
         }
         // A wire grant is exact consent, never chain authority. Current-profile
         // commands must match the selected sealed F snapshot after any wait.
-        if self.current_chain_selected()
-            && crate::native_chain_trust::requires_current(&request.command)
-            && self.chain_dispatch_for_acquisition(acquisition).is_err()
-        {
+        let refreshed_chain = match installed_admission.as_ref() {
+            Some(chain) => self.check_installed_admission(chain),
+            None if self.current_chain_selected() && requires_current => {
+                self.chain_dispatch().map(|_| ())
+            }
+            None => Ok(()),
+        };
+        if refreshed_chain.is_err() {
             if confirming {
                 eprintln!("PNDR_CONFIRM stage=refreshed_chain status=FAIL class=current_chain");
             }
@@ -10542,9 +10632,10 @@ impl Backend for PndrOwnerBackend {
                 }
             );
         let admitted_native_swap_review = match self.authority.as_ref() {
-            Some(gate) if !native_dispatch_admits => match gate.admit_runtime_with_native_swap_review(
+            Some(gate) if !native_dispatch_admits => match gate.admit_runtime_at_epoch(
                 self.authorization.as_ref(),
                 &request.command,
+                installed_admission.as_ref().map(ChainDispatch::epoch),
             ) {
                 Ok(review) => review,
                 Err(_) => {
@@ -10557,15 +10648,16 @@ impl Backend for PndrOwnerBackend {
             _ => None,
         };
         if self.current_chain_selected()
-            && (!self.config.installed_chain
-                || crate::native_chain_trust::requires_current(&request.command))
+            && (!self.config.installed_chain || requires_current)
             && matches!(
                 crate::interactive_authority::classify(&request.command),
                 crate::interactive_authority::ActionClass::Ordinary
                     | crate::interactive_authority::ActionClass::Sensitive
             )
         {
-            if let Err(error) = self.stage_chain_work(&request.command) {
+            if let Err(error) =
+                self.stage_chain_work(&request.command, installed_admission.as_ref())
+            {
                 if confirming {
                     eprintln!("PNDR_CONFIRM stage=effect_epoch status=FAIL class=current_chain");
                 }
@@ -10577,7 +10669,12 @@ impl Backend for PndrOwnerBackend {
                 return Ok(RuntimeResponse::refused(code));
             }
         }
-        let requires_current = crate::native_chain_trust::requires_current(&request.command);
+        if installed_admission
+            .as_ref()
+            .is_some_and(|chain| self.check_installed_admission(chain).is_err())
+        {
+            return Ok(RuntimeResponse::refused(ResponseCode::ChainTrustGuarded));
+        }
         let fixed_create = matches!(
             &request.command,
             TypedRuntimeCommand::ContactPayment {
@@ -10585,7 +10682,7 @@ impl Backend for PndrOwnerBackend {
             }
         );
         self.admitted_native_swap_review = admitted_native_swap_review;
-        let result = self.commands(request.command);
+        let result = self.commands(request.command, installed_admission.as_ref());
         self.admitted_native_swap_review = None;
         if recovery_targeted && result.is_err() {
             // A refused attempt on the authorized command also exhausts the
@@ -10605,10 +10702,14 @@ impl Backend for PndrOwnerBackend {
             refreshed.is_ok()
         );
         refreshed.map_err(|error| terminal_backend_error("execute_after_refresh", &error))?;
-        if self.current_chain_selected()
-            && requires_current
-            && self.chain_dispatch_for_acquisition(acquisition).is_err()
-        {
+        let current_after_effect = match installed_admission.as_ref() {
+            Some(chain) => self.check_installed_admission(chain),
+            None if self.current_chain_selected() && requires_current => {
+                self.chain_dispatch().map(|_| ())
+            }
+            None => Ok(()),
+        };
+        if current_after_effect.is_err() {
             if confirming {
                 eprintln!("PNDR_CONFIRM stage=reply_chain status=FAIL class=current_chain");
             }
@@ -10683,15 +10784,7 @@ impl Backend for PndrOwnerBackend {
         }
         // No current permission survives an expiry or selected trust change.
         // Refusal leaves original operations and their input locks intact.
-        let acquisition = self
-            .pending
-            .as_ref()
-            .is_none_or(|pending| pending.phase == Phase::Deferred)
-            && !self.staking_busy()
-            && (self.pending_request.is_none() || self.request_deferred)
-            && self.control_jobs.active_plan().is_none()
-            && self.snapshot_jobs.active_plan().is_none();
-        let chain = match self.chain_dispatch_for_acquisition(acquisition) {
+        let chain = match self.chain_dispatch() {
             Ok(chain) => chain,
             Err(_) => {
                 self.note_confirm_work_block(ConfirmWorkBlock::CurrentChain);
@@ -11729,14 +11822,8 @@ impl Backend for PndrOwnerBackend {
             self.staking_inflight = None;
             return Ok(Apply::DeferredRetained);
         }
-        let acquisition = matches!(
-            &result,
-            WorkerResult::Network(Ok(OwnerNetworkResult::Discovered(_)
-                | OwnerNetworkResult::Request { command: None, .. }))
-        ) || (ticket.id == self.policy_id
-            && matches!(&result, WorkerResult::Network(Err(_))));
         if self.current_chain_selected()
-            && !matches!(self.chain_dispatch_for_acquisition(acquisition), Ok(Some(chain)) if self.chain_work_epoch == Some(chain.epoch))
+            && !matches!(self.chain_dispatch(), Ok(Some(chain)) if self.chain_work_epoch == Some(chain.epoch))
         {
             self.staking_inflight = None;
             return Ok(Apply::DeferredRetained);
@@ -12088,9 +12175,7 @@ impl Backend for PndrOwnerBackend {
                         )?;
                     }
                     if self.config.installed_chain {
-                        let chain = self
-                            .chain_dispatch_for_acquisition(true)?
-                            .ok_or(WalletError::RecoveryGuarded)?;
+                        let chain = self.chain_dispatch()?.ok_or(WalletError::RecoveryGuarded)?;
                         if self.chain_work_epoch != Some(chain.epoch) {
                             return Err(WalletError::RecoveryGuarded);
                         }
@@ -12155,7 +12240,7 @@ impl Backend for PndrOwnerBackend {
         );
         refreshed.map_err(|_| ActorError::Backend)?;
         if self.current_chain_selected()
-            && !matches!(self.chain_dispatch_for_acquisition(acquisition), Ok(Some(chain)) if self.chain_work_epoch == Some(chain.epoch))
+            && !matches!(self.chain_dispatch(), Ok(Some(chain)) if self.chain_work_epoch == Some(chain.epoch))
         {
             return Ok(Apply::DeferredRetained);
         }

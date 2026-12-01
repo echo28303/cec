@@ -1292,6 +1292,10 @@ impl CompletedReplay {
             .map(|entry| entry.entry_id())
             .map_err(ReplayError::from)
     }
+    pub fn native_tip(&self) -> Result<Id, ReplayError> {
+        self.prefix.block_hash()
+    }
+
     pub fn authenticated_native_cursor(&mut self) -> Result<(Id, Id), ReplayError> {
         let block = self.prefix.block_hash()?;
         let parent = if self.height() <= 1 {

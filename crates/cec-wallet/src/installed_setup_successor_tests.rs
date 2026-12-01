@@ -207,3 +207,140 @@ fn signed_successor_review_refuses_replaced_proposal_signature_and_receiver_sele
         Err(WalletError::RecoveryGuarded)
     ));
 }
+
+#[test]
+#[ignore = "requires independently selected S20 public history and H11/H44 pins"]
+fn installed_refresh_authenticates_both_signed_pin_envelopes() {
+    let selected = PathBuf::from(std::env::var_os("CEC_S20_FUNDING_ANCESTOR_CASE").unwrap());
+    assert!(selected.is_absolute() && selected == selected.canonicalize().unwrap());
+    let fixture: Value =
+        serde_json::from_slice(&fs::read(selected.join("selection.json")).unwrap()).unwrap();
+    let field = |name: &str| serde_json::from_value::<Id>(fixture[name].clone()).unwrap();
+    let scratch = Admission::new();
+    let admission = Admission(scratch.0.join("admission"));
+    crate::secret_store::create_private_dir(&admission.0).unwrap();
+    let guard = scratch.0.join("guard");
+    crate::secret_store::create_private_dir(&guard).unwrap();
+    let issuer = SigningKey::from_bytes(&[31; 32]);
+    let unselected = SigningKey::from_bytes(&[32; 32]);
+    let helper = selected.join("cec-engine-observer");
+    let engine = selected.join("engine-genesis.json");
+    let profile = NamProfileFiles::load(&selected.join("profile")).unwrap();
+    let authorization = fs::read(selected.join("pndr-local-authorization.json")).unwrap();
+    assert_eq!(digest(&authorization), field("permit"));
+    assert_eq!(digest(&fs::read(&helper).unwrap()), field("observer"));
+    let genesis = Arc::new(
+        ApplicationGenesis::load_dpos_s06_local(
+            &helper,
+            &engine,
+            field("engine"),
+            field("configuration"),
+            profile.artifacts(),
+            profile.trust(),
+            &authorization,
+        )
+        .unwrap(),
+    );
+    let permit = genesis
+        .ledger()
+        .descriptor()
+        .local_pndr_authorization()
+        .unwrap();
+    let binding = managed::verify(&permit.manifest()["pndr_binding"]).unwrap();
+    let now = now_seconds();
+    let mut install = InstalledSetup {
+        installation: scratch.0.join("desktop"),
+        owner: scratch.0.join("owner"),
+        run: scratch.0.clone(),
+        engine,
+        history: selected.join("history"),
+        helper,
+        history_manifest: [0; 32],
+        history_tip: field("original_ancestor"),
+        history_helper: field("observer"),
+        binding,
+        genesis,
+        selection: INSTALLATION,
+        signer: issuer.verifying_key(),
+        clock_seconds: now - 3_720,
+        managed: Some(ManagedSelection {
+            live_history: selected.join("history"),
+            funded_until: now - 120,
+            require_initial_receiver_discovery: true,
+            require_reviewed_change: false,
+        }),
+    };
+
+    // Reuse the actual successor parser and issuer signature. The separate
+    // guarded signed-history test checks the genuine original/funding cuts.
+    admission.sign(&proposal(now - 120, now + 450), &issuer);
+    let (proposed, selected_sha, signature) =
+        Proposal::read(&admission.0, &issuer.verifying_key()).unwrap();
+    let renewal = TermSuccessor::from_proposal(proposed, selected_sha, signature).unwrap();
+    admission.sign(&proposal(now - 120, now + 451), &issuer);
+    let (proposed, different_sha, signature) =
+        Proposal::read(&admission.0, &issuer.verifying_key()).unwrap();
+    let different_renewal =
+        TermSuccessor::from_proposal(proposed, different_sha, signature).unwrap();
+
+    let old = fs::read(selected.join("independent-pin-11.json")).unwrap();
+    let next = fs::read(selected.join("independent-pin-44.json")).unwrap();
+    assert_eq!(digest(&old), field("initial_pin"));
+    assert_eq!(digest(&next), field("current_pin"));
+
+    for (term, raw, substituted) in [
+        (None, old.as_slice(), next.as_slice()),
+        (Some(&renewal), next.as_slice(), old.as_slice()),
+    ] {
+        let (tag, file) = if term.is_some() {
+            (PIN_TAG, "successor-01-current-pin.json")
+        } else {
+            (MANAGED_HEADER_PIN_TAG, "current-pin.json")
+        };
+        let mut message = tag.to_vec();
+        message.extend(INSTALLATION);
+        if let Some(term) = term {
+            message.extend(term.view.proposal_sha256);
+        }
+        message.extend(digest(raw));
+        let write = |pin: &[u8], signer: &SigningKey| {
+            let envelope = json!({
+                "pin_b64": cec_api::encode(pin),
+                "signature_hex": hex::encode(signer.sign(&message).to_bytes()),
+            });
+            admission.write(file, &serde_json::to_vec(&envelope).unwrap());
+        };
+        write(raw, &issuer);
+        assert!(matches!(
+            install.current_pin(&guard, term, false).unwrap().mode,
+            GuardMode::Open
+        ));
+        assert!(
+            install
+                .current_pin(&guard.join("missing"), term, false)
+                .is_err()
+        );
+        if term.is_some() {
+            assert!(matches!(
+                install.current_pin(&guard, Some(&different_renewal), false),
+                Err(WalletError::History)
+            ));
+        }
+        install.selection = [90; 32];
+        assert!(matches!(
+            install.current_pin(&guard, term, false),
+            Err(WalletError::History)
+        ));
+        install.selection = INSTALLATION;
+        write(raw, &unselected);
+        assert!(matches!(
+            install.current_pin(&guard, term, false),
+            Err(WalletError::History)
+        ));
+        write(substituted, &issuer);
+        assert!(matches!(
+            install.current_pin(&guard, term, false),
+            Err(WalletError::History)
+        ));
+    }
+}

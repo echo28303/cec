@@ -76,11 +76,13 @@ The installed payment owner may use an independently signed pin after an
 explicit acquisition encounters concrete observation expiry. Recovery verifies
 the candidate prefix and successor, enrolled checkpoint and any selected
 funding-settlement successor before durable guard selection. The last checked
-clock and signed continuity floors still apply on refusal. The owner and
-workspace are checked around replay and publication. Currentness is sampled
-again after slow work and grants issued under the earlier chain epoch remain
-retired. The exact service admission and its deadline continue to govern
-the active actor.
+clock and signed continuity floors still apply on refusal. Replay and stage synchronization finish before the owner admits the atomic
+guard rename under the live workspace, session and service deadline. A clean
+refusal before the rename discards only that staged candidate. Currentness is
+sampled again after durable confirmation. Grants issued under the earlier
+chain epoch remain retired. Sync can catch up to the independently verified
+private checkpoint, while incoming Discover requires the actor's exact current
+cut before importing.
 
 A small `chain-trust-binding` stores only the selected host continuity path and
 chain identity. It duplicates no accepted fork, anchor or clock floor. Initial

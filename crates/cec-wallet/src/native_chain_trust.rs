@@ -307,6 +307,25 @@ impl NativeChainTrust {
             (ledger.height(), ledger.state_hash(), ledger.root())
         })?)
     }
+    /// Include the verified native block so managed scans can bind their overlap
+    /// to the exact signed cut, even if their retained private state is ahead.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn startup_cut_block(
+        &self,
+        genesis: &ApplicationGenesis,
+    ) -> Result<(u64, Id, Id, Id)> {
+        let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
+        let Live { trust, clock, .. } = &mut *live;
+        trust.matches_genesis(genesis)?;
+        trust
+            .with_current(clock, |ledger| {
+                ledger
+                    .block_context()
+                    .engine_hash
+                    .map(|block| (ledger.height(), ledger.state_hash(), ledger.root(), block))
+            })?
+            .ok_or(NativeTrustError::Snapshot)
+    }
     pub(crate) fn check_snapshot(
         &self,
         genesis: &ApplicationGenesis,
@@ -697,7 +716,7 @@ impl NativeChainTrust {
         height: u64,
         deadline: Instant,
     ) -> Result<()> {
-        self.renew_guarded(engine, blocks, height, deadline, || true)
+        self.renew_guarded(engine, blocks, height, deadline, || true, |select| select())
     }
 
     pub(crate) fn renew_guarded(
@@ -707,6 +726,9 @@ impl NativeChainTrust {
         height: u64,
         deadline: Instant,
         still_current: impl Fn() -> bool,
+        commit_current: impl FnOnce(
+            &mut dyn FnMut() -> std::result::Result<(), ClientTrustError>,
+        ) -> std::result::Result<(), ClientTrustError>,
     ) -> Result<()> {
         if !still_current() {
             return Err(NativeTrustError::Session);
@@ -723,6 +745,7 @@ impl NativeChainTrust {
                 clock,
                 deadline,
                 &still_current,
+                commit_current,
             )
             .map_err(transition_error)?;
         #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]
@@ -736,7 +759,7 @@ impl NativeChainTrust {
         }
     }
     pub(crate) fn rebootstrap(&self, input: &NativeTrustInput, deadline: Instant) -> Result<()> {
-        self.rebootstrap_guarded(input, deadline, || true)
+        self.rebootstrap_guarded(input, deadline, || true, |select| select())
     }
 
     pub(crate) fn rebootstrap_guarded(
@@ -744,6 +767,9 @@ impl NativeChainTrust {
         input: &NativeTrustInput,
         deadline: Instant,
         still_current: impl Fn() -> bool,
+        commit_current: impl FnOnce(
+            &mut dyn FnMut() -> std::result::Result<(), ClientTrustError>,
+        ) -> std::result::Result<(), ClientTrustError>,
     ) -> Result<()> {
         if input.helper != self.helper || input.guard != self.guard {
             return Err(NativeTrustError::Provisioning);
@@ -774,6 +800,7 @@ impl NativeChainTrust {
                 deadline,
                 ancestors,
                 &still_current,
+                commit_current,
             )
             .map_err(transition_error)?;
         #[cfg(all(target_os = "linux", feature = "s10-local-node-test"))]

@@ -7337,6 +7337,54 @@ impl PndrOwnerServices {
         self.advance_history(wallet, view, height, deadline)
     }
 
+    /// Catch up to the independently selected native F before extending it.
+    /// Use the existing signed mirror and protected coherent history installer.
+    pub(crate) fn advance_installed_history(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        chain: &crate::pndr_owner_backend::ChainDispatch,
+        deadline: Instant,
+    ) -> Result<()> {
+        if !self.is_w16_w20_s07_history() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let catch_up = view.height() < chain.height();
+        let target = if catch_up {
+            chain.check()?;
+            chain.height()
+        } else {
+            chain.check_installed_sync_base(view)?;
+            self.available_w16_w20_s06_history(view.height())
+        };
+        if target > view.height() {
+            self.config.history_helper.open()?;
+            *view = pndr_import_history::advance_until_checked(
+                wallet,
+                &self.genesis,
+                &HistoryPaths {
+                    helper: &self.config.history_helper.path,
+                    engine_genesis: &self.config.engine_genesis,
+                    blocks: &self.config.history_blocks,
+                    pages: &self.config.public_pages,
+                },
+                target,
+                deadline,
+                &|completed| {
+                    if catch_up {
+                        chain.check_completed(completed)
+                    } else {
+                        chain.check()
+                    }
+                },
+            )?;
+        } else {
+            wallet.refresh_view(view)?;
+        }
+        chain.check_installed_sync_base(view)?;
+        self.reconcile_history_inclusions(wallet, view, deadline, None, Some(chain))
+    }
+
     fn available_w16_w20_s06_history(&self, mut height: u64) -> u64 {
         let maximum = cec_core::pndr_s28_capacity::DposS06Local::MAX_NATIVE_HEIGHT;
         while height + 1 < maximum
@@ -7930,6 +7978,17 @@ impl PndrOwnerServices {
         original: Option<Id>,
     ) -> Result<()> {
         self.advance_history_prefix(wallet, view, height, deadline, fetch_original)?;
+        self.reconcile_history_inclusions(wallet, view, deadline, original, None)
+    }
+
+    fn reconcile_history_inclusions(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        deadline: Instant,
+        original: Option<Id>,
+        chain: Option<&crate::pndr_owner_backend::ChainDispatch>,
+    ) -> Result<()> {
         // Replay establishes genuine native inclusion, but does not itself
         // retire a sender's private operation/input locks. Obtain the ordinary
         // checked token for each exact S25 outbox that the verified view applied.
@@ -8011,6 +8070,9 @@ impl PndrOwnerServices {
                     &self.genesis.crypto(),
                     operation.native_command,
                 )?;
+                if let Some(chain) = chain {
+                    chain.check_installed_sync_base(view)?;
+                }
                 wallet.pndr_complete_nam_changes(
                     view,
                     included,

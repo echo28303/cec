@@ -466,6 +466,7 @@ impl GuardedClientTrust {
             clock,
             deadline,
             || true,
+            |select| select(),
         )
     }
 
@@ -479,18 +480,25 @@ impl GuardedClientTrust {
         clock: &mut impl ClientClock,
         deadline: Instant,
         still_current: impl FnOnce() -> bool,
+        commit_current: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<()> {
-        self.select_candidate(clock, still_current, true, |trust, monitored| {
-            trust.renew_candidate(
-                genesis,
-                helper,
-                engine,
-                blocks,
-                header_height,
-                monitored,
-                deadline,
-            )
-        })
+        self.select_candidate(
+            clock,
+            still_current,
+            commit_current,
+            true,
+            |trust, monitored| {
+                trust.renew_candidate(
+                    genesis,
+                    helper,
+                    engine,
+                    blocks,
+                    header_height,
+                    monitored,
+                    deadline,
+                )
+            },
+        )
     }
 
     pub fn rebootstrap(
@@ -513,6 +521,7 @@ impl GuardedClientTrust {
             deadline,
             &[],
             || true,
+            |select| select(),
         )
     }
 
@@ -529,19 +538,28 @@ impl GuardedClientTrust {
         deadline: Instant,
         ancestors: &[(u64, Id)],
         still_current: impl FnOnce() -> bool,
+        commit_current: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<()> {
-        self.select_candidate(clock, still_current, false, |trust, monitored| {
-            let candidate = trust
-                .rebootstrap_candidate(genesis, helper, engine, blocks, pin, monitored, deadline)?;
-            require_ancestors(&candidate.replay, candidate.anchor, ancestors)?;
-            Ok(candidate)
-        })
+        self.select_candidate(
+            clock,
+            still_current,
+            commit_current,
+            false,
+            |trust, monitored| {
+                let candidate = trust.rebootstrap_candidate(
+                    genesis, helper, engine, blocks, pin, monitored, deadline,
+                )?;
+                require_ancestors(&candidate.replay, candidate.anchor, ancestors)?;
+                Ok(candidate)
+            },
+        )
     }
 
     fn select_candidate<C: ClientClock>(
         &mut self,
         clock: &mut C,
         still_current: impl FnOnce() -> bool,
+        commit_current: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
         require_old_current: bool,
         verify: impl FnOnce(&mut ClientTrust, &mut FloorClock<'_, C>) -> Result<ClientTrust>,
     ) -> Result<()> {
@@ -565,14 +583,52 @@ impl GuardedClientTrust {
             let record = Record::from_trust(&candidate, self.selected.next_revision()?, now)?;
             Ok((candidate, record))
         })();
-        let (candidate, record) = match result {
+        let (mut candidate, record) = match result {
             Ok(value) => value,
             Err(error) => {
                 return refuse(&mut self.files, &mut self.selected, monitored.high, error);
             }
         };
-        self.select_record(record)?;
+        let raw = record.encode()?;
+        self.files.stage_candidate(&raw)?;
+        let mut entered = false;
+        let mut selection_checked = false;
+        let mut renamed = false;
+        // Prepare and synchronize the stage outside lifecycle admission. The
+        // owning workspace and session protect the freshness sample and rename.
+        let result = commit_current(&mut || {
+            if std::mem::replace(&mut entered, true) {
+                return Err(ClientTrustError::Retired);
+            }
+            self.files.check_candidate_current(&raw)?;
+            selection_checked = true;
+            let now = candidate.read_clock(&mut monitored)?;
+            if require_old_current {
+                self.trust.anchor.usable(now)?;
+            }
+            candidate.anchor.usable(now)?;
+            selection_checked = false;
+            self.files.rename_candidate()?;
+            renamed = true;
+            Ok(())
+        });
+        if !renamed {
+            let error = result.err().unwrap_or(ClientTrustError::Retired);
+            if !entered || selection_checked {
+                // No rename was attempted and the exact stage is still ours.
+                self.files.discard_candidate(&raw)?;
+                return refuse(&mut self.files, &mut self.selected, monitored.high, error);
+            }
+            // A storage error preserves the exact recovery state and poisons
+            // the live handle. Do not reinterpret it as a clean refusal.
+            return Err(error);
+        }
+        self.files.confirm_candidate(&raw)?;
+        self.selected = record;
         self.trust = candidate;
+        if let Err(error) = result {
+            return refuse(&mut self.files, &mut self.selected, monitored.high, error);
+        }
         self.observe(monitored.source).map(|_| ())
     }
 

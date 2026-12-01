@@ -375,7 +375,10 @@ impl ClientGuardFiles {
         Ok(())
     }
     pub(crate) fn select(&mut self, candidate: &[u8]) -> Result<()> {
-        let result = self.select_inner(candidate);
+        self.mutate(|files| files.select_inner(candidate))
+    }
+    fn mutate(&mut self, update: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let result = update(self);
         if result.is_err() {
             self.poisoned = true;
         }
@@ -392,6 +395,19 @@ impl ClientGuardFiles {
         if self.selected() == Some(candidate) {
             return self.sync_selected(candidate);
         }
+        self.stage_inner(candidate)?;
+        self.finish_selection(candidate)
+    }
+    pub(super) fn stage_candidate(&mut self, candidate: &[u8]) -> Result<()> {
+        self.mutate(|files| {
+            files.check_current()?;
+            if files.pending.is_some() {
+                return Err(Error::Recovery);
+            }
+            files.stage_inner(candidate)
+        })
+    }
+    fn stage_inner(&mut self, candidate: &[u8]) -> Result<()> {
         let frame = Frame::new(self.selected().map(payload_hash), candidate)?;
         let mut file = OpenOptions::new()
             .write(true)
@@ -419,14 +435,22 @@ impl ClientGuardFiles {
         if std::mem::take(&mut self.fail_after_stage) {
             return Err(Error::Uncertain);
         }
-        self.finish_selection(candidate)
+        Ok(())
+    }
+    /// Retire only the exact stage prepared by this handle, before any rename
+    /// was attempted. An interrupted removal remains an ordinary guard error.
+    pub(super) fn discard_candidate(&mut self, expected: &[u8]) -> Result<()> {
+        self.mutate(|files| {
+            files.check_current()?;
+            files.check_candidate(expected)?;
+            fs::remove_file(child(&files.directory, "stage"))?;
+            files.directory.sync_all()?;
+            files.pending = None;
+            files.check_current()
+        })
     }
     pub(crate) fn recover_exact(&mut self, expected: &[u8]) -> Result<()> {
-        let result = self.recover_inner(expected);
-        if result.is_err() {
-            self.poisoned = true;
-        }
-        result
+        self.mutate(|files| files.recover_inner(expected))
     }
     fn recover_inner(&mut self, expected: &[u8]) -> Result<()> {
         self.check_current()?;
@@ -461,13 +485,42 @@ impl ClientGuardFiles {
         self.finish_selection(expected)
     }
     fn finish_selection(&mut self, expected: &[u8]) -> Result<()> {
+        self.check_candidate_current_inner(expected)?;
+        self.rename_candidate_inner()?;
+        self.confirm_candidate_inner(expected)
+    }
+    pub(super) fn check_candidate_current(&mut self, expected: &[u8]) -> Result<()> {
+        self.mutate(|files| files.check_candidate_current_inner(expected))
+    }
+    fn check_candidate(&self, expected: &[u8]) -> Result<&Loaded> {
+        self.pending
+            .as_ref()
+            .filter(|stage| stage.frame.payload == expected)
+            .ok_or(Error::Recovery)
+    }
+    fn check_candidate_current_inner(&self, expected: &[u8]) -> Result<()> {
         self.check_current()?;
+        self.check_candidate(expected)?;
+        Ok(())
+    }
+    /// The caller holds uninterrupted ownership from check_candidate_current
+    /// through its final clock sample and this single selection syscall.
+    pub(super) fn rename_candidate(&mut self) -> Result<()> {
+        self.mutate(Self::rename_candidate_inner)
+    }
+    fn rename_candidate_inner(&mut self) -> Result<()> {
         fs::rename(
             child(&self.directory, "stage"),
             child(&self.directory, "selected"),
         )?;
+        Ok(())
+    }
+    pub(super) fn confirm_candidate(&mut self, expected: &[u8]) -> Result<()> {
+        self.mutate(|files| files.confirm_candidate_inner(expected))
+    }
+    fn confirm_candidate_inner(&mut self, expected: &[u8]) -> Result<()> {
         // Keep the actual staged inode through rename, sync and exact readback.
-        let stage = self.pending.as_ref().ok_or(Error::Recovery)?;
+        let stage = self.check_candidate(expected)?;
         stage.file.sync_all()?;
         self.directory.sync_all()?;
         let selected = read_named(&self.directory, "selected")?.ok_or(Error::Missing)?;

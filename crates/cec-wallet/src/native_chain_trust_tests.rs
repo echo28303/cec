@@ -288,9 +288,46 @@ fn expired_live_trust_requires_both_signed_ancestors_before_selection() {
         ..selected.initial_anchor_time
     };
     let chain = test_bootstrap_clock(initial_now, || {
-        NativeChainTrust::bootstrap(genesis, &initial, deadline())
+        NativeChainTrust::bootstrap(genesis.clone(), &initial, deadline())
     })
     .unwrap();
+    let (wallet, session) =
+        crate::native_session::NativeWallet::test_chain_transition_session(&root);
+    wallet
+        .authority
+        .install_chain(&session, chain.clone())
+        .unwrap();
+    let command = crate::runtime_ipc::TypedRuntimeCommand::ContactPayment {
+        operation: crate::pndr_api::Command::Continue {
+            command_id: "e7".repeat(16),
+        },
+    };
+    let approve = || {
+        let preview = wallet
+            .authority
+            .preview_runtime(&session, &command)
+            .unwrap();
+        wallet
+            .authority
+            .approve_ordinary(&session, &preview)
+            .unwrap()
+    };
+    let approved = approve();
+    wallet
+        .authority
+        .check_runtime_grant(&approved, &command)
+        .unwrap();
+    let held = crate::pndr_owner_backend::ChainDispatch::capture_startup(
+        wallet.authority.clone(),
+        genesis.clone(),
+    )
+    .unwrap();
+    wallet
+        .authority
+        .admit_runtime_at_epoch(Some(&approve()), &command, Some(held.epoch()))
+        .unwrap();
+    // One command has consumed its grant but has not staged work. Another
+    // grant still waits to be used. Neither may cross into the recovered cut.
     let observed = chain.observe().unwrap();
     assert_eq!(observed.state_height(), 10);
     let expiry = observed.expires_at();
@@ -298,13 +335,12 @@ fn expired_live_trust_requires_both_signed_ancestors_before_selection() {
         seconds: expiry.seconds - 1,
         ..expiry
     };
-    chain
-        .live
-        .lock()
-        .unwrap()
-        .clock
-        .test_samples
-        .extend([just_before, just_before, expiry]);
+    chain.live.lock().unwrap().clock.test_samples.extend([
+        just_before,
+        just_before,
+        just_before,
+        expiry,
+    ]);
     let guard_path = guard.join("selected");
     let before_renew = fs::read(&guard_path).unwrap();
     assert!(matches!(
@@ -362,12 +398,23 @@ fn expired_live_trust_requires_both_signed_ancestors_before_selection() {
         assert_eq!(fs::read(&guard_path).unwrap(), before);
         assert!(!guard.join("stage").exists());
     }
-    let still_selected = std::cell::Cell::new(true);
     let successor = next(selected.funding_ancestor);
+    // Departure wins after verified bytes reached the exact guard stage. The
+    // protected commit is never admitted, and retry keeps the same live handle.
     assert!(matches!(
-        chain.rebootstrap_guarded(&successor, deadline(), || still_selected.replace(false)),
+        chain.rebootstrap_guarded(
+            &successor,
+            deadline(),
+            || true,
+            |_select| {
+                assert!(guard.join("stage").exists());
+                assert_eq!(fs::read(&guard_path).unwrap(), before);
+                Err(ClientTrustError::Retired)
+            }
+        ),
         Err(NativeTrustError::Session)
     ));
+    assert!(!guard.join("stage").exists());
     assert_eq!(fs::read(&guard_path).unwrap(), before);
     assert!(matches!(
         chain.observe(),
@@ -379,8 +426,38 @@ fn expired_live_trust_requires_both_signed_ancestors_before_selection() {
     ));
     assert_eq!(fs::read(&guard_path).unwrap(), before);
 
-    chain.rebootstrap(&successor, deadline()).unwrap();
-    let current = chain.observe().unwrap();
+    let current = wallet
+        .transition_installed_chain_trust(&session, |selected| {
+            selected.rebootstrap_guarded(
+                &successor,
+                deadline(),
+                || true,
+                |commit| {
+                    wallet
+                        .authority
+                        .publish_session(&session, commit)
+                        .map_err(|_| ClientTrustError::Retired)?
+                },
+            )
+        })
+        .unwrap();
+    assert!(
+        held.check().is_err(),
+        "consumed old grant must fail its retained staging epoch"
+    );
+    assert!(
+        wallet
+            .authority
+            .check_runtime_grant(&approved, &command)
+            .is_err()
+    );
+    assert!(
+        wallet
+            .authority
+            .admit_runtime_at_epoch(Some(&approved), &command, Some(held.epoch()),)
+            .is_err()
+    );
+    wallet.authority.check_session(&session).unwrap();
     assert_eq!(current.state_height(), 43);
     let current_expiry = current.expires_at();
     let observed = serde_json::to_value(current).unwrap();
@@ -399,6 +476,7 @@ fn expired_live_trust_requires_both_signed_ancestors_before_selection() {
         Err(NativeTrustError::Verification(ClientTrustError::Guard(_)))
     ));
     assert_eq!(fs::read(&guard_path).unwrap(), selected_bytes);
+    drop(wallet);
     drop(chain);
     fs::remove_dir_all(guard).unwrap();
 }
