@@ -3216,9 +3216,11 @@ impl SelectedOwner {
         observation.sources.check()?;
         #[cfg(feature = "pndr-local-network-candidate")]
         {
-            use crate::native_receiving::successor::{RECORD, RECORD_MAX};
-            observation.sources.add_record(self.directory.join(RECORD))?;
-            observation.managed_successor = read(&observation.sources, RECORD, RECORD_MAX)?;
+            use crate::native_receiving::successor;
+            let path = self.directory.join(successor::RECORD);
+            observation.sources.add_record(path.clone())?;
+            observation.managed_successor = successor::read_selected(&path, &self.records)?;
+            observation.sources.check()?;
         }
         self.with_kit_custody(&trust, |custody| {
             crate::pndr_recovery_kit::SoftwareRecoveryKitV1::check_protected(

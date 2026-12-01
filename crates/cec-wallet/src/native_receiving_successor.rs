@@ -4,18 +4,59 @@ use crate::{
     Id, Result, WalletError,
     native_receiving::ManagedReceivingResult,
     native_share::encode_complete_receiving,
+    private_authority_store::read_selected_protected,
+    protected_records::{OVERHEAD, RecordPurpose, SelectedRecordKey},
     receiving_package::{ReceivingPackage, encode_history},
+    secret_store::read_private,
 };
 use cec_crypto::{
     pndr_contacts::{BUNDLE_BODY_LEN, ContactPublicKey},
     pndr_nd1::Context,
 };
 use sha2::{Digest, Sha256};
+use std::{fs, io, path::Path};
+use zeroize::Zeroizing;
 
 pub(crate) const RECORD: &str = "s22-installed-receiving-successor";
 const TAG: &[u8] = b"CEC-GUI-S22-INSTALLED-RECEIVING-SUCCESSOR\x01";
 const HEADER: usize = TAG.len() + 6 * 32;
 pub(crate) const RECORD_MAX: usize = HEADER + BUNDLE_BODY_LEN + 64;
+
+pub(crate) fn read_intent(path: &Path, key: &SelectedRecordKey) -> Result<Option<Vec<u8>>> {
+    let lock = path.with_extension("authority-lock");
+    match fs::symlink_metadata(&lock) {
+        Ok(_) => read_private(&lock, RECORD_MAX + OVERHEAD).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(WalletError::Io),
+    }
+}
+
+pub(crate) fn open_intent(
+    path: &Path,
+    key: &SelectedRecordKey,
+    sealed: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    key.open(path, RecordPurpose::Authority, sealed, RECORD_MAX)
+        .map_err(|_| WalletError::RecoveryGuarded)
+}
+
+/// Passive reads require a fully selected floor and the original immutable
+/// intent. A lock-only or partial initial install must be explicitly resumed.
+pub(crate) fn read_selected(
+    path: &Path,
+    key: &SelectedRecordKey,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let selected = read_selected_protected(path, RECORD_MAX, key)
+        .map_err(|_| WalletError::RecoveryGuarded)?
+        .map(Zeroizing::new);
+    if let Some(floor) = &selected {
+        let intent = read_intent(path, key)?.ok_or(WalletError::RecoveryGuarded)?;
+        if open_intent(path, key, &intent)?.as_slice() != floor.as_slice() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+    }
+    Ok(selected)
+}
 
 pub(crate) fn proposal_prefix(
     installation: Id,

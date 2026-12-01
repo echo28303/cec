@@ -5,7 +5,7 @@ use crate::{
     native_network::ViewToken,
     native_receiving::{now, successor as receiving},
     pndr_send_contact::CheckedReceivingPolicy,
-    private_authority_store::{accept_protected, read_selected_protected},
+    private_authority_store::{accept_protected, read_protected},
     protected_records::{OVERHEAD, RecordPurpose, SelectedRecordKey},
 };
 use cec_crypto::{
@@ -320,9 +320,8 @@ fn retain_exact_receiving<T>(
 ) -> Result<T> {
     let limit = receiving::RECORD_MAX;
     admit()?;
-    let read =
-        || read_selected_protected(path, limit, key).map_err(|_| WalletError::RecoveryGuarded);
-    let record = match read() {
+    let read = || receiving::read_selected(path, key);
+    let (record, sealed, result) = match read() {
         Ok(Some(record)) => {
             let result = authenticate(&record)?;
             admit()?;
@@ -337,7 +336,7 @@ fn retain_exact_receiving<T>(
             fs::File::open(path.parent().ok_or(WalletError::Artifact)?)
                 .and_then(|file| file.sync_all())
                 .map_err(|_| WalletError::Io)?;
-            if read()?.as_deref() != Some(record.as_slice()) {
+            if read()?.as_deref().map(Vec::as_slice) != Some(record.as_slice()) {
                 return Err(WalletError::RecoveryGuarded);
             }
             return Ok(result);
@@ -346,21 +345,33 @@ fn retain_exact_receiving<T>(
             admit()?;
             let mut record = unsigned.to_vec();
             record.extend(sign()?);
-            Zeroizing::new(record)
+            let record = Zeroizing::new(record);
+            let result = authenticate(&record)?;
+            let sealed = key
+                .seal(path, RecordPurpose::Authority, &record, limit)
+                .map_err(|_| WalletError::RecoveryGuarded)?;
+            // Atomically seed the permanent lock inode with the complete
+            // authenticated intent. Any first-install interruption before
+            // this rename leaves no selected or undecided authority name.
+            admit()?;
+            setup::write_new(&path.with_extension("authority-lock"), &sealed)?;
+            (record, sealed, result)
         }
         Err(error) => {
-            let stage = path.with_extension("authority-stage");
-            match fs::symlink_metadata(&stage) {
-                Err(io) if io.kind() == std::io::ErrorKind::NotFound => return Err(error),
-                Err(_) => return Err(WalletError::Io),
-                Ok(_) => {}
-            }
-            let raw = crate::secret_store::read_private(&stage, limit + OVERHEAD)?;
-            key.open(path, RecordPurpose::Authority, &raw, limit)
+            let sealed = receiving::read_intent(path, key)?.ok_or(error)?;
+            let record = receiving::open_intent(path, key, &sealed)?;
+            let result = authenticate(&record)?;
+            if read_protected(path, limit, key)
                 .map_err(|_| WalletError::RecoveryGuarded)?
+                .is_some_and(|previous| previous != record.as_slice())
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            (record, sealed, result)
         }
     };
-    let result = authenticate(&record)?;
+    admit()?;
+    prepare_receiving_stage(path, &sealed)?;
     admit()?;
     accept_protected(path, &record, limit, key, |previous| {
         if previous.is_some_and(|previous| previous != record.as_slice()) {
@@ -369,7 +380,41 @@ fn retain_exact_receiving<T>(
         Ok(())
     })
     .map_err(|_| WalletError::RecoveryGuarded)?;
+    if read()?.as_deref().map(Vec::as_slice) != Some(record.as_slice()) {
+        return Err(WalletError::RecoveryGuarded);
+    }
     Ok(result)
+}
+
+fn prepare_receiving_stage(path: &Path, sealed: &[u8]) -> Result<()> {
+    let stage = path.with_extension("authority-stage");
+    match fs::symlink_metadata(&stage) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            setup::write_new(&stage, sealed)
+        }
+        Err(_) => Err(WalletError::Io),
+        Ok(_) => {
+            let staged =
+                crate::secret_store::read_private(&stage, receiving::RECORD_MAX + OVERHEAD)?;
+            if staged == sealed {
+                return Ok(());
+            }
+            // Only a strict byte prefix of the immutable authenticated
+            // intent can be repaired. A different complete or partial
+            // candidate remains untouched.
+            if !sealed.starts_with(&staged) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            crate::secret_store::atomic_replace(
+                stage.parent().ok_or(WalletError::Artifact)?,
+                stage
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or(WalletError::Artifact)?,
+                sealed,
+            )
+        }
+    }
 }
 
 #[cfg(test)]
@@ -446,7 +491,9 @@ mod tests {
             digest(&prior),
         );
         unsigned.extend(&body);
-        let read = || read_selected_protected(&path, receiving::RECORD_MAX, &key);
+        let lock = path.with_extension("authority-lock");
+        let staged = path.with_extension("authority-stage");
+        let read = || receiving::read_selected(&path, &key);
         let authenticate = |record: &[u8]| {
             if !record.starts_with(&unsigned) {
                 return Err(WalletError::RecoveryGuarded);
@@ -457,6 +504,7 @@ mod tests {
         };
         let allowed = Cell::new(false);
         let sign_calls = Cell::new(0);
+        let stop_after_intent = Cell::new(false);
         let apply = || {
             retain_exact_receiving(
                 &path,
@@ -466,6 +514,9 @@ mod tests {
                 || {
                     if !allowed.get() {
                         return Err(WalletError::RecoveryGuarded);
+                    }
+                    if stop_after_intent.get() && lock.exists() {
+                        return Err(WalletError::Io);
                     }
                     Ok(())
                 },
@@ -479,6 +530,16 @@ mod tests {
         assert_eq!(sign_calls.get(), 0);
         assert!(read().unwrap().is_none());
         allowed.set(true);
+        // Interrupt the real first installation with only the stable
+        // intent in place. No passive read can select it or open a stage.
+        stop_after_intent.set(true);
+        assert!(apply().is_err());
+        assert_eq!(sign_calls.get(), 1);
+        let intent = fs::read(&lock).unwrap();
+        assert!(read().is_err());
+        assert!(!path.exists());
+        assert!(!staged.exists());
+        stop_after_intent.set(false);
         // Drop the actual successful reply after its signed result is retained.
         drop(apply().unwrap());
         assert_eq!(sign_calls.get(), 1);
@@ -511,9 +572,10 @@ mod tests {
             )
             .is_err()
         );
-        let staged = path.with_extension("authority-stage");
-        fs::rename(&path, &staged).unwrap();
-        let staged_sealed = fs::read(&staged).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), intent);
+        fs::remove_file(&path).unwrap();
+        let partial_stage = &intent[..intent.len() / 2];
+        crate::secret_store::write_new_sync(&staged, partial_stage).unwrap();
         // The passive path refuses the interrupted selection. No main is
         // installed by reading or by a crossed renewal or parent retry.
         assert!(read().is_err());
@@ -538,14 +600,15 @@ mod tests {
             );
             assert!(result.is_err());
             assert!(!path.exists());
-            assert_eq!(fs::read(&staged).unwrap(), staged_sealed);
+            assert_eq!(fs::read(&staged).unwrap(), partial_stage);
         }
         assert_eq!(apply().unwrap().1, passive);
         assert_eq!(apply().unwrap().1, passive);
         assert_eq!(sign_calls.get(), 1);
         assert!(!staged.exists());
-        assert_eq!(read().unwrap().unwrap(), retained);
-        assert_eq!(fs::read(&path).unwrap(), staged_sealed);
+        assert_eq!(read().unwrap().unwrap().as_slice(), retained.as_slice());
+        assert_eq!(fs::read(&path).unwrap(), intent);
+        assert_eq!(fs::read(&lock).unwrap(), intent);
         assert_eq!(fs::read(&prior_path).unwrap(), prior_sealed);
         fs::remove_dir_all(&directory).unwrap();
     }

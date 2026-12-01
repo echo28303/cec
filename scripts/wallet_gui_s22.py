@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import time
 
 from cec_artifacts import Store, need, read_json, write_json
@@ -125,7 +126,9 @@ def check_selection(owner, selected, build, *, probe=None):
 
     helper, pin = purpose["native_helper_build"], purpose["native_helper"]
     role = helper["role"]
-    need(pin == selected["executable"], "S22_EXACT_NATIVE_HELPER_SELECTION")
+    current = selected["source"]
+    need(pin == selected["executable"] and helper["source"] == {key: current[key] for key in ("head", "tree")},
+         "S22_EXACT_NATIVE_HELPER_AND_CURRENT_SOURCE_SELECTION")
     immutable_role(owner, pin)
     s20.check_peer_helper_artifact(owner, role["artifact"])
     s20.exact_compiler_inputs(owner, role, matched_source(owner, helper["source"]),
@@ -138,12 +141,18 @@ def check_selection(owner, selected, build, *, probe=None):
     need(s20.record_digest(owner, binding_path, 2**20) == app["binding_sha256"],
          "S22_EXACT_ORDINARY_COMPILER_BINDING")
     binding = read_json(binding_path)
+    gui = owner.SOURCE.parent / "cec-tauri"
+    actual_gui = subprocess.check_output(["git", "-C", gui, "rev-parse", "HEAD", "HEAD^{tree}"],
+                                         text=True).splitlines()
+    app_cec = binding["source"]["cec"]
+    app_gui = binding["source"]["gui"]
     need(binding["artifact_sha256"] == app["executable"]["sha256_hex"]
          and binding["app_artifact"]["features"] == []
          and not binding["app_artifact"]["profile"]["test"]
-         and Path(binding["source"]["cec"]["root"]) == owner.SOURCE,
-         "S22_FEATURE_OFF_ORDINARY_PAIRED_SOURCE")
-    matched_source(owner, {"head": binding["source"]["cec"]["commit"], "tree": binding["source"]["cec"]["tree"]})
+         and Path(app_cec["root"]) == owner.SOURCE
+         and (app_cec["commit"], app_cec["tree"]) == (current["head"], current["tree"])
+         and Path(app_gui["root"]) == gui and actual_gui == [app_gui["commit"], app_gui["tree"]],
+         "S22_FEATURE_OFF_ORDINARY_EXACT_PAIRED_SOURCE")
     verify_focused_receipt(owner, purpose["focused_payer"])
 
 
