@@ -2595,6 +2595,9 @@ def launch_namespace(root, main, memory, selected, expected, *, record=None):
     cmd += ["--bind", str(main), str(ROOT)]
     if record is not None and record.name in s22.RECONCILIATIONS:
         cmd += ["--bind", str(record / "exchange"), str(ROOT / "exchange")]
+        if record.name == s22.reconcile_path.RECEIPT_NAME:
+            helper = read_json(record / "selection.json")["receipt_helper"]["path"]
+            cmd += ["--ro-bind", helper, helper]
     for name in (*TMP_DIRS, "admission", "desktop", "issuer", "clock"):
         cmd += ["--bind", str(memory / name), str(ROOT / name)]
     # linkat requires a single mount for both socket paths. Keep this common

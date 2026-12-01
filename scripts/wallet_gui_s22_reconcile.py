@@ -16,6 +16,7 @@ import wallet_gui_s20 as s20
 
 NAME = "s22-run01-reconcile-01"
 RENEWED_NAME = "s22-run01-reconcile-02"
+RECEIPT_NAME = "s22-run01-reconcile-03"
 SCHEMA = "cec-wallet-gui-s22-stopped-reconciliation-v1"
 ASSERTION = "AssertionError: the native Copy contains the canonical signed original identified by the ordinary Receive owner"
 KEYBOARD_ASSERTION = "AssertionError: a physical Tab reaches the named receiving renewal control with visible focus"
@@ -25,9 +26,18 @@ SCRIPT_PATHS = {
     "scripts/wallet_gui_s22_reconcile.py",
 }
 GUI_PATHS = {"scripts/s22-desktop.py", "scripts/s22-visible.py"}
+RECEIPT_INPUTS = {
+    "crates/cec-wallet/examples/send_financial.rs",
+    "crates/cec-wallet/examples/send_financial/gui_s18_installed.rs",
+    "crates/cec-wallet/examples/send_financial/gui_s22_payer.rs",
+    "crates/cec-wallet/src/s03_financial_fixture.rs",
+}
 
 
 def latest(main):
+    receipt = main / RECEIPT_NAME
+    if receipt.exists():
+        return receipt
     renewed = main / RENEWED_NAME
     return renewed if renewed.exists() else main / NAME
 
@@ -259,6 +269,89 @@ def launch_renewed(owner, s22, root):
     return owner.launch_namespace(root, main, memory, selected, expected, record=record)
 
 
+def launch_receipt(owner, s22, args):
+    root = args.backing
+    s22.check_backing(owner, root)
+    need(root.name == "gui-s22-r1-01", "S22_EXACT_RELEASED_ORIGINAL_RUN")
+    main = root / "main"
+    memory = Path("/dev/shm") / f"cec-{root.name}"
+    prior = main / RENEWED_NAME
+    record = main / RECEIPT_NAME
+    maps = read_json(root / "backing.json")
+    selected = read_json(main / "selection.json")
+    expected = maps["selection_sha256"]
+    need(s22.is_selected(selected) and Path(selected["qualification"]["backing"]) == root
+         and expected == owner.digest(main / "selection.json")
+         and maps["main"] == str(main) and maps["memory"] == str(memory) and not record.exists()
+         and not (main / "peer-renewed-settlement.json").exists()
+         and not (prior / "exchange/renewed-observed.json").exists(),
+         "S22_ONLY_STOPPED_RELEASED_ORIGINAL_WITHOUT_OBSERVATION")
+    owner.retired_namespace(prior / "namespace.json")
+    app = selected["qualification"]["ordinary_app"]
+    s22.immutable_role(owner, app["executable"])
+    s22.immutable_role(owner, selected["executable"])
+    binding = read_json(Path(app["binding_path"]))["source"]
+    need(changed_paths(owner.SOURCE, binding["cec"]["commit"]) <= SCRIPT_PATHS | RECEIPT_INPUTS
+         and changed_paths(owner.SOURCE.parent / "cec-tauri", binding["gui"]["commit"]) == GUI_PATHS,
+         "S22_ONLY_QUALIFICATION_AND_DETACHED_RECEIPT_INPUTS_CHANGED")
+    image_dir = args.helper_build
+    head, tree, compiler, revision, artifact = s20.compiler_build(owner, image_dir, s20.PEER_HELPER, args.helper_sha256)
+    s20.check_peer_helper_artifact(owner, artifact)
+    role = owner.build_roles(None, compiler, image_dir, {s20.PEER_HELPER: "setup"}, fixture=True)["setup"]
+    s20.exact_compiler_inputs(owner, role, head, {name for name in RECEIPT_INPUTS
+                                              if name.endswith("gui_s22_payer.rs")}, args.helper_sha256)
+    helper = owner.file_pin(image_dir / s20.PEER_HELPER)
+    s22.immutable_role(owner, helper)
+    carry = read_json(prior / "selection.json")
+    closed = read_json(prior / "joined.json")
+    stopped_path = prior / "native-stop.log"
+    stopped = read_json(stopped_path)
+    logs = root / "desktop-renewed-retry"
+    warm = read_json(logs / "journey.json")
+    join = read_json(logs / "native-owner-join.json")
+    observed = read_json(main / "peer-renewed-original.json")
+    approval = read_json(main / "s22-payer-renewed-approval.json")
+    custody = warm["checks"]["checked_renewed_receiving"]
+    p_log = owner.owner_file(prior / "peer-pay-renewed.log", 2**20).decode()
+    controller = owner.owner_file(prior / "controller.log", 2**20).decode()
+    need(carry["schema"] == SCHEMA and carry["original_selection_sha256"] == expected
+         and carry["native_run_id"] == stopped["run_id"]
+         and closed["provider_exit"] == 0 and not closed["sockets_remaining"]
+         and closed["native_stop_sha256"] == owner.digest(stopped_path)
+         and stopped["status"] == "STOPPED" and stopped["history_preserved"]
+         and warm["result"] == join["result"] == "FAIL"
+         and "held_renewal" in warm["checks"] and "held_renewal_readback" in warm["checks"]
+         and join["writer"]["actor_socket_absent"] and join["writer"]["writer_lock_released"]
+         and all(n == 0 for n in join["effect_totals"].values())
+         and observed["original"] == approval["original"]
+         and observed["recipient_package_sha256"] == approval["copied_package_sha256"] == custody["public_share_sha256"]
+         and owner.digest(prior / "exchange/renewed-receiving-share.bin") == custody["public_share_sha256"]
+         and "S22_PAYER_PHASE phase=released" in p_log and "RUNTIME_CLIENT_INTERACTIVE_AUTHORIZATION" in p_log
+         and "S18_PAY_RENEWED_FAILED" in controller
+         and owner.digest(memory / "admission/managed-successor-01.json") == carry["exact_term_sha256"]
+         and time.time() < read_json(memory / "admission/managed-successor-01.json")["valid_until"],
+         "S22_EXACT_RELEASE_BEFORE_POST_RELEASE_OBSERVATION_FAILURE")
+    need(owner.admission_snapshot(main, memory) == carry["original_admission"]
+         and owner.provider_snapshot(main, memory) == carry["original_provider"],
+         "S22_SAME_INSTALLED_ADMISSION_AND_PROVIDER_IN_RECEIPT_CONTINUATION")
+    record.mkdir(mode=0o700)
+    exchange = record / "exchange"
+    exchange.mkdir(mode=0o700)
+    for name in ("receiving-share.bin", "renewed-receiving-share.bin"):
+        owner.publish(exchange / name, owner.owner_file(prior / "exchange" / name, 32768))
+    con = {**carry, "controller_sha256": {name: owner.digest(owner.SOURCE / name) for name in SCRIPT_PATHS},
+           "original_stop_sha256": owner.digest(stopped_path), "original_join_sha256": owner.digest(prior / "joined.json"),
+           "native_process_registry_sha256": owner.digest(main / "native/processes.json"),
+           "released_original": observed, "failed_warm_sha256": owner.digest(logs / "journey.json"),
+           "payer_release_log_sha256": owner.digest(prior / "peer-pay-renewed.log"),
+           "receipt_helper": helper, "receipt_helper_build": {"head": head, "tree": tree,
+                                                               "source_receipt_sha256": owner.digest(revision),
+                                                               "compiler_sha256": owner.digest(compiler)}}
+    write_json(record / "selection.json", con)
+    print(f"S22 exact released original reattachment {owner.digest(record / 'selection.json')}", flush=True)
+    return owner.launch_namespace(root, main, memory, selected, expected, record=record)
+
+
 def reattach_renewed(owner, s22, journey, record, con, history, audit_path, funding, funded, setup):
     root = owner.ROOT
     ready_path = root / s20.RENEWAL / "paid-renewal-ready.json"
@@ -290,8 +383,13 @@ def reattach_renewed(owner, s22, journey, record, con, history, audit_path, fund
          and history.checkpoint_hash(funding["signed_successor"]) == funding["signed_successor_hash"],
          "S22_RENEWED_REATTACH_HAS_NO_NEW_ADMISSIONS_AND_SAME_SIGNED_FUNDING")
     cut = journey.cut(tick)
-    journey.check_budget(record / "renewed-headroom.json", journey.purpose["renewed_active_seconds"],
-                         journey.origin + s22.PAYER_SECONDS, cut)
+    receipt_only = record.name == RECEIPT_NAME
+    if receipt_only:
+        # Previously measured steps are two ordinary opens and a detached audit.
+        journey.check_budget(record / "renewed-headroom.json", 240, term["valid_until"], cut)
+    else:
+        journey.check_budget(record / "renewed-headroom.json", journey.purpose["renewed_active_seconds"],
+                             journey.origin + s22.PAYER_SECONDS, cut)
     horizon = journey.verify_provider_horizon(record, tick)
     original_horizon = read_json(root / "s20-provider-horizon.json")
     need(horizon["inputs_sha256"] == original_horizon["inputs_sha256"]
@@ -301,6 +399,35 @@ def reattach_renewed(owner, s22, journey, record, con, history, audit_path, fund
         "independent_stopped_replay_sha256": owner.digest(audit_path),
         "provider_horizon_sha256": owner.digest(record / "provider-horizon-probe.log"), "result": "PASS"})
     journey.ctl.RECORD = root
+    if record.name == RECEIPT_NAME:
+        helper = Path(con["receipt_helper"]["path"])
+        exact = con["released_original"]
+        process = owner.isolated_child([helper, root / "selection.json", "--phase", "gui-s22-reconcile-released",
+                                        exact["original"], exact["request_sha256"]],
+                                       "receipt-only-payer", custody="peer", record=record)
+        journey.join_actor(process, "receipt-only-payer", helper, tick)
+        journey.check_writer(root / "custody/p/account")
+        payer = read_json(root / "peer-renewed-stopped-observation.json")
+        signed = read_json(root / "peer-renewed-settlement.json")
+        need(all(payer[name] == value for name, value in exact.items())
+             and payer["candidate"] == signed["candidate"]
+             and payer["initial_protection"] == "established"
+             and journey.history.checkpoint_hash(signed["signed_successor"]) == signed["signed_successor_hash"]
+             and (signed["principal"], signed["fee"]) == (10, 1)
+             and journey.history.monetary_counts() == owner.s07.expected_counters(0),
+             "S22_SIGNED_EXACT_RECONCILED_SECOND_EFFECT")
+        journey.join_actor(journey.peer_job("audit", funding["candidate"], signed["candidate"], custody=None),
+                           "audit", journey.peer, tick)
+        audited = root / "s18-signed-accounting.json"
+        receipt = {"schema": "cec-wallet-gui-s22-renewed-observed-v1",
+                   "candidate": signed["candidate"], "height": signed["height"],
+                   "successor_height": signed["signed_successor"], "original_id": exact["original"],
+                   "request_sha256": exact["request_sha256"], "recipient_package_sha256": exact["recipient_package_sha256"],
+                   "principal": signed["principal"], "fee": signed["fee"], "output_index": signed["output_index"],
+                   "audit_sha256": owner.digest(audited),
+                   "stopped_observation_sha256": owner.digest(root / "peer-renewed-stopped-observation.json")}
+        write_json(root / "exchange/renewed-observed.json", receipt)
+        return journey.close_and_verify(read_json(root / "initial-joined.json"), funded, receipt, tick, active_admissions=0)
     observed = journey.pay_renewed(term, funded, tick)
     journey.close_and_verify(read_json(root / "initial-joined.json"), funded, observed, tick)
 
@@ -310,7 +437,7 @@ def inside(owner, s22, selected, expected, retained, record):
     con = read_json(con_path)
     root = owner.ROOT
     original = record if record.name == NAME else root / NAME
-    stopped_record = root if record.name == NAME else original
+    stopped_record = root if record.name == NAME else (root / RENEWED_NAME if record.name == RECEIPT_NAME else original)
     need(retained == owner.digest(con_path) and exact_controller(owner, con, expected)
          and con["original_stop_sha256"] == owner.digest(stopped_record / "native-stop.log")
          and con["original_join_sha256"] == owner.digest(stopped_record / "joined.json")
@@ -379,17 +506,21 @@ def inside(owner, s22, selected, expected, retained, record):
         funded = read_json(root / "funded-initial.json")
         ctl.RECORD = root
         try:
-            name = "s22-reconciled-stopped-replay" if record.name == NAME else "s22-renewed-reconciled-stopped-replay"
+            name = f"{record.name}-independent-stopped-replay" if record.name == RECEIPT_NAME else (
+                "s22-reconciled-stopped-replay" if record.name == NAME else "s22-renewed-reconciled-stopped-replay")
             audit_path, audit = journey.replay(signed_height - 1, name)
         finally:
             ctl.RECORD = record
-        [effect] = audit["monetary_records"]
-        need(audit["operation_count"] == 1 and effect["transaction"] == funding["candidate"] == stopped["candidate"]
+        effects = audit["monetary_records"]
+        count = 2 if record.name == RECEIPT_NAME else 1
+        effect = effects[0]
+        need(audit["operation_count"] == len(effects) == count
+             and effect["transaction"] == funding["candidate"] == stopped["candidate"]
              and effect["height"] == funding["height"] and effect["fee"] == funding["fee"]
              and effect["outputs"] == [funding["recipient_commitment"], funding["change_commitment"]]
              and history.checkpoint_hash(funding["signed_successor"]) == funding["signed_successor_hash"],
              "S22_INDEPENDENT_REPLAY_OF_THE_ONE_EXACT_RETAINED_FUNDING")
-        if record.name == RENEWED_NAME:
+        if record.name in (RENEWED_NAME, RECEIPT_NAME):
             return reattach_renewed(owner, s22, journey, record, con, history, audit_path, funding, funded, setup)
         final_handover = read_json(root / "results/handover-10.json")
         # Run01 retained this authenticated handover before shutting down.

@@ -39,7 +39,7 @@ RENEWED_SHARE = "renewed-receiving-share.bin"
 RENEWED_COPY = "renewed-receiving-copied.json"
 FUNDING_TAG = b"CEC-GUI-S22-INITIAL-FUNDING\x01"
 RECONCILIATION = reconcile_path.NAME
-RECONCILIATIONS = (RECONCILIATION, reconcile_path.RENEWED_NAME)
+RECONCILIATIONS = (RECONCILIATION, reconcile_path.RENEWED_NAME, reconcile_path.RECEIPT_NAME)
 
 
 def is_selected(selected):
@@ -413,7 +413,10 @@ def plans(owner, args):
                 write_json(registered, {"desktop": handoff, "observation_sha256": s20.record_digest(owner, observed)})
     original = argparse.Namespace(backing=args.backing, lane="create" if phase == "initial" else "cold",
                                   warm=None if args.prior is None else args.prior.parent, retained=None)
-    prefix = "launch-s22-renewed-retry" if (main / reconcile_path.RENEWED_NAME).exists() else "launch-s22"
+    if (main / reconcile_path.RECEIPT_NAME).exists():
+        prefix = "launch-s22-receipt-continued"
+    else:
+        prefix = "launch-s22-renewed-retry" if (main / reconcile_path.RENEWED_NAME).exists() else "launch-s22"
     owner.plans(original, output=args.backing / f"{prefix}-{phase}.json",
                 namespace_receipt=namespace_path(args.backing))
 
@@ -463,13 +466,18 @@ def reconcile_renewed(owner, args):
     return reconcile_path.launch_renewed(owner, sys.modules[__name__], args.backing)
 
 
+def reconcile_receipt(owner, args):
+    return reconcile_path.launch_receipt(owner, sys.modules[__name__], args)
+
+
 def reconcile_inside(owner, selected, expected, retained, record):
     return reconcile_path.inside(owner, sys.modules[__name__], selected, expected, retained, record)
 
 
 COMMANDS = {"seal-s22": seal, "protect-s22": protect, "fund-s22": fund, "join-s22": join_initial,
             "renew-s22": renew, "finish-s22": finish, "plans-s22": plans, "exchange-s22": exchange,
-            "reconcile-s22": reconcile, "resume-renewed-s22": reconcile_renewed, "stop-s22": stop}
+            "reconcile-s22": reconcile, "resume-renewed-s22": reconcile_renewed,
+            "resume-receipt-s22": reconcile_receipt, "stop-s22": stop}
 
 
 def add_commands(commands):
@@ -490,6 +498,8 @@ def add_commands(commands):
         parsers[name].add_argument("--warm", type=Path, required=True)
         parsers[name].add_argument("--sha256", required=True)
     parsers["renew-s22"].add_argument("--valid-until", type=int)
+    parsers["resume-receipt-s22"].add_argument("--helper-build", required=True, type=Path)
+    parsers["resume-receipt-s22"].add_argument("--helper-sha256", required=True)
     parsers["plans-s22"].add_argument("--lane", choices=PHASES, required=True)
     parsers["plans-s22"].add_argument("--prior", type=Path)
     parsers["plans-s22"].add_argument("--prior-sha256")
@@ -657,7 +667,7 @@ class Journey(s20.Journey):
         write_json(self.exchange / FINAL, observed)
         return observed
 
-    def close_and_verify(self, cutoff, funding, observed, tick):
+    def close_and_verify(self, cutoff, funding, observed, tick, *, active_admissions=1):
         request = self.expect(self.record / "cold-audit-request.json", tick)
         desktop = self.verify_handshake(request)
         self.check_writer(self.root / "custody/p/account")
@@ -674,7 +684,7 @@ class Journey(s20.Journey):
                         "installed-receipt-audit", self.peer, tick)
         self.check_writer(self.root / "desktop/source/account")
         counters = self.history.monetary_counts()
-        need(counters == self.owner.s07.expected_counters(1), "S22_ONLY_ONE_POST_EXPIRY_ADMISSION")
+        need(counters == self.owner.s07.expected_counters(active_admissions), "S22_EXACT_CURRENT_PROCESS_ADMISSIONS")
         terminal = self.history.last
         stopped = self.history.run.stop()
         need(stopped["status"] == "STOPPED" and stopped["history_preserved"]
