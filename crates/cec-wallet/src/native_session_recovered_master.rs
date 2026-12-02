@@ -1526,10 +1526,7 @@ impl NativeRecoveredWallet {
             return Err(WalletError::RecoveryGuarded);
         }
         owner.check_chain_context(genesis)?;
-        let mut digest = Sha256::new();
-        digest.update(b"CEC-PEERLYNC-S25-RECOVERED-PAYMENT-ORIGINAL-v1\0");
-        digest.update(owner.binding());
-        Ok(Some(hex::encode(&digest.finalize()[..16])))
+        Ok(Some(hex::encode(crate::pndr_owner_backend::gui_s25_local_original(owner.binding()))))
     }
 
     #[cfg(feature = "pndr-local-network-candidate")]

@@ -1253,6 +1253,7 @@ impl RecoveredOwner {
             )?;
             services.catch_up_gui_s25_start_history(
                 &mut wallet, &mut view, &chain, deadline, self.contact_root(),
+                crate::pndr_owner_backend::gui_s25_local_original(self.binding()),
             )?;
         }
         drop(lease);

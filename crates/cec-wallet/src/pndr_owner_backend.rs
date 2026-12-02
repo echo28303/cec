@@ -2556,18 +2556,32 @@ pub(crate) fn recovered_observation_checkpoint(
     recovered_checkpoint(store, view, contact, true)
 }
 
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) fn gui_s25_local_original(binding: Id) -> [u8; 16] {
+    let mut digest = Sha256::new();
+    digest.update(b"CEC-PEERLYNC-S25-RECOVERED-PAYMENT-ORIGINAL-v1\0");
+    digest.update(binding);
+    let mut original = [0; 16];
+    original.copy_from_slice(&digest.finalize()[..16]);
+    original
+}
+
 /// Only the exact acknowledged original is eligible for signed-inclusion
 /// reconciliation before S25 Start. Missing or ambiguous evidence stays guarded.
 #[cfg(feature = "pndr-local-network-candidate")]
 pub(crate) fn gui_s25_acknowledged_original(
     store: &mut crate::wallet_store::WalletStore,
+    original: [u8; 16],
 ) -> Result<Option<(Id, Id)>> {
     let census = store.recovered_operation_inventory()?;
     let [operation] = census.operations.as_slice() else {
         return Ok(None);
     };
     let command = operation.native_command;
-    if !recovered_payment_supported(operation) || store.recovered_original_finalized(command)? {
+    if operation.command != original
+        || !recovered_payment_supported(operation)
+        || store.recovered_original_finalized(command)?
+    {
         return Ok(None);
     }
     let Some(outbox) = store.pndr_outbox(&command)? else {

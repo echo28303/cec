@@ -451,7 +451,10 @@ impl RecoveredMasterOwner {
         #[cfg(feature = "pndr-local-network-candidate")]
         let result = if matches!(result, Err(WalletError::RecoveryGuarded))
             && cec_core::pndr_wallet_gui_s25_binding::is_restored_owner_root(&self.owner.report().destination)
-            && crate::pndr_owner_backend::gui_s25_acknowledged_original(&mut observed.wallet.store)?.is_some()
+            && crate::pndr_owner_backend::gui_s25_acknowledged_original(
+                &mut observed.wallet.store,
+                crate::pndr_owner_backend::gui_s25_local_original(self.owner.binding()),
+            )?.is_some()
         {
             self.owner.check_chain_context(&genesis)?;
             crate::pndr_owner_backend::recovered_observation_checkpoint(

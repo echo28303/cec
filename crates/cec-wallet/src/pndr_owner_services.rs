@@ -7469,6 +7469,7 @@ impl PndrOwnerServices {
         chain: &crate::pndr_owner_backend::ChainDispatch,
         deadline: Instant,
         contact: Id,
+        original: [u8; 16],
     ) -> Result<()> {
         if !self.gui_s25_recovered_history() || view.height() > chain.height() {
             return Err(WalletError::RecoveryGuarded);
@@ -7479,7 +7480,7 @@ impl PndrOwnerServices {
             self.advance_installed_history_prefix(wallet, view, chain, deadline)?;
         }
         if let Some((command, candidate)) =
-            crate::pndr_owner_backend::gui_s25_acknowledged_original(&mut wallet.store)?
+            crate::pndr_owner_backend::gui_s25_acknowledged_original(&mut wallet.store, original)?
         {
             crate::pndr_owner_backend::recovered_observation_checkpoint(
                 &mut wallet.store, view, contact,
