@@ -35,26 +35,27 @@ fn seal_installed_provider_capsule(recipient: &str) -> Result<()> {
     Ok(())
 }
 
-fn run() -> Result<()> {
+fn run() -> std::result::Result<(), &'static str> {
     let args: Vec<_> = std::env::args().collect();
     if matches!(
         args.get(1).map(String::as_str),
         Some("--seal-installed-provider-capsule")
     ) {
-        let [_, _, recipient] = args.as_slice() else {
-            return Err(WalletError::Artifact);
-        };
-        return seal_installed_provider_capsule(recipient);
+        return match args.as_slice() {
+            [_, _, recipient] => seal_installed_provider_capsule(recipient),
+            _ => Err(WalletError::Artifact),
+        }
+        .map_err(|_| "PNDR_INSTALLED_PROVIDER_CAPSULE_REFUSED");
     }
-    cec_wallet::pndr_archive_verifier::run_stdio()
+    cec_wallet::pndr_archive_verifier::run_stdio().map_err(|error| error.label())
 }
 
 fn main() {
     std::panic::set_hook(Box::new(|_| eprintln!("PNDR_NATIVE_ARCHIVE_VERIFY_PANIC")));
     match std::panic::catch_unwind(run) {
         Ok(Ok(())) => (),
-        Ok(Err(error)) => {
-            eprintln!("{}", error.label());
+        Ok(Err(label)) => {
+            eprintln!("{label}");
             std::process::exit(1);
         }
         Err(_) => std::process::exit(1),
