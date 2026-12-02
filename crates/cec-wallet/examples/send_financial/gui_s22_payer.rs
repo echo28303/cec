@@ -135,6 +135,9 @@ fn stage_draft(
 
 pub(super) fn stage_initial_funding(env: &SetupEnvironment<'_>, authorization: &Value) {
     let mut owner = open_retained_owner(env);
+    if fixture() == Fixture::GuiS25 {
+        assert!(!root().join("peer-incoming-original.json").exists());
+    }
     let (origin, required_until, payer_until) = selected_until();
     let trust = original_trust();
     let proposal = verify_complete_receiving(
@@ -149,10 +152,25 @@ pub(super) fn stage_initial_funding(env: &SetupEnvironment<'_>, authorization: &
     assert_eq!(q.generation(), 1);
     assert_eq!(q.delivery_generation(), 1);
     assert_eq!(q.valid_until(), required_until);
-    let p = payer_original(&owner, authorization, payer_until);
     let (draft, revision, original) = stage_draft(&mut owner, &proposal, INCOMING);
+    let mandate = initial_funding_mandate(
+        &owner, authorization, &trust, q, &original, (origin, required_until, payer_until),
+    );
+    save_initial_funding(&mandate, Some((draft, revision)), None);
+    owner.wallet.close().unwrap();
+}
+
+fn initial_funding_mandate(
+    owner: &Owner,
+    authorization: &Value,
+    trust: &OriginalTrust,
+    q: &ReceivingPackage,
+    original: &str,
+    (origin, required_until, payer_until): (u64, u64, u64),
+) -> InitialFunding {
+    let p = payer_original(owner, authorization, payer_until);
     let selected = owner.binding.context;
-    let mandate = InitialFunding {
+    InitialFunding {
         schema: SCHEMA.into(),
         selection: sha(&root().join("selection.json")),
         installation: sha(&root().join("public-retained/installation.json")),
@@ -179,18 +197,114 @@ pub(super) fn stage_initial_funding(env: &SetupEnvironment<'_>, authorization: &
         payer_until,
         principal: INCOMING,
         fee: FEE,
-    };
+    }
+}
+
+fn save_initial_funding(mandate: &InitialFunding, draft: Option<(Id, Id)>, retained: Option<Value>) {
     let body = mandate.encode().unwrap();
     put(&root().join(BODY_FILE), &body);
-    save(
-        STAGED,
-        &json!({
-            "schema": "cec-wallet-gui-s22-staged-funding-v1",
-            "draft": hex::encode(draft), "revision": hex::encode(revision),
-            "body_sha256": hex::encode(digest(&body)),
-            "mandate": mandate,
-        }),
+    let mut stage = json!({
+        "schema": "cec-wallet-gui-s22-staged-funding-v1",
+        "draft": draft.map(|(draft, _)| hex::encode(draft)),
+        "revision": draft.map(|(_, revision)| hex::encode(revision)),
+        "body_sha256": hex::encode(digest(&body)),
+        "mandate": mandate,
+    });
+    if let Some(retained) = retained {
+        stage["retained"] = retained;
+    }
+    save(STAGED, &stage);
+}
+
+fn stopped_s25_original(
+    owner: &Owner,
+    env: &SetupEnvironment<'_>,
+    mandate: &InitialFunding,
+) -> Value {
+    use cec_wallet::s03_financial_fixture::S03GuardedIntentState;
+
+    assert_eq!(fixture(), Fixture::GuiS25);
+    assert!(owner.wallet.runtime_is_finished());
+    let retained: Value = load("peer-incoming-original.json");
+    let original = hex::encode(mandate.original);
+    let request_sha256 = retained["request_sha256"].as_str().unwrap();
+    assert_eq!(retained["original"], original);
+    assert_eq!(retained["recipient_package_sha256"], hex::encode(mandate.q_package));
+    let actor = owner.request.directory.join("actor.sock");
+    assert!(!actor.exists());
+    let client = Arc::new(
+        owner.wallet.runtime_client(
+            &owner.session, &actor, &owner.request.directory.join("runtime-client"),
+        ).unwrap(),
     );
+    let route = owner.network.open_original_with_client(
+        &owner.wallet, &owner.session, &owner.account, &client, &original,
+    ).unwrap();
+    assert_eq!(route.request_sha256_hex(), request_sha256);
+    let command = route.load_original().unwrap();
+    let TypedRuntimeCommand::ContactPayment {
+        operation: ContactCommand::Confirm { command_id, quote },
+    } = command.command() else {
+        panic!("expected the retained ordinary payer confirmation");
+    };
+    let [leg] = quote.legs.as_slice() else { panic!("expected one funding recipient") };
+    assert_eq!(command_id, &original);
+    assert_eq!(leg.payment.root_hex, hex::encode(mandate.q_root));
+    assert_eq!(leg.payment.asset_hex, hex::encode(NATIVE));
+    assert_eq!(leg.payment.amount, mandate.principal);
+    assert_eq!(leg.bundle_id_hex, hex::encode(mandate.q_bundle));
+    assert_eq!(leg.policy_commitment_hex, hex::encode(mandate.q_policy));
+    assert_eq!(quote.sender_bundle_id_hex, hex::encode(mandate.p_change_bundle));
+    assert_eq!(quote.sender_policy_commitment_hex, hex::encode(mandate.p_change_policy));
+    assert_eq!(quote.fee, mandate.fee);
+    assert!(quote.memo.is_empty() && quote.request_id.is_none() && quote.valid_until <= mandate.required_until);
+    let receipt = route.recorded_response_with_client(&client).unwrap().unwrap();
+    assert_eq!(receipt.status, ResponseStatus::Accepted);
+    assert!(serde_json::to_vec(&receipt).unwrap() == read("peer-incoming-receipt.json"));
+    let disposition = owner.wallet.fixture_guarded_original_disposition(
+        &owner.session, Fixture::GuiS25, Role::Payer, mandate.original,
+    ).unwrap();
+    let op = disposition.retained.unwrap();
+    let guarded = disposition.installed_preproof.unwrap();
+    assert!(disposition.workflow_present
+        && op.send_request_present
+        && matches!(op.intent, S03GuardedIntentState::Prepared)
+        && !op.proof_dispatched && !op.outbox_present
+        && !op.receipt_present && !op.potential_external_exposure);
+    assert_eq!(hex::encode(guarded.request_sha256), request_sha256);
+    assert_eq!(guarded.reserved_inputs, 1);
+    assert_eq!(disposition.installed_owner_reserved_inputs, Some(1));
+    let passive = owner.wallet.fixture_gui_s02_retained_observation(
+        &owner.session, env, &original, request_sha256,
+    ).unwrap().unwrap();
+    assert!(!passive.proof_dispatched && !passive.submitted
+        && passive.inclusion.is_none() && passive.activity.transaction_id_hex.is_none());
+    assert_eq!(client.financial_dispatch_counts(), (0, 0));
+    json!({
+        "original": original, "request_sha256": request_sha256,
+        "accepted_receipt_sha256": file_id("peer-incoming-receipt.json"),
+        "reserved_inputs": guarded.reserved_inputs, "retained_public_height": disposition.retained_public_height,
+        "proof_dispatched": false, "outbox_present": false, "receipt_present": false,
+        "potential_external_exposure": false,
+    })
+}
+
+pub(super) fn stage_s25_retained_funding(env: &SetupEnvironment<'_>, authorization: &Value) {
+    let mut owner = open_retained_owner(env);
+    let terms = selected_until();
+    let trust = original_trust();
+    let proposal = verify_complete_receiving(
+        &trust.original, trust.root, &payment_input_context(&owner), trust.destination, now(),
+    ).unwrap();
+    let q = proposal.receiving();
+    assert_eq!(q.generation(), 1);
+    assert_eq!(q.delivery_generation(), 1);
+    assert_eq!(q.valid_until(), terms.1);
+    let prior: Value = load("peer-incoming-original.json");
+    let original = prior["original"].as_str().unwrap();
+    let mandate = initial_funding_mandate(&owner, authorization, &trust, q, original, terms);
+    let retained = stopped_s25_original(&owner, env, &mandate);
+    save_initial_funding(&mandate, None, Some(retained));
     owner.wallet.close().unwrap();
 }
 
@@ -540,6 +654,14 @@ pub(super) fn fund_installed(env: &SetupEnvironment<'_>, workers: &Workers, auth
     let mandate = InitialFunding::decode(&body).unwrap();
     assert_eq!(staged["body_sha256"], hex::encode(digest(&body)));
     assert_eq!(mandate.required_until, until);
+    if fixture() == Fixture::GuiS25 {
+        assert!(!root().join("peer-incoming-original.json").exists());
+        assert!(staged["retained"].is_null());
+        let draft = owner.network.working_draft(&owner.network.token().unwrap(), &owner.account)
+            .unwrap().unwrap();
+        assert_eq!(staged["draft"], hex::encode(draft.id));
+        assert_eq!(staged["revision"], hex::encode(draft.revision));
+    }
     let p = payer_original(&owner, authorization, payer_until);
     let settings = owner
         .wallet
@@ -607,23 +729,83 @@ pub(super) fn fund_installed(env: &SetupEnvironment<'_>, workers: &Workers, auth
     save("peer-incoming-settlement.json", &signed);
     let peer: Value = load("peer-receiving.json");
     assert_eq!(peer["destination"], authorization_owner("p", authorization));
-    save(
-        "exchange/funded.json",
-        &json!({
-            "schema": "cec-wallet-gui-s18-funded-v1",
-            "candidate": signed["candidate"], "height": signed["height"], "output_index": 0,
-            "principal": INCOMING.to_string(), "fee": FEE.to_string(), "installed_initial_atoms": "0",
-            "onward_principal": ONWARD.to_string(), "onward_fee": FEE.to_string(),
-            "audit_sha256": file_id("peer-incoming-settlement.json"),
-            "peer_receiving": peer,
-        }),
-    );
+    if fixture() != Fixture::GuiS25 {
+        save(
+            "exchange/funded.json",
+            &json!({
+                "schema": "cec-wallet-gui-s18-funded-v1",
+                "candidate": signed["candidate"], "height": signed["height"], "output_index": 0,
+                "principal": INCOMING.to_string(), "fee": FEE.to_string(), "installed_initial_atoms": "0",
+                "onward_principal": ONWARD.to_string(), "onward_fee": FEE.to_string(),
+                "audit_sha256": file_id("peer-incoming-settlement.json"),
+                "peer_receiving": peer,
+            }),
+        );
+    }
     drop(client);
     activity_fixture::lock(
         &mut owner,
         "peer-payment-joined.json",
         LifecycleEvent::WindowClosed,
     );
+    owner.wallet.close().unwrap();
+}
+
+pub(super) fn resume_s25_funding(env: &SetupEnvironment<'_>, workers: &Workers) {
+    let continuation_record = "peer-incoming-continuation-intent.json";
+    assert!(!root().join(continuation_record).exists());
+    assert!(!root().join("peer-incoming-settlement.json").exists());
+    let mut owner = open_retained_owner(env);
+    let (origin, until, payer_until) = selected_until();
+    let staged: Value = load(STAGED);
+    let mandate = InitialFunding::decode(&read(BODY_FILE)).unwrap();
+    assert_eq!(staged["body_sha256"], file_id(BODY_FILE));
+    assert!(staged["draft"].is_null() && staged["revision"].is_null());
+    assert_eq!((mandate.origin, mandate.required_until, mandate.payer_until), (origin, until, payer_until));
+    let stopped = stopped_s25_original(&owner, env, &mandate);
+    assert_eq!(staged["retained"], stopped);
+    let funding = owner.wallet.fixture_gui_s25_preproof_funding(&owner.session, env, mandate.original).unwrap();
+    let client = connect(&mut owner, env, workers, payer_until, until, true, GuardMode::Open);
+    let original = hex::encode(mandate.original);
+    let route = owner.network.open_original_with_client(
+        &owner.wallet, &owner.session, &owner.account, &client, &original,
+    ).unwrap();
+    assert_eq!(route.request_sha256_hex(), stopped["request_sha256"].as_str().unwrap());
+    let observed = route.query_original().unwrap();
+    let Some(cec_wallet::pndr_api::Response::Operation { operation }) = &observed.contact_payment else {
+        panic!("expected the same exact current owner original");
+    };
+    assert_eq!(observed.status, ResponseStatus::Observed);
+    assert_eq!(operation.command_id.as_deref(), Some(original.as_str()));
+    assert_eq!(operation.original_request_sha256_hex.as_deref(), Some(route.request_sha256_hex()));
+    assert!(operation.transaction_id_hex.is_none());
+    let before = client.ordinary_balances().unwrap();
+    assert_eq!(activity_fixture::cec_funding(&before), (OPENING.into(), 1000, 70));
+    save("peer-before-continuation.json", &before);
+    let continuation = client.retain(TypedRuntimeCommand::ContactPayment {
+        operation: ContactCommand::Continue { command_id: original.clone() },
+    }).unwrap();
+    let preview = owner.wallet.preview_command(&owner.session, continuation.command()).unwrap();
+    let authorization = owner.wallet.approve(&owner.session, &preview).unwrap();
+    save(continuation_record, &json!({
+        "original": original, "request_sha256": route.request_sha256_hex(),
+        "continue_request_sha256": continuation.request_sha256_hex(),
+        "mandate_sha256": file_id(BODY_FILE),
+    }));
+    let response = client.deliver_once_authorized(&continuation, &authorization).unwrap();
+    save("peer-incoming-continuation-receipt.json", &response);
+    assert!(matches!(response.status, ResponseStatus::Accepted | ResponseStatus::Observed | ResponseStatus::Unknown));
+    await_release(&owner, &client, &route, until);
+    let confirmed = await_confirmation(&owner, &client, env, &route, until);
+    let remainder = u128::from(OPENING - INCOMING - FEE);
+    save("peer-after-funding.json", &balances(&owner, &client, env, remainder));
+    let signed = signed_funding(env, &confirmed, &funding);
+    assert_eq!(signed["original"], original);
+    assert_eq!(signed["request_sha256"], route.request_sha256_hex());
+    assert_eq!(client.financial_dispatch_counts(), (1, 1));
+    save("peer-incoming-settlement.json", &signed);
+    drop(client);
+    activity_fixture::lock(&mut owner, "peer-payment-joined.json", LifecycleEvent::WindowClosed);
     owner.wallet.close().unwrap();
 }
 

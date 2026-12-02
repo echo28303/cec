@@ -188,7 +188,10 @@ pub(super) fn run_s25(
         ("gui-s25-protect-peers", []) => {
             protect_peer_until(env, workers, authorization, payer_until());
         }
-        ("gui-s25-fund-source", []) => fund_installed(env, workers, authorization, true),
+        ("gui-s25-stage-original-funding", []) => s22::stage_initial_funding(env, authorization),
+        ("gui-s25-stage-retained-funding", []) => s22::stage_s25_retained_funding(env, authorization),
+        ("gui-s25-fund-source", []) => s22::fund_installed(env, workers, authorization),
+        ("gui-s25-resume-fund-source", []) => s22::resume_s25_funding(env, workers),
         ("gui-s25-read-payer-original", [original, digest]) => {
             read_peer_original(env, original, digest);
         }

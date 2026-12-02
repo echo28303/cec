@@ -229,6 +229,38 @@ fn require(ok: bool) -> Result<()> {
         Err(WalletError::RecoveryGuarded)
     }
 }
+
+fn fixture_genesis_funding(
+    wallet: &mut crate::wallet_v2::WalletV2,
+    view: &mut cec_abci::incremental::VerifiedIncremental,
+    reservation: Option<(Id, Id)>,
+) -> Result<BTreeMap<u64, Id>> {
+    let mut checked = wallet.pndr_ordinary_validation(view)?;
+    let mut funding = BTreeMap::new();
+    for note in wallet.store.nam_notes(None, 32)? {
+        let opening = note.opening()?;
+        if opening.asset != cec_nam::note::NATIVE {
+            continue;
+        }
+        require([30, 40, 1000].contains(&opening.amount))?;
+        let lock = wallet.store.lock_data(&note.nullifier)?;
+        if let Some((input, command)) = reservation.filter(|(input, _)| *input == note.nullifier) {
+            require(
+                input == note.nullifier
+                    && opening.amount == 1000
+                    && lock.is_some_and(|lock| lock.original == command),
+            )?;
+        } else {
+            require(lock.is_none())?;
+        }
+        require(view.spend(&note.nullifier).map_err(|_| WalletError::History)?.is_none())?;
+        let association = wallet.store.pndr_association(&note.nullifier)?.ok_or(WalletError::Note)?;
+        wallet.pndr_eligible_note_at_cut(view, &note, &association, &mut checked)?;
+        require(funding.insert(opening.amount, note.nullifier).is_none())?;
+    }
+    require(funding.len() == 3 && reservation.is_none_or(|(input, _)| funding[&1000] == input))?;
+    Ok(funding)
+}
 fn root() -> &'static Path {
     Path::new(ROOT)
 }
@@ -1036,36 +1068,53 @@ impl NativeWallet {
         });
         require(historical_fee_payer || direct_payer)?;
         let mut current = selected.open_current(request, env, settings, deadline)?;
-        let mut checked = current.wallet.pndr_ordinary_validation(&mut current.view)?;
-        let mut funding = BTreeMap::new();
-        for note in current.wallet.store.nam_notes(None, 32)? {
-            let opening = note.opening()?;
-            if opening.asset != cec_nam::note::NATIVE {
-                continue;
-            }
-            require([30, 40, 1000].contains(&opening.amount))?;
-            require(current.wallet.store.lock_data(&note.nullifier)?.is_none())?;
-            require(
-                current
-                    .view
-                    .spend(&note.nullifier)
-                    .map_err(|_| WalletError::History)?
-                    .is_none(),
-            )?;
-            let association = current
-                .wallet
-                .store
-                .pndr_association(&note.nullifier)?
-                .ok_or(WalletError::Note)?;
-            current.wallet.pndr_eligible_note_at_cut(
-                &mut current.view,
-                &note,
-                &association,
-                &mut checked,
-            )?;
-            require(funding.insert(opening.amount, note.nullifier).is_none())?;
-        }
-        require(funding.len() == 3)?;
+        fixture_genesis_funding(&mut current.wallet, &mut current.view, None)
+    }
+
+    /// Verify the existing S25 payer allocation against its stopped signed
+    /// joint head and the exact already approved principal reservation.
+    pub fn fixture_gui_s25_preproof_funding(
+        &self,
+        session: &Session,
+        env: &SetupEnvironment<'_>,
+        original: [u8; 16],
+    ) -> Result<BTreeMap<u64, Id>> {
+        use cec_core::pndr_wallet_gui_s25_binding as s25;
+
+        let selected = self.selected(session)?;
+        let permit = env.genesis.ledger().descriptor().local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        let binding = s25::verify_manifest(permit.manifest()).map_err(|_| WalletError::Network)?;
+        require(
+            self.runtime_is_finished()
+                && selected.directory().as_os_str() == binding.owners[0].owner_root.as_os_str()
+                && selected.public_owner()? == binding.owners[0].owner_key,
+        )?;
+        let _lease = selected.setup_lease()?;
+        let mut store = selected.open_guarded_financial_store()?;
+        let operation = store.pndr_workflow_operation(&original)?
+            .ok_or(WalletError::UnknownOperation)?;
+        let command = operation.native_command;
+        let intent = store.intent_data(&command)?;
+        let [input] = intent.inputs.as_slice() else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        require(
+            operation.command == original
+                && matches!(store.intent_state(&command)?, Some(crate::wallet_store::IntentState::Prepared))
+                && !store.pndr_workflow_proof_dispatched(&command)?
+                && store.pndr_outbox(&command)?.is_none()
+                && store.inspection_locks()?.len() == 1
+                && matches!(store.check_native_writable(), Err(WalletError::PersistenceUncertain)),
+        )?;
+        let mut view = cec_abci::incremental::VerifiedIncremental::restore(
+            &env.genesis,
+            store.joint_head()?,
+            &selected.directory().join("public-pages"),
+        ).map_err(|_| WalletError::History)?;
+        let mut wallet = crate::wallet_v2::WalletV2::from_store(store);
+        let funding = fixture_genesis_funding(&mut wallet, &mut view, Some((*input, command)))?;
+        self.selected(session)?;
         Ok(funding)
     }
 
@@ -1190,8 +1239,11 @@ impl NativeWallet {
         }
         let selected = self.selected(session)?;
         let installed_q = fixture == Fixture::GuiS18 && role == Role::Recipient;
-        let expected = if installed_q {
+        let installed_funding = fixture == Fixture::GuiS25 && role == Role::Payer;
+        if installed_q || installed_funding {
             require(self.runtime_is_finished())?;
+        }
+        let expected = if installed_q {
             cec_core::pndr_dpos_s06_binding::financial_owner_root(fixture.root(), role.name())
         } else {
             fixture
@@ -1208,7 +1260,9 @@ impl NativeWallet {
             .joint_head()?
             .replay_height()
             .map_err(crate::indexed_store::joint_error)?;
-        let installed_locks = installed_q.then(|| store.inspection_locks()).transpose()?;
+        let installed_locks = (installed_q || installed_funding)
+            .then(|| store.inspection_locks())
+            .transpose()?;
         let installed_owner_reserved_inputs = installed_locks.as_ref().map(Vec::len);
         let operation = checked("operation", store.pndr_workflow_operation(&original))?;
         let Some(operation) = operation else {
@@ -2548,7 +2602,14 @@ impl NativeWallet {
         use cec_crypto::pndr_nd1::{Context, Purpose};
         use crate::pndr_owner_runtime::s22_funding::PayerOriginal;
         let selected = self.selected(session)?;
-        let [_, change] = self.fixture_signed_policies(session, Fixture::GuiS18, Role::Payer)?;
+        let fixture = if selected.directory().as_os_str()
+            == Fixture::GuiS25.root().join("custody/p/account").as_os_str()
+        {
+            Fixture::GuiS25
+        } else {
+            Fixture::GuiS18
+        };
+        let [_, change] = self.fixture_signed_policies(session, fixture, Role::Payer)?;
         let owner = selected.public_owner()?;
         let delivery = Context::new(
             context.network, context.configuration, context.profile, context.genesis,
