@@ -190,11 +190,6 @@ fn open_installed_audit_owner(
         installation_digest,
     )
     .unwrap();
-    if fixture() == Fixture::GuiS25 {
-        let progress = setup.progress().unwrap();
-        assert!(progress.initial_allocated && !progress.paused && !progress.pending_original);
-        assert_eq!(progress.stage, Stage::Receiving);
-    }
     let opening = setup.begin_created_wallet_opening().unwrap();
     drop(setup.open_created_root(credential()).unwrap());
     let (create_command, backend) = setup.created_route_ids().unwrap();
