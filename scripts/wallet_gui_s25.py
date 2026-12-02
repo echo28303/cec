@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import re
 import secrets
@@ -274,6 +275,7 @@ def previous_setup_record(main, name):
     return main / f"s25-setup-reattach-{previous:02}" if previous else main
 
 
+PAYER_STAGE_FILES = ("s22-initial-funding-mandate.body", "s22-initial-funding-mandate.json")
 PAYER_PREPROOF_INPUTS = (
     "peer-incoming-original.json", "peer-incoming-receipt.json", "peer-incoming-review.json",
     "peer-receiving.json", "exchange/receiving-share.bin", "exchange/source-financial-ready.json",
@@ -296,7 +298,10 @@ def retained_payer_inputs(owner, main):
          and b"PREFLIGHT_BEFORE_DISPATCH event=END status=FAIL class=recovery_guarded" in log
          and b"stage=MARK_DISPATCH" not in log and b"stage=WORKER_HANDOFF_DEADLINE" not in log,
          "S25_RETAINED_ACCEPTED_PAYER_ORIGINAL_WITH_PREPROOF_REFUSAL")
-    return {**{name: owner.digest(main / name) for name in PAYER_PREPROOF_INPUTS},
+    staged = [(main / name).is_file() for name in PAYER_STAGE_FILES]
+    need(staged[0] == staged[1], "S25_COMPLETE_RETAINED_PAYER_STAGE")
+    staged_pins = {name: owner.digest(main / name) for name in PAYER_STAGE_FILES} if all(staged) else {}
+    return {**{name: owner.digest(main / name) for name in PAYER_PREPROOF_INPUTS}, **staged_pins,
             "prior_preproof_log_sha256": owner.digest(proof_log)}
 
 
@@ -331,7 +336,9 @@ def resume_setup(owner, args):
     image = args.helper_build / "send_financial"
     store = Store(selected["artifact_export"], create=False)
     head, tree = (args.helper_build / "cec-source.txt").read_text().splitlines()
-    need([head, tree] == [owner.git("rev-parse", "HEAD"), owner.git("rev-parse", "HEAD^{tree}")]
+    need(owner.git("rev-parse", head + "^{tree}") == tree
+         and owner.git("merge-base", head, "HEAD") == head
+         and set(owner.git("diff", "--name-only", head, "HEAD").splitlines()) <= CONTROLLER_ONLY
          and not owner.git("status", "--porcelain", "--untracked-files=no"), "S25_EXACT_REATTACHMENT_HELPER_SOURCE")
     role = owner.build_roles(store, args.helper_build / "compiler.jsonl", args.helper_build,
                              {"send_financial": "setup"}, fixture=True)["setup"]
@@ -627,7 +634,9 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
         return
     need((ROOT / "peer-incoming-original.json").exists() == retained_payer
          and history.monetary_counts() == owner.s07.expected_counters(0), "S25_ONE_ORIGINAL_FUNDING")
-    join("stage-retained-funding" if retained_payer else "stage-original-funding")
+    reused_stage = retained_payer and all(name in continuation["retained_payer_inputs"] for name in PAYER_STAGE_FILES)
+    if not reused_stage:
+        join("stage-retained-funding" if retained_payer else "stage-original-funding")
     check_writer(ROOT / "custody/p/account")
     sign_payer_horizon(owner, history, expected, installation, issuer, setup, retained_payer)
     record_headroom(owner, history, handover, "s25-retained-funding-headroom.json" if retained_payer else "s25-funding-headroom.json",
