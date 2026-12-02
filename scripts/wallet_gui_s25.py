@@ -22,6 +22,7 @@ HISTORY_SCHEMA = "cec-wallet-gui-s25-installed-recovery-history-source-v1"
 PROFILE = "wallet-gui-s25-installed-recovery-local-v1"
 SELECTION = "cec-wallet-gui-s25-installed-recovery-selection-v1"
 BACKING = re.compile(r"gui-s25-r1-(?:0[1-9]|[1-9][0-9]+)")
+REATTACH = re.compile(r"s25-setup-reattach-(?:0[1-9]|[1-9][0-9]+)")
 PRIVATE_DIRECTORY_MOUNTS = ("recovery-inputs", "trust", "protected-worker", "ipc")
 RETAINED_ROLE_SELECTION = "e30df8d7ed394abb9c852f8e73c02e2a8a9b3ed5255facdb96eafafa5a0bb303"
 INITIAL_SECONDS = 1800
@@ -53,6 +54,10 @@ TEST_ONLY_MARKERS = {
 
 def is_selected(selection):
     return selection.get("qualification", {}).get("schema") == SELECTION
+
+
+def is_reattach(name):
+    return name is not None and REATTACH.fullmatch(name) is not None
 
 
 def activate(owner):
@@ -247,6 +252,79 @@ def check_writer(account):
         need(not (account / "actor.sock").exists(), "S25_NATIVE_WRITER_JOINED")
 
 
+def resume_setup(owner, args):
+    backing = args.backing.resolve(strict=True)
+    need(backing.parent == owner.SOURCE / ".local" and BACKING.fullmatch(backing.name)
+         and is_reattach(args.name), "S25_EXACT_VERSIONED_SETUP_REATTACHMENT")
+    mounted = read_json(backing / "backing.json")
+    main = backing / "main"
+    memory = Path("/dev/shm") / f"cec-{backing.name}"
+    need(mounted["main"] == str(main) and mounted["memory"] == str(memory)
+         and owner.digest(main / "selection.json") == mounted["selection_sha256"],
+         "S25_ORIGINAL_BACKING_IDENTITIES")
+    previous = backing / "namespace.json"
+    owner.retired_namespace(previous)
+    selected = read_json(main / "selection.json")
+    need(is_selected(selected) and selected["qualification"]["backing"] == str(backing),
+         "S25_EXACT_RETAINED_INSTALLER_SELECTION")
+    stop = read_json(main / "joined.json")
+    need(stop["provider_exit"] == 0 and not stop["sockets_remaining"]
+         and stop["native_stop_sha256"] == owner.digest(main / "native-stop.log")
+         and read_json(main / "monetary-counters-after.json") == owner.s07.expected_counters(0)
+         and not any((main / name).exists() for name in
+                     ("peer-incoming-original.json", "peer-receiving.json", "exchange/receiving-share.bin",
+                      "exchange/funded.json", "exchange/stop")),
+         "S25_ONLY_ZERO_EFFECT_JOINED_SETUP_REATTACHMENT")
+    check_writer(memory / "desktop/source/account")
+    image = args.helper_build / "send_financial"
+    store = Store(selected["artifact_export"], create=False)
+    head, tree = (args.helper_build / "cec-source.txt").read_text().splitlines()
+    need([head, tree] == [owner.git("rev-parse", "HEAD"), owner.git("rev-parse", "HEAD^{tree}")]
+         and not owner.git("status", "--porcelain", "--untracked-files=no"), "S25_EXACT_REATTACHMENT_HELPER_SOURCE")
+    role = owner.build_roles(store, args.helper_build / "compiler.jsonl", args.helper_build,
+                             {"send_financial": "setup"}, fixture=True)["setup"]
+    helper = owner.file_pin(store.verify(role["binary_sha256"]))
+    history = main / "history"
+    height = 0
+    while (history / f"block-{height + 1}.json").is_file():
+        height += 1
+        need((history / f"commit-{height}.json").is_file(), "S25_EXACT_STOPPED_SIGNED_HISTORY")
+    record = main / args.name
+    record.mkdir(mode=0o700)
+    install = main / "public-retained/installation.json"
+    _, deadline = initial_installation(owner, selected, install)
+    need(time.time() < deadline and height >= 11, "S25_ORIGINAL_UNEXPIRED_SETUP_TERM")
+    current = read_json(history / f"block-{height}.json")
+    receipt = {
+        "schema": "cec-wallet-gui-s25-setup-reattach-selection-v1",
+        "setup_selection_sha256": mounted["selection_sha256"], "installation_sha256": owner.digest(install),
+        "original_setup_handoff_sha256": owner.setup_snapshot(memory),
+        "provider_plan_sha256": owner.digest(main / "provider-setup-plan"),
+        "original_service_sha256": owner.provider_snapshot(main, memory),
+        "original_q_admission_sha256": owner.admission_snapshot(main, memory),
+        "original_stopped_sha256": owner.digest(main / "joined.json"),
+        "prior_signed_height": height, "prior_signed_hash": current.get("result", current)["block_id"]["hash"].lower(),
+        "native_run_id": read_json(main / "native/manifest.json")["run_id"],
+        "peer_executable": helper, "compiled_source": {"head": head, "tree": tree}, "compiled_role": role,
+    }
+    need(owner.digest(image) == helper["sha256_hex"], "S25_EXACT_REATTACHMENT_FROZEN_HELPER")
+    write_json(record / "selection.json", receipt)
+    return owner.launch_namespace(backing, main, memory, selected, mounted["selection_sha256"], record=record)
+
+
+def verify_reattach(owner, retained, expected):
+    helper = Path(retained["peer_executable"]["path"])
+    need(retained["schema"] == "cec-wallet-gui-s25-setup-reattach-selection-v1"
+         and retained["setup_selection_sha256"] == expected
+         and retained["original_stopped_sha256"] == owner.digest(ROOT / "joined.json")
+         and retained["original_service_sha256"] == owner.provider_snapshot(ROOT, ROOT)
+         and retained["original_q_admission_sha256"] == owner.admission_snapshot(ROOT, ROOT)
+         and read_json(ROOT / "monetary-counters-after.json") == owner.s07.expected_counters(0)
+         and helper.is_file() and owner.digest(helper) == retained["peer_executable"]["sha256_hex"],
+         "S25_REATTACHMENT_BINDS_ORIGINAL_STOPPED_WRITER_AND_PEERS")
+    return helper
+
+
 def record_headroom(owner, history, handover, name, action_until, action_seconds, chain_seconds):
     while not handover.tick():
         need(time.time() + action_seconds < action_until
@@ -268,7 +346,7 @@ def record_headroom(owner, history, handover, name, action_until, action_seconds
     })
 
 
-def recovered_auditor(owner, selected, selection):
+def recovered_auditor(owner, selected, selection, peer_image):
     native, trust = ROOT / "native", ROOT / "trust"
     files = [
         ROOT / "selection.json", ROOT / "clock", ROOT / "history", ROOT / "funding-origin",
@@ -297,7 +375,7 @@ def recovered_auditor(owner, selected, selection):
         command += ["--symlink", os.readlink(path), path]
     for path in ("/etc/ld.so.cache", "/etc/passwd", "/etc/group", "/etc/localtime"):
         command += ["--ro-bind", path, path]
-    worker_set = [selected["executable"], selected["history_helper"], *selected["workers"].values(),
+    worker_set = [owner.file_pin(peer_image), selected["history_helper"], *selected["workers"].values(),
                   selected["initial_receiver_worker"], selected["qualification"]["receiver_archive_opener"],
                   *selected["qualification"]["recovery_tools"].values()]
     files += sorted({Path(pin["path"]) for pin in worker_set})
@@ -313,12 +391,11 @@ def recovered_auditor(owner, selected, selection):
     # The helper writes its evidence in the isolated root. Bind a fresh output
     # directory at a separate path and move the one checked record out with a
     # local shell after the owning read completes.
-    image = selected["executable"]["path"]
     script = '[[ ! -e $6 && ! -e $7 && ! -e $8 ]] && "$1" "$2" --phase gui-s25-recovered-audit "$3" && /usr/bin/mv -- "$4" "$5"'
     backing = Path(selected["qualification"]["backing"])
     tmpfs = Path("/dev/shm") / f"cec-{backing.name}"
     with (ROOT / "recovered-audit.log").open("xb") as log:
-        child = subprocess.Popen([*command, "--", "/usr/bin/bash", "-ec", script, "s25", image,
+        child = subprocess.Popen([*command, "--", "/usr/bin/bash", "-ec", script, "s25", str(peer_image),
                                   str(ROOT / "selection.json"), owner.digest(selection), str(result),
                                   str(output / result.name), str(backing), str(tmpfs), str(owner.PROJECTION)],
                                  stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
@@ -399,7 +476,7 @@ def publish_operational(owner, selected, peer, setup, pin, phase):
 
 
 def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
-                provider, peer_job, installation, issuer, setup, tick):
+                provider, peer_job, installation, issuer, setup, tick, record, peer_image):
     exchange = ROOT / "exchange"
     stop = exchange / "stop"
 
@@ -416,12 +493,12 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
         return True
 
     def join(name, *args, custody="peer"):
-        child = peer_job(name, *args, custody=custody)
+        child = peer_job(name, *args, custody=custody, output=record)
         try:
             owner.wait_join(child, name, pump)
         finally:
             if child.poll() is None:
-                owner.s13_setup.shut_down(child, Path(selected["executable"]["path"]))
+                owner.s13_setup.shut_down(child, peer_image)
 
     join("protect-peers")
     peer = read_json(ROOT / "peer-receiving.json")
@@ -593,7 +670,7 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
         "original": original["original_id"], "candidate": transaction,
         **selected["qualification"]["recovery_tools"],
     })
-    auditor, audited = recovered_auditor(owner, selected, audit_selection)
+    auditor, audited = recovered_auditor(owner, selected, audit_selection, peer_image)
     try:
         owner.wait_join(auditor, "recovered-audit", pump)
     finally:
@@ -628,10 +705,14 @@ def finish_stopped(owner, ctl, lab, native, history):
          "S25_FINAL_STOPPED_INDEPENDENT_SIGNED_REPLAY")
 
 
-COMMANDS = {"seal-s25": seal}
+COMMANDS = {"seal-s25": seal, "reattach-s25": resume_setup}
 
 
 def add_commands(commands):
     sealing = commands.add_parser("seal-s25")
     for name in ("retained-selection", "role-builds", "ordinary-app", "backing", "output"):
         sealing.add_argument("--" + name, type=Path, required=True)
+    reattach = commands.add_parser("reattach-s25")
+    reattach.add_argument("backing", type=Path)
+    reattach.add_argument("name")
+    reattach.add_argument("--helper-build", type=Path, required=True)

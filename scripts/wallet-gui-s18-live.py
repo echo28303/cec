@@ -1031,6 +1031,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
     need(policy["config_sha256"] == RESOURCE_SHA, "S18_RESOURCE_POLICY_PIN")
     selected = read_json(selection)
     fresh_s25 = s25.is_selected(selected)
+    setup_reattach = fresh_s25 and s25.is_reattach(continuation)
     fresh_s23 = s23.is_selected(selected)
     if fresh_s25 or fresh_s23:
         resources.apply_cpu_envelope(envelope, policy)
@@ -1056,7 +1057,8 @@ def run_inside(selection, expected, retained=None, continuation=None):
         return s23.resume_inside(sys.modules[__name__], selected, expected, retained, record)
     fresh_s19 = qualification in S19_SELECTIONS
     fresh_qualification = fresh_s20 or fresh_s21 or fresh_s22 or fresh_s23 or fresh_s25
-    need(not (fresh_s19 or fresh_qualification) or retained is None, "GUI_FRESH_INSTALLATION_ONLY")
+    need(not (fresh_s19 or fresh_qualification) or retained is None or setup_reattach,
+         "GUI_FRESH_INSTALLATION_ONLY")
     lab = s13.load("gui_s18_inner_lab", SOURCE / "scripts/cec-lab")
     ctl = s07.load_controller()
     ctl.ROOT, ctl.NATIVE, ctl.HISTORY, ctl.RECORD, ctl.PRIOR_REPLAY = ROOT, NATIVE, HISTORY, record, None
@@ -1108,6 +1110,8 @@ def run_inside(selection, expected, retained=None, continuation=None):
             successor = retained["peer_executable"]
             peer = Path(successor["path"])
             need(peer.is_file() and digest(peer) == successor["sha256_hex"], "S18_EXACT_PEER_SUCCESSOR_IMAGE")
+        if setup_reattach:
+            peer = s25.verify_reattach(primary, retained, expected)
         clock_update(origin, valid_until)
     runner = NATIVE / "bin/cec-lab-driver.py"
     lab = ctl.load("gui_s18_frozen_lab", runner)
@@ -1186,6 +1190,9 @@ def run_inside(selection, expected, retained=None, continuation=None):
             replay = read_json(replay_log)
             need(replay["height"] == height and replay["native_tip_hex"] == history.checkpoint_hash(height)
                  and replay["state_hash_hex"] == history.checkpoint_state(height), "S18_SIGNED_CONTINUATION")
+            if setup_reattach:
+                need(replay["operation_count"] == 0 and replay["monetary_records_complete"],
+                     "S25_REATTACH_ZERO_EFFECT_SAME_SIGNED_HISTORY")
             if settled_observation:
                 need(replay["operation_count"] == 2 and replay["monetary_records_complete"]
                      and replay["monetary_records"] == retained["settled_monetary_records"],
@@ -1285,6 +1292,10 @@ def run_inside(selection, expected, retained=None, continuation=None):
             need(provider.poll() is None, "S18_PROVIDER_PRE_ADMISSION_EXIT")
             tick()
             time.sleep(0.25)
+        if setup_reattach:
+            need(retained["original_service_sha256"] == provider_snapshot(ROOT, ROOT)
+                 and retained["original_q_admission_sha256"] == admission_snapshot(ROOT, ROOT),
+                 "S25_EXACT_REOPENED_PROVIDER_AND_Q_ADMISSION")
         if continuation in CONTINUATIONS[1:]:
             need(retained["original_service_sha256"] == provider_snapshot(ROOT, ROOT),
                  "S18_EXACT_RETAINED_PROVIDER_AFTER_REOPEN")
@@ -1324,7 +1335,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
         })
         if fresh_s25:
             return s25.run_journey(primary, selected, expected, ctl, lab, runner, history,
-                                   handover, provider, peer_job, installation, key, setup, tick)
+                                   handover, provider, peer_job, installation, key, setup, tick, record, peer)
         if fresh_s20:
             return s20.run_journey(sys.modules[__name__], selected, expected, ctl, lab, runner, history,
                                    handover, provider, peer, peer_job, installation, key, setup, tick)
@@ -2636,6 +2647,9 @@ def launch_namespace(root, main, memory, selected, expected, *, record=None):
     if s25.is_selected(selected):
         opener = selected["qualification"]["receiver_archive_opener"]["path"]
         cmd += ["--ro-bind", opener, opener]
+        if record is not None and s25.is_reattach(record.name):
+            helper = read_json(record / "selection.json")["peer_executable"]["path"]
+            cmd += ["--ro-bind", helper, helper]
     if selected.get("qualification", {}).get("schema") == s20.SELECTION:
         helper = selected["qualification"]["native_helper"]["path"]
         cmd += ["--ro-bind", helper, helper]
@@ -2981,7 +2995,7 @@ def main():
         else:
             group.add_argument("--retained")
             def continuation_name(name):
-                if name in (*CONTINUATIONS, *s22.RECONCILIATIONS) or s23.is_cold_continuation(name):
+                if name in (*CONTINUATIONS, *s22.RECONCILIATIONS) or s23.is_cold_continuation(name) or s25.is_reattach(name):
                     return name
                 raise argparse.ArgumentTypeError("unknown retained continuation")
             group.add_argument("--continuation", type=continuation_name)
