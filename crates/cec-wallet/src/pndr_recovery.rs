@@ -4080,7 +4080,8 @@ impl PinnedArchiveWorker {
         owner: &Path,
     ) -> Result<Self> {
         use cec_core::pndr_wallet_gui_s25_binding as s25;
-        let endpoint = Path::new(s25::RUN_ROOT).join("q");
+        let endpoint = crate::receiver_endpoint::installed_recovery_endpoint(owner)
+            .ok_or(WalletError::RecoveryGuarded)?;
         if !s25::is_restored_owner_root(owner)
             || self.authority_root.as_deref() != Some(endpoint.as_path())
             || self.gui_s25_sender_opener.is_some()

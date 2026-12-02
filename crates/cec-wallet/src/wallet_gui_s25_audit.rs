@@ -759,6 +759,11 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
     let deadline = Instant::now() + Duration::from_secs(180);
     let _scope = cec_abci::pndr_transport::request_deadline_scope(deadline);
     if let Some(previous) = &historical {
+        let checked = selection.stopped_original.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        let prior_height = previous["payment"]["independent_signed_height"]
+            .as_u64()
+            .filter(|height| *height > 0)
+            .ok_or(WalletError::RecoveryGuarded)?;
         require(
             previous["private_head"] == hex::encode(private)
                 && previous["restore_operation"] == hex::encode(restore)
@@ -766,8 +771,7 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
                 && previous["writer_generation"] == writer_generation
                 && previous["saved_package_sha256"] == selection.saved_package_sha256
                 && previous["source_writer_sha256"] == selection.source_writer_sha256
-                && previous["payment"]["independent_signed_height"].as_u64()
-                    <= selection.stopped_original.as_ref().map(|checked| checked.signed_height),
+                && prior_height <= checked.signed_height,
         )?;
     } else {
         let reader = reader(env, &evidence, &pair)?;
@@ -798,6 +802,11 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
         "payment": payment, "financial_dispatches": 0, "new_proofs": 0, "actor_started": false,
         "auditor_pid": std::process::id(),
     });
+    if let Some(digest) = selection.stopped_original.as_ref()
+        .and_then(|checked| checked.prior_owning_audit_sha256.as_deref())
+    {
+        report["prior_owning_audit_sha256"] = json!(digest);
+    }
     report.as_object_mut().ok_or(WalletError::Artifact)?
         .extend(catalog_facts.as_object().ok_or(WalletError::Artifact)?.clone());
     Ok(report)
