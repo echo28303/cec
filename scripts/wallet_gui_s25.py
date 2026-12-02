@@ -6,11 +6,13 @@ import fcntl
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import time
 from pathlib import Path
 
 from cec_artifacts import Store, need, read_json, write_json
+from wallet_gui_s23 import CLOSURE_SECONDS, FUNDING_SECONDS
 
 
 ROOT = Path("/run/user/1000/cec-t25")
@@ -150,7 +152,7 @@ def check_selection(owner, selected, build):
     need(compiled_gui["root"] == str(gui) and git("rev-parse", head + "^{tree}") == compiled_gui["tree"]
          and git("merge-base", head, "HEAD") == head
          and set(git("diff", "--name-only", head, "HEAD").splitlines()) <=
-             {"scripts/s25-desktop.py", "scripts/s25-prepare.py", "scripts/s25-visible.py"},
+             {"scripts/s25-desktop.py", "scripts/s25-prepare.py", "scripts/s25-visible.py", "docs/DEVELOPMENT.md"},
          "S25_EXACT_GUI_RUNTIME_AND_WITNESS_SUCCESSOR")
 
 
@@ -222,6 +224,27 @@ def check_writer(account):
     with (account / "keyring/writer.lock").open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         need(not (account / "actor.sock").exists(), "S25_NATIVE_WRITER_JOINED")
+
+
+def record_headroom(owner, history, handover, name, action_until, action_seconds, chain_seconds):
+    while not handover.tick():
+        need(time.time() + action_seconds < action_until
+             and not (ROOT / "exchange/stop").exists(), "S25_CURRENT_FINANCIAL_HANDOVER")
+        time.sleep(0.25)
+    now = int(time.time())
+    height = history.last
+    available = (TIMING["terminal_height"] - height - 1) * TIMING["block_seconds"]
+    source_free = shutil.disk_usage(ROOT / "desktop").free
+    destination_free = shutil.disk_usage(ROOT / "recovered-backing").free
+    need(available >= chain_seconds and action_until - now >= action_seconds
+         and min(source_free, destination_free) >= 17_933_074_432, "S25_SIGNED_TERM_AND_STORAGE_HEADROOM")
+    owner.publish(ROOT / name, {
+        "verified_height": height, "native_tip": history.checkpoint_hash(height), "sampled_unix": now,
+        "terminal_height": TIMING["terminal_height"], "estimated_signed_seconds": available,
+        "action_valid_until": action_until, "action_seconds_required": action_seconds,
+        "signed_seconds_required": chain_seconds, "source_available_bytes": source_free,
+        "destination_available_bytes": destination_free,
+    })
 
 
 def recovered_auditor(owner, selected, selection):
@@ -392,6 +415,8 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
         return
     need(not (ROOT / "peer-incoming-original.json").exists()
          and history.monetary_counts() == owner.s07.expected_counters(0), "S25_ONE_ORIGINAL_FUNDING")
+    record_headroom(owner, history, handover, "s25-funding-headroom.json", initial_until,
+                    FUNDING_SECONDS, 2 * FUNDING_SECONDS + CLOSURE_SECONDS)
     join("fund-source")
     check_writer(ROOT / "custody/p/account")
     funding_file = ROOT / "peer-incoming-settlement.json"
@@ -472,6 +497,10 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
          and time.time() < review["review_valid_until"] <= origin + SERVICE_SECONDS
          and history.last + 2 < TIMING["terminal_height"]
          and history.monetary_counts() == owner.s07.expected_counters(1), "S25_EXACT_ONWARD_REVIEW_AND_HEADROOM")
+    recovery = read_json(ROOT / "trust/operational-resume.json")
+    record_headroom(owner, history, handover, "s25-onward-headroom.json",
+                    min(int(recovery["account"]["required_until"]), int(peer["valid_until"])),
+                    FUNDING_SECONDS, FUNDING_SECONDS + CLOSURE_SECONDS)
     owner.publish(exchange / "onward-approval-enabled.json", {
         "schema": "cec-wallet-gui-s25-onward-approval-enabled-v1", "review_sha256": owner.digest(staged),
         "native_review_sha256": review["native_review_sha256"], "quote_id": review["quote_id"],
