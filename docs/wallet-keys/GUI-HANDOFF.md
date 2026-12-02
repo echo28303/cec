@@ -1757,6 +1757,14 @@ five-block epochs. The installed wallet takes its original payment deadline
 from the authenticated installer selection. Recovery checks the exact
 original kit and its retained service scope.
 
+The independent S25 funding helper keeps its protected payer term at 3,600
+seconds. The installed recipient's original receiving policy has a 1,800-second
+term. The existing signed initial-funding mandate limits this exact payment's
+service requirement to the authenticated recipient term through proof and
+protection. A stopped payer can authorize Continue for the same approved
+original only after its owning audit proves the exact Prepared reservation
+and confirms absence of proof dispatch, outbox, and possible exposure.
+
 Before a funded capture, stop and join the installed owner. The completed
 Create route can open the original Catalog for explicit enrollment or check
 both original provider decisions. Release this Catalog owner before opening
