@@ -573,16 +573,34 @@ fn balances(
     serde_json::to_value(value).unwrap()
 }
 
+fn require_installed_actor(owner: &mut Owner, stage: &str) {
+    if fixture() != Fixture::InstalledWallet || !owner.wallet.runtime_is_finished() {
+        return;
+    }
+    // Lock joins the already-finished actor and reports any native terminal
+    // stage and error class before surrendering the protected owner.
+    match owner.wallet.lock() {
+        Ok(Some(report)) => eprintln!(
+            "INSTALLED_PAYER_ACTOR_STOPPED stage={stage} unfinished_workers={}",
+            report.unfinished_workers,
+        ),
+        Ok(None) => eprintln!("INSTALLED_PAYER_ACTOR_STOPPED stage={stage} join=missing"),
+        Err(_) => eprintln!("INSTALLED_PAYER_ACTOR_STOPPED stage={stage} join=refused"),
+    }
+    panic!("installed payer actor stopped during {stage}; retain the exact original");
+}
+
 fn await_release(
-    owner: &Owner,
+    owner: &mut Owner,
     client: &Arc<RuntimeClient>,
     original: &OriginalCommandRoute,
     until: u64,
 ) -> NativeOutgoingActivity {
     let mut last = None;
     wait("S22 exact payer original release", || {
+        require_installed_actor(owner, "release");
         assert!(now() < until);
-        let view = owner
+        let observed = owner
             .network
             .check_original_status(
                 &owner.wallet,
@@ -590,8 +608,9 @@ fn await_release(
                 &owner.account,
                 client,
                 original,
-            )
-            .ok()?;
+            );
+        require_installed_actor(owner, "release");
+        let view = observed.ok()?;
         assert!(!matches!(
             view.status,
             NativeOutgoingStatus::Refused | NativeOutgoingStatus::RetiredUncollected
@@ -616,16 +635,18 @@ fn await_release(
 }
 
 fn await_confirmation(
-    owner: &Owner,
+    owner: &mut Owner,
     client: &Arc<RuntimeClient>,
     env: &SetupEnvironment<'_>,
     original: &OriginalCommandRoute,
     until: u64,
 ) -> NativeOutgoingActivity {
     wait("S22 exact payer original signed confirmation", || {
+        require_installed_actor(owner, "confirmation");
         assert!(now() < until);
         sync(owner, client, env);
-        let view = owner
+        require_installed_actor(owner, "confirmation");
+        let observed = owner
             .network
             .observe_original_activity(
                 &owner.wallet,
@@ -633,8 +654,9 @@ fn await_confirmation(
                 &owner.account,
                 client,
                 original,
-            )
-            .unwrap();
+            );
+        require_installed_actor(owner, "confirmation");
+        let view = observed.unwrap();
         view.can_finish_confirmed_send().then_some(view)
     })
 }
@@ -1057,8 +1079,8 @@ pub(super) fn resume_s25_funding(env: &SetupEnvironment<'_>, workers: &Workers) 
     let response = client.deliver_once_authorized(&continuation, &authorization).unwrap();
     save("peer-incoming-continuation-receipt.json", &response);
     assert!(matches!(response.status, ResponseStatus::Accepted | ResponseStatus::Observed | ResponseStatus::Unknown));
-    await_release(&owner, &client, &route, until);
-    let confirmed = await_confirmation(&owner, &client, env, &route, until);
+    await_release(&mut owner, &client, &route, until);
+    let confirmed = await_confirmation(&mut owner, &client, env, &route, until);
     let remainder = u128::from(OPENING - INCOMING - FEE);
     save("peer-after-funding.json", &balances(&owner, &client, env, remainder));
     let signed = signed_funding(env, &confirmed, &funding);
@@ -1291,7 +1313,7 @@ pub(super) fn pay_renewed(
     // Leave the assigned draft and exact financial original in custody.
     // The independent controller owns signed inclusion and the stopped payer
     // consumes that signed history separately from the live financial actor.
-    let released = await_release(&owner, &client, &original, payer_until);
+    let released = await_release(&mut owner, &client, &original, payer_until);
     assert!(released.approval_retained && released.proof_dispatched && released.candidate_prepared);
     assert!(released.submitted && released.initial_protection == InitialProtection::Established);
     assert_eq!(released.original_id, original.local_request_id());

@@ -4783,10 +4783,10 @@ impl PinnedArchiveWorker {
                 .open(path)
                 .map_err(|_| WalletError::Io)
         };
-        let mut input = new(&request_path)?;
-        input
+        let mut request_file = new(&request_path)?;
+        request_file
             .write_all(&request)
-            .and_then(|_| input.sync_all())
+            .and_then(|()| request_file.sync_all())
             .map_err(|_| WalletError::Io)?;
         let stdout = new(&stdout_path)?;
         let stderr = new(&stderr_path)?;
@@ -6729,6 +6729,27 @@ mod archive_reader_codec_tests {
             s07.join("../S08/integration-run-01/issuer/original"),
         ] {
             assert!(s28_archive_run(&foreign).is_err());
+        }
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn operational_installed_sender_archive_uses_the_bound_dpos_capacity() {
+        use cec_core::{
+            pndr_dpos_s06_binding::financial_owner_root, pndr_publication::Capacity,
+            pndr_wallet_installed_binding::RUN_ROOT,
+        };
+        let root = Path::new(RUN_ROOT);
+        for role in ["p", "q", "r"] {
+            for selected in [root.join(role), financial_owner_root(root, role)] {
+                assert_eq!(s28_archive_run(&selected).unwrap(), root);
+                assert_eq!(local_archive_capacity(&selected).unwrap(), Capacity::DposI5LocalV1);
+            }
+        }
+        assert_eq!(s28_archive_roles(root, false), &["p", "q", "r"]);
+        assert!(!replacement_archive_projection(root));
+        for outside in [root.join("other"), root.join("p/other"), root.join("provider-view/q")] {
+            assert!(local_archive_capacity(&outside).is_err());
         }
     }
 
