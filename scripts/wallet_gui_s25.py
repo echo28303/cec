@@ -702,13 +702,13 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
     check_writer(ROOT / "desktop/source/account")
     join("source-catalog", custody="installed")
 
-    def independent_pin(height=None):
-        while history.last < (height or 1) or not history.fresh_successor(history.last):
+    def independent_pin(minimum=1, *, exact=False):
+        while history.last < minimum or not history.fresh_successor(history.last):
             if stop.exists():
                 return None
             pump()
             time.sleep(0.25)
-        cutoff = height or history.last
+        cutoff = minimum if exact else history.last
         history.save_pin(cutoff)
         return ROOT / "native" / f"independent-pin-{cutoff}.json"
 
@@ -724,7 +724,7 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
          and type(fence["verified_height"]) is int and fence["verified_height"] >= funding["signed_successor"],
          "S25_JOINED_ORIGINAL_FENCE_AT_VERIFIED_FUNDING_CUT")
     resume_height = fence["verified_height"] + 1
-    resume_pin = independent_pin(resume_height)
+    resume_pin = independent_pin(resume_height, exact=True)
     if resume_pin is None:
         return
     join("create-recovered-trust", resume_height, owner.digest(resume_pin), custody=None)
