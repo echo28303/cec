@@ -452,7 +452,7 @@ fn preflight_s25_recovery(env: &SetupEnvironment<'_>, authorization: &Value) {
         UnixTransport::new_for_capacity_with_receiver_evidence(
             coordinator,
             capacity,
-            cec_abci::pndr_archive::ArchiveCodec::DposI5LocalV1,
+            cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1,
             Arc::from(evidence.as_slice()),
             expected,
         )
