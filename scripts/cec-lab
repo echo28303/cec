@@ -98,6 +98,12 @@ def w21_swap_worktree_run(path: Path) -> bool:
     return ROOT == W21_SWAP_TOPIC and path == W21_SWAP_NATIVE
 
 
+def gui_s25_native_run(path: Path) -> bool:
+    return (GUI_S25_NAMESPACE and path == GUI_S25_NATIVE
+            and [line.split(":", 1)[0].strip() for line in Path("/proc/net/dev").read_text().splitlines()
+                 if ":" in line] == ["lo"])
+
+
 def support_directory() -> Path:
     if (GUI_S03_NAMESPACE or GUI_S04_NAMESPACE or GUI_S05_NAMESPACE or GUI_S07_NAMESPACE
             or GUI_S18_NAMESPACE or GUI_S25_NAMESPACE):
@@ -1473,7 +1479,8 @@ class Run:
         self._nam_supply_controller = None
         self.path = path.resolve(strict=True)
         require(self.path.is_relative_to((ROOT / ".local").resolve())
-                or w21_swap_worktree_run(self.path), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
+                or w21_swap_worktree_run(self.path) or gui_s25_native_run(self.path),
+                "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
         private(self.path, True)
         self.sentinel = read_json(self.path / "RUN-SENTINEL.json")
         require(self.sentinel.get("schema") == "cec-lab-run-v0"
@@ -5064,7 +5071,12 @@ def initialize(args) -> dict:
     canonical_destination = destination.resolve()
     require(canonical_destination.is_relative_to((ROOT / ".local").resolve())
             or (swaps_s09 and destination == canonical_destination
-                and w21_swap_worktree_run(canonical_destination)), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
+                and w21_swap_worktree_run(canonical_destination))
+            or (destination == canonical_destination and gui_s25_native_run(canonical_destination)),
+            "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
+    binding = plan.get("dpos_s06_binding")
+    if canonical_destination == GUI_S25_NATIVE or isinstance(binding, dict) and binding.get("schema_version") == GUI_S25_BINDING:
+        require_gui_plan(canonical_destination, plan)
     private_api_root = getattr(args, "private_api_unix_root", None)
     if private_api_root is not None:
         private_api_root = private_api_directory(Path(private_api_root))
