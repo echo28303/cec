@@ -115,11 +115,37 @@ pub(super) fn audit(env: &SetupEnvironment<'_>, incoming_tx_hex: &str, outgoing_
     assert_eq!(ledger.spends().len(), 2);
     assert_eq!(staking.funded_fee_atoms(), total_fee);
     assert_eq!(ledger.collected_fees(), 0);
+    let (output, schema) = if fixture() == Fixture::GuiS25 {
+        let source: Value = load("s25-source-stopped-accounting.json");
+        assert_eq!(source["schema"], "cec-wallet-gui-s25-source-stopped-accounting-v1");
+        assert_eq!(source["funding_candidate"], incoming_tx_hex);
+        assert!(
+            source["funding_output_commitment"]
+                == hex::encode(payments[0].payment().commitments()[0])
+                && source["funding_output_nullifier"]
+                    == hex::encode(payments[1].payment().nullifiers()[0]),
+            "recovered payment must spend the authenticated source note"
+        );
+        assert!(
+            source["authenticated_checkpoint"]["height"].as_u64().unwrap() < payments[1].height()
+        );
+        assert_eq!(payments[0].payment().fee(), FEE);
+        assert_eq!(payments[1].payment().fee(), FEE);
+        (
+            "s25-signed-accounting.json",
+            "cec-wallet-gui-s25-signed-accounting-v1",
+        )
+    } else {
+        (
+            "s18-signed-accounting.json",
+            "cec-wallet-gui-s18-signed-accounting-v1",
+        )
+    };
     let context = ledger.context();
     save(
-        "s18-signed-accounting.json",
+        output,
         &json!({
-            "schema": "cec-wallet-gui-s18-signed-accounting-v1",
+            "schema": schema,
             "elapsed_ms": started.elapsed().as_millis(),
             "height": height,
             "state_hash": hex::encode(ledger.state_hash()),
@@ -190,7 +216,9 @@ fn open_installed_audit_owner(
     let progress = setup.progress().unwrap();
     assert!(progress.initial_allocated && !progress.paused && !progress.pending_original);
     assert_eq!(progress.stage, Stage::Receiving);
-    assert_eq!(progress.backup, BackupAdvice::Postponed);
+    if fixture() != Fixture::GuiS25 {
+        assert_eq!(progress.backup, BackupAdvice::Postponed);
+    }
     assert!(created.wallet.runtime_is_finished());
     (setup, created, request)
 }
@@ -215,6 +243,89 @@ pub(super) fn installed_warm_audit(env: &SetupEnvironment<'_>, signed_height: u6
     installed_receipts_at_cut(env, signed_height, signed_hash, S23_SELECTION);
 }
 
+pub(super) fn installed_s25_source_audit(
+    env: &SetupEnvironment<'_>,
+    signed_height: u64,
+    signed_hash: &str,
+) {
+    assert_eq!(fixture(), Fixture::GuiS25);
+    installed_receipts_at_cut(env, signed_height, signed_hash, S25_SELECTION);
+}
+
+pub(super) fn installed_s25_source_catalog(env: &SetupEnvironment<'_>) {
+    assert_eq!(fixture(), Fixture::GuiS25);
+    let installation = root().join("public-retained/installation.json");
+    let digest = sha(&installation);
+    let install = InstalledSetup::load(&installation, digest).unwrap();
+    assert!(install.supports_financial_recovery());
+    let (setup, mut created, request) = open_installed_audit_owner(env, &install, digest);
+    let password = Zeroizing::new(fs::read(root().join("audit-password")).unwrap());
+    let opening = setup
+        .begin_created_backup_catalog(&created.wallet, &created.session, &request)
+        .unwrap();
+    let (mut catalog, session) = opening
+        .open_installed_source(
+            Credential::Password { slot: INSTALLED_PASSWORD_SLOT, password: &password },
+            [root().join("q/sa/m.sock"), root().join("q/sb/m.sock")],
+        )
+        .unwrap();
+    let current = catalog.current_writer_snapshot(&session).unwrap();
+    let decision = current.decision();
+    let floor = decision.floor();
+    assert_eq!(floor.head, decision.head());
+    let projection = json!({
+        "schema": "cec-wallet-gui-s25-source-catalog-current-v1",
+        "installation_sha256": hex::encode(digest),
+        "head": hex::encode(decision.head()),
+        "generation": decision.state().generation,
+        "epoch": decision.epoch(),
+        "index": floor.index,
+        "lineage": hex::encode(decision.enrollment().identity().unwrap()),
+    });
+    catalog.lock();
+    drop(catalog);
+    assert!(created.wallet.close().unwrap().is_none());
+    save("trust/source-catalog-current.json", &projection);
+}
+
+fn save_s25_recovery_inputs(
+    env: &SetupEnvironment<'_>,
+    install: &InstalledSetup,
+    wallet: &NativeWallet,
+    session: &Session,
+) {
+    let password = Zeroizing::new(fs::read(root().join("audit-password")).unwrap());
+    let inputs = wallet
+        .fixture_gui_s25_recovery_inputs(
+            session, env, install,
+            Credential::Password { slot: INSTALLED_PASSWORD_SLOT, password: &password },
+        )
+        .unwrap();
+    let trust = root().join("trust");
+    put(&trust.join("change-bundle"), &inputs.change_bundle);
+    put(&trust.join("receiver-endpoint-evidence"), &inputs.receiver_evidence);
+    save(
+        "trust/source-recovery-public-projection.json",
+        &json!({
+            "schema": "cec-wallet-gui-s25-source-recovery-public-projection-v1",
+            "installation_sha256": hex::encode(install.selection_digest()),
+            "account": {
+                "row": 0,
+                "version": inputs.path.version.as_u16(),
+                "network_namespace_hex": hex::encode(inputs.path.network_namespace),
+                "account_index": inputs.path.account_index,
+                "purpose": inputs.path.purpose.as_u16(),
+                "original_hex": hex::encode(inputs.card.original),
+                "receive_root_hex": hex::encode(inputs.card.receive_root),
+                "change_root_hex": hex::encode(inputs.card.change_root),
+                "required_until": inputs.card.required_until,
+            },
+            "change_bundle_sha256": hex::encode(Sha256::digest(&inputs.change_bundle)),
+            "receiver_endpoint_evidence_sha256": hex::encode(Sha256::digest(&inputs.receiver_evidence)),
+        }),
+    );
+}
+
 fn installed_receipts_at_cut(
     env: &SetupEnvironment<'_>,
     signed_height: u64,
@@ -237,8 +348,10 @@ fn installed_receipts_at_cut(
     let installation_digest = sha(&path);
     let install = InstalledSetup::load(&path, installation_digest).unwrap();
     let (_, valid_until) = install.initial_managed_interval().unwrap();
-    if schema == S23_SELECTION {
-        assert!(now() < valid_until);
+    if matches!(schema, S23_SELECTION | S25_SELECTION) {
+        if schema == S23_SELECTION {
+            assert!(now() < valid_until);
+        }
         assert!(!root().join("admission/managed-successor-01.json").exists());
     } else {
         assert!(now() >= valid_until);
@@ -331,6 +444,18 @@ fn installed_receipts_at_cut(
     assert_eq!(snapshot.balances.coverage.spent_notes, 0);
     let cut = snapshot.owner_checkpoint.unwrap();
     assert!(last_payment_height < cut.height && cut.height < signed_height);
+    let source_note = if schema == S25_SELECTION {
+        let commitment = cec_api::id(funding["recipient_commitment"].as_str().unwrap()).unwrap();
+        let note = wallet
+            .fixture_gui_s25_source_note(session, env, cec_api::id(candidate).unwrap(), commitment)
+            .unwrap();
+        assert_eq!(note.atoms, INCOMING);
+        assert_eq!(note.height, cut.height);
+        assert_eq!(note.commitment, commitment);
+        Some(note)
+    } else {
+        None
+    };
 
     // The stopped logical page covers outgoing originals. The separate
     // stopped Asset Detail reader independently checks the incoming note's
@@ -451,6 +576,7 @@ fn installed_receipts_at_cut(
             S21_SELECTION => "cec-wallet-gui-s21-installed-stopped-accounting-v1",
             S22_SELECTION => "cec-wallet-gui-s22-installed-stopped-accounting-v1",
             S23_SELECTION => "cec-wallet-gui-s23-installed-stopped-accounting-v1",
+            S25_SELECTION => "cec-wallet-gui-s25-source-stopped-accounting-v1",
             _ => unreachable!(),
         },
         "installation_sha256": hex::encode(installation_digest),
@@ -464,6 +590,10 @@ fn installed_receipts_at_cut(
         "independent_signed_hash": signed_hash, "retained_payment_approvals": approvals,
         "auditor_dispatch_counts": [0, 0], "service_actor_started": false,
     });
+    if let Some(note) = source_note {
+        evidence["funding_output_nullifier"] = json!(hex::encode(note.nullifier));
+        save_s25_recovery_inputs(env, &install, wallet, session);
+    }
     drop(client);
     if renewed {
         let share = root().join("exchange/renewed-receiving-share.bin");
@@ -496,6 +626,7 @@ fn installed_receipts_at_cut(
         S21_SELECTION => "s21-installed-stopped-accounting.json",
         S22_SELECTION => "s22-installed-receipt-accounting.json",
         S23_SELECTION => "s23-installed-stopped-accounting.json",
+        S25_SELECTION => "s25-source-stopped-accounting.json",
         _ => unreachable!(),
     };
     save(output, &evidence);

@@ -706,8 +706,9 @@ mod p3 {
     fn s06(root: &Path) -> bool {
         cec_core::pndr_dpos_s06_binding::is_fixture_root(root)
     }
-    fn gui_s18(root: &Path) -> bool {
+    fn installed_gui_source(root: &Path) -> bool {
         root == Path::new(cec_core::pndr_dpos_s06_binding::GUI_S18_R1_ROOT)
+            || cec_core::pndr_wallet_gui_s25_binding::is_fixture_root(root)
     }
     fn s12(root: &Path) -> bool {
         cec_core::pndr_nam_s12_binding::is_fixture_root(root)
@@ -904,6 +905,8 @@ mod p3 {
             b"CEC-SWAPS-S05-FRESH-GENESIS-KEY-v1\0".as_slice()
         } else if s04(root) {
             b"CEC-SWAPS-S04-FRESH-GENESIS-KEY-v1\0".as_slice()
+        } else if cec_core::pndr_wallet_gui_s25_binding::is_fixture_root(root) {
+            b"CEC-WALLET-GUI-S25-FRESH-GENESIS-KEY-v1\0".as_slice()
         } else if cec_core::pndr_dpos_s06_binding::is_financial_fixture_root(root) {
             b"CEC-W16-W20-S06-FRESH-GENESIS-KEY-v1\0".as_slice()
         } else if s06(root) {
@@ -1019,7 +1022,7 @@ mod p3 {
             None
         };
         for (name, label) in OWNERS.into_iter().chain([("reserve", "reserve")]) {
-            if gui_s18(root) && name == "q" {
+            if installed_gui_source(root) && name == "q" {
                 // The installed wallet does not exist when genesis is prepared.
                 // This public placeholder carries no allocation or signing role.
                 owners.insert(label, hex::encode([1; 32]));
@@ -1502,7 +1505,7 @@ mod p3 {
                     asset: NATIVE,
                     ordinal: 7,
                     amount: if s12(root) { 100 } else { 30 },
-                    owner: if gui_s18(root) {
+                    owner: if installed_gui_source(root) {
                         reserve
                     } else if s12(root) {
                         owners[2]
@@ -1982,7 +1985,7 @@ mod p3 {
             )?;
             need(
                 binding.owners.iter().zip(&owners).enumerate().all(|(index, (bound, actual))| {
-                    if gui_s18(root) && index == 1 {
+                    if installed_gui_source(root) && index == 1 {
                         // The permit's provisional q key is the separately selected
                         // installer issuer. It is never a genesis note owner.
                         !owners.iter().any(|owner| owner.bytes() == bound.owner_key)
@@ -3354,6 +3357,33 @@ mod p3 {
             assert_eq!(liquid, [(6, 1000), (8, 40), (9, 30)]);
             assert_eq!(allocations.iter().filter(|row| row.asset == NATIVE)
                 .map(|row| row.amount as u128).sum::<u128>(), supply::GENESIS_CEC);
+        }
+
+        #[test]
+        fn gui_s25_genesis_funds_only_independent_payer_and_never_installed_q() {
+            let owner = |identity| {
+                let mut key = [0; 32];
+                key[0] = identity;
+                FieldBytes::new(key).unwrap()
+            };
+            let owners = [1, 2, 3, 4].map(owner);
+            let reserve = owner(5);
+            let run = Path::new(cec_core::pndr_wallet_gui_s25_binding::RUN_ROOT);
+            let allocations = allocation_plan(run, &owners, reserve, None).unwrap();
+            assert!(allocations.iter().all(|row| row.owner != owners[1]));
+            assert_eq!(
+                allocations.iter()
+                    .filter(|row| row.asset == NATIVE && row.owner == owners[0] && !ORDINALS.contains(&row.ordinal))
+                    .map(|row| row.amount)
+                    .sum::<u64>(),
+                1070,
+            );
+            assert!(
+                allocations == allocation_plan(
+                    Path::new(cec_core::pndr_dpos_s06_binding::GUI_S18_R1_ROOT),
+                    &owners, reserve, None,
+                ).unwrap(),
+            );
         }
 
         #[test]

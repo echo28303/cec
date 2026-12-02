@@ -565,6 +565,8 @@ impl UnixTransport {
                 == Path::new(cec_core::pndr_wallet_gui_s11_binding::RUN_ROOT)
                     .join("p/c.sock")
                     .as_os_str()
+                || endpoint.as_os_str()
+                    == Path::new(cec_core::pndr_wallet_gui_s25_binding::COORDINATOR).as_os_str()
                 || cec_core::pndr_s28_grant::WALLET_W06_W10_S09_R2_ROUTES
                     .iter()
                     .any(|route| endpoint == Path::new(route.root).join("p/c.sock")))
@@ -616,6 +618,37 @@ impl UnixTransport {
             return Err(Error::Guarded);
         }
         self.deadline_mode = DeadlineMode::CheckedHistoryPublication;
+        Ok(self)
+    }
+
+    /// This exact installed recovery purpose also admits ordinary publication.
+    /// Only its admitted original receiver projection can select the transport.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn with_gui_s25_recovery_deadline(
+        mut self,
+        genesis: &crate::genesis::ApplicationGenesis,
+    ) -> Result<Self> {
+        use cec_core::pndr_wallet_gui_s25_binding as s25;
+        let ledger = genesis.ledger();
+        let descriptor = ledger.descriptor();
+        let permit = descriptor.local_pndr_authorization().ok_or(Error::Guarded)?;
+        let (_, selected) = self.receiver_evidence.as_ref().ok_or(Error::Guarded)?;
+        let original = &selected.original;
+        let context = ledger.context();
+        let binding = s25::verify_manifest(permit.manifest()).map_err(|_| Error::Guarded)?;
+        if !descriptor.dpos_s06_local()
+            || !descriptor.network_admission_allowed()
+            || self.endpoint.as_os_str() != Path::new(s25::COORDINATOR).as_os_str()
+            || self.endpoint != binding.owners[1].endpoint_root.join("c.sock")
+            || binding.capacity != self.capacity.identity()
+            || original[..32] != context.network
+            || original[32..64] != context.config
+            || original[64..96] != context.profile
+            || original[96..128] != ledger.genesis_hash()
+        {
+            return Err(Error::Guarded);
+        }
+        self.deadline_mode = DeadlineMode::CheckedPublication;
         Ok(self)
     }
     fn check_static_authority(&self) -> Result<()> {
@@ -747,11 +780,31 @@ impl UnixTransport {
         transport.deadline_mode = DeadlineMode::CheckedPublication;
         Ok(transport)
     }
-    /// Use the inherited publication deadline for the authenticated S18 local
-    /// owner and its exact endpoint. Writer and archive authority stay with
-    /// the checked publication owner.
+    /// Retain the existing exact S18 entry point.
     #[cfg(feature = "pndr-local-network-candidate")]
     pub fn new_gui_s18_for_capacity_with_archive_codec(
+        endpoint: &Path,
+        capacity: Capacity,
+        archive_codec: ArchiveCodec,
+        genesis: &crate::genesis::ApplicationGenesis,
+        owner_root: &Path,
+        original: &[u8; 160],
+    ) -> Result<Self> {
+        use cec_core::pndr_dpos_s06_binding as s06;
+        let permit = genesis.ledger().descriptor().local_pndr_authorization().ok_or(Error::Guarded)?;
+        if s06::installed_payment_root(permit.manifest()) != Some(Path::new(s06::GUI_S18_R1_ROOT)) {
+            return Err(Error::Guarded);
+        }
+        Self::new_gui_installed_for_capacity_with_archive_codec(
+            endpoint, capacity, archive_codec, genesis, owner_root, original,
+        )
+    }
+
+    /// Use the inherited publication deadline for an authenticated installed
+    /// local owner and its exact endpoint. The checked publication owner
+    /// still supplies writer and archive authority.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn new_gui_installed_for_capacity_with_archive_codec(
         endpoint: &Path,
         capacity: Capacity,
         archive_codec: ArchiveCodec,
@@ -770,8 +823,7 @@ impl UnixTransport {
             || !descriptor.network_admission_allowed()
             || capacity != Capacity::DposI5LocalV1
             || archive_codec != ArchiveCodec::DposI5LocalV1
-            || manifest["schema_version"] != s06::GUI_S18_AUTHORIZATION_SCHEMA
-            || raw["schema_version"] != s06::GUI_S18_R1_BINDING_SCHEMA
+            || s06::installed_payment_root(manifest).is_none()
             || original[..32] != context.network
             || original[32..64] != context.config
             || original[64..96] != context.profile

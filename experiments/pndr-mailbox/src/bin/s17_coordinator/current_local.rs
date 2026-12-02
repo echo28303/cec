@@ -158,6 +158,11 @@ pub(super) fn original_operation_allowed(work: &Path, operation: u8) -> bool {
             && matches!(operation, 1 | 2 | 3 | 4 | 17 | 18 | 21 | 23 | 24 | 34 | 35);
     }
 
+    if let Some(root) = l::current_local_root(work).filter(|root| l::is_wallet_gui_s25_root(root)) {
+        return !matches!(operation, 40..=43)
+            && (!matches!(operation, 33 | 36)
+                || work.as_os_str() == root.join("q/send").as_os_str());
+    }
     if l::current_local_root(work).is_some_and(|root| l::is_current_same_pair_recovery_root(&root))
     {
         // Selected same-pair fixtures permit original factor rebind and
@@ -867,7 +872,7 @@ impl Plan {
             });
         }
         r.end()?;
-        if l::is_dpos_s06_root(&root) || swaps_s18 {
+        if l::is_dpos_s06_root(&root) || l::is_wallet_gui_s25_root(&root) || swaps_s18 {
             for (owner, name) in owners.iter().zip(l::current_owner_names(&root)) {
                 let base = root.join("w").join(name);
                 l::need(
@@ -1190,9 +1195,67 @@ pub(super) fn s18_rebind_inputs(driver: &Driver, body: &[u8]) -> Result<Vec<u8>>
     s18_rebind_stage_with(&paths, &factors, s26::stable)
 }
 
+fn gui_s25_rebind_context(driver: &Driver) -> Result<[PathBuf; 3]> {
+    let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
+    let q = root.join("q");
+    let own = driver.own_receive.as_ref().ok_or(Error::Denied)?;
+    l::need(
+        l::is_wallet_gui_s25_root(&root)
+            && driver.sender.work.as_os_str() == q.join("send").as_os_str()
+            && driver.recipient.work.as_os_str() == q.join("recv").as_os_str()
+            && own.work.as_os_str() == q.join("own-recv").as_os_str()
+            && driver.replacement.is_none()
+            && driver.sender.pair.capacity == w::Capacity::DposI5LocalV1
+            && driver.recipient.pair.capacity == w::Capacity::DposI5LocalV1
+            && own.pair.capacity == w::Capacity::DposI5LocalV1
+            && own.pair.original == driver.sender.pair.original
+            && i5_recovery_enrollment(driver, own)?.as_slice()
+                == l::read(&q.join("own-receive-enrollment"), 16384)?.as_slice()
+            && i5_recovery_enrollment(driver, &driver.recipient)?.as_slice()
+                == l::read(&q.join("enrollment"), 16384)?.as_slice(),
+    )?;
+    let directory = pndr_mailbox::private_root(&q)?;
+    s18_bootstrap_bind(&directory, &directory)?;
+    // Only these three exact recovered factors may enter q's existing service
+    // namespace. The destination process need never mount the old wallet or w/q.
+    let inputs = q.join("restore-inputs");
+    Ok(["original", "software-backend", "service-recovery"].map(|leaf| inputs.join(leaf)))
+}
+
+fn gui_s25_rebind_kit(driver: &Driver, kit: &[u8]) -> Result<()> {
+    let q = driver.sender.work.parent().ok_or(Error::Denied)?;
+    l::need(
+        kit == l::read(&q.join("original-recovery-kit"), 16384)?.as_slice()
+            && l::read(&q.join("original-kit-binding"), 32)?.as_slice()
+                == p::hash(kit, &Metrics::default()),
+    )
+}
+
+pub(super) fn gui_s25_rebind_inputs(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
+    let paths = gui_s25_rebind_context(driver)?;
+    let factors = s18_inline_rebind_factors(body, &driver.sender.pair.original)?;
+    gui_s25_rebind_kit(driver, &factors[2])?;
+    let inputs = paths[0].parent().ok_or(Error::Denied)?;
+    s26::directory(inputs)?;
+    let directory = pndr_mailbox::private_root(inputs)?;
+    s18_bootstrap_bind(&directory, &directory)?;
+    s18_rebind_stage_with(&paths, &factors, s26::stable)
+}
+
 pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>> {
     if driver.sender.pair.capacity != w::Capacity::DposI5LocalV1 {
         return Ok(None);
+    }
+    if l::current_local_root(&driver.sender.work)
+        .is_some_and(|root| l::is_wallet_gui_s25_root(&root))
+    {
+        let paths = gui_s25_rebind_context(driver)?;
+        l::need(
+            l::read(&paths[0], 160)?.as_slice() == driver.sender.pair.original
+                && l::read(&paths[1], 234)?.len() == 234,
+        )?;
+        gui_s25_rebind_kit(driver, &l::read(&paths[2], 16384)?)?;
+        return Ok(Some(paths));
     }
     if l::current_local_root(&driver.sender.work).is_some_and(|root| l::is_swaps_s18_root(&root)) {
         let paths = s18_rebind_context(driver)?;
@@ -1952,10 +2015,11 @@ fn workflow_projection_until(
     required_until: u64,
 ) -> Result<u64> {
     if !l::current_local_root(work).as_deref().is_some_and(|root| {
-        pndr_mailbox::pndr_s28_grant::W16_W20_FINANCIAL_ROOTS
-            .into_iter()
-            .chain(pndr_mailbox::pndr_s28_grant::w16_w20_dpos_financial_roots())
-            .any(|run| root == Path::new(run))
+        l::is_wallet_gui_s25_root(root)
+            || pndr_mailbox::pndr_s28_grant::W16_W20_FINANCIAL_ROOTS
+                .into_iter()
+                .chain(pndr_mailbox::pndr_s28_grant::w16_w20_dpos_financial_roots())
+                .any(|run| root == Path::new(run))
     }) {
         return Ok(required_until);
     }
@@ -2972,14 +3036,11 @@ fn protect_third_own_keys(
     Ok(())
 }
 
-/// The S18 master Catalog uses Bob's actual original archive services. These
-/// are the already signed right-1 capabilities selected by normal namespace
-/// provisioning, not a new grant or a replacement policy. NativeCatalog enroll
-/// reauthenticates them through each provider's normal Catalog authority API.
-fn export_swaps_s18_catalog_providers(root: &Path, bob: &Driver) -> Result<()> {
+/// The original master Catalog uses q's actual archive services. NativeCatalog
+/// enroll reauthenticates these existing signed capabilities with both services.
+fn export_catalog_providers(root: &Path, bob: &Driver) -> Result<()> {
     l::need(
-        l::is_swaps_s18_root(root)
-            && bob.sender.work == root.join("q/send")
+        bob.sender.work.as_os_str() == root.join("q/send").as_os_str()
             && bob.sender.pair.capacity == w::Capacity::DposI5LocalV1,
     )?;
     let mut providers = Zeroizing::new(b"PNDRW09CATS\x01".to_vec());
@@ -3006,6 +3067,16 @@ fn export_swaps_s18_catalog_providers(root: &Path, bob: &Driver) -> Result<()> {
     }
     let inputs = root.join("recovery-inputs");
     s26::directory(&inputs)?;
+    if l::is_wallet_gui_s25_root(root) {
+        let directory = pndr_mailbox::private_root(&inputs)?;
+        s18_bootstrap_bind(&directory, &directory)?;
+        let [a, b] = &bob.sender.services;
+        l::need(
+            a.catalog.pin().service() != b.catalog.pin().service()
+                && a.catalog.pin().public_key() != b.catalog.pin().public_key()
+                && bob.domains[0] != bob.domains[1],
+        )?;
+    }
     s26::stable(&inputs.join("catalog-provider-enrollment"), &providers)
 }
 
@@ -3402,12 +3473,17 @@ fn run_at_selected(raw: &[u8], swaps_s18: bool) -> Result<()> {
     }
     if swaps_s18 {
         startup("SWAPS_S18_CATALOG_PROVIDER_EXPORT", || {
-            export_swaps_s18_catalog_providers(&plan.root, &b)
+            export_catalog_providers(&plan.root, &b)
         })?;
     }
     let mut providers = startup("PROVIDER_START", || {
         Providers::start(&plan.root, &plan.clock, &roots, &scopes)
     })?;
+    if l::is_wallet_gui_s25_root(&plan.root) {
+        startup("GUI_S25_CATALOG_PROVIDER_EXPORT", || {
+            export_catalog_providers(&plan.root, &b)
+        })?;
+    }
     for (index, driver) in [&mut a, &mut b, &mut c]
         .into_iter()
         .chain(d.iter_mut())
@@ -3577,6 +3653,23 @@ fn run_at_selected(raw: &[u8], swaps_s18: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gui_s25_takeover_is_admitted_only_for_the_exact_installed_q() {
+        let run = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_GUI_S25_ROOT);
+        let q = run.join("q/send");
+        assert_eq!(l::current_local_root(&q).as_deref(), Some(run));
+        assert_eq!(capacity(&q), w::Capacity::DposI5LocalV1);
+        for op in [33, 36] {
+            assert!(original_operation_allowed(&q, op));
+            assert!(!original_operation_allowed(&run.join("p/send"), op));
+            assert!(!original_operation_allowed(&run.join("r/send"), op));
+        }
+        for suffix in ["q/./send", "q//send", "q/../p/send", "desktop/destination/other", "w/s"] {
+            assert!(l::current_local_root(&run.join(suffix)).is_none());
+        }
+        assert!(!original_operation_allowed(&q, 41));
+    }
 
     #[test]
     fn swaps_s18_financial_plan_requires_exact_recovered_provider_and_original_factors() {

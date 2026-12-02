@@ -192,15 +192,26 @@ pub const WALLET_W06_W10_S10_ROUTES: [WalletW06S10Route; 2] = [
     },
 ];
 pub const WALLET_GUI_S11_ROOT: &str = "/run/user/1000/cec-tauri-s11-v2";
+pub const WALLET_GUI_S25_ROOT: &str = "/run/user/1000/cec-t25";
 pub const WALLET_GUI_S11_PROTECTED_WORKER_ROOT: &str =
     "/run/user/1000/cec-tauri-s11-v2/protected-worker";
+pub const WALLET_GUI_S25_PROTECTED_WORKER_ROOT: &str =
+    "/run/user/1000/cec-t25/protected-worker";
 
 /// S11 has an owner-private tmpfs at its exact /run path. Namespace owners
 /// separately require isolated tmpfs, PID and network. This check admits
 /// only the ancestors made for that mount and no ambient runtime entries.
 pub fn wallet_gui_s11_isolated_run_tree() -> bool {
+    isolated_gui_run_tree(WALLET_GUI_S11_ROOT)
+}
+
+pub fn wallet_gui_s25_isolated_run_tree() -> bool {
+    isolated_gui_run_tree(WALLET_GUI_S25_ROOT)
+}
+
+fn isolated_gui_run_tree(root: &str) -> bool {
     use std::path::Path;
-    let root = Path::new(WALLET_GUI_S11_ROOT);
+    let root = Path::new(root);
     let mut child = root;
     for ancestor in root
         .ancestors()
@@ -1726,6 +1737,9 @@ pub fn verify_local_endpoint_files(
         parent.as_os_str() == std::path::Path::new(WALLET_W06_W10_S07R1_ROOT).as_os_str()
     });
     let wallet_gui_s11 = root == std::path::Path::new(WALLET_GUI_S11_ROOT).join("p");
+    let wallet_gui_s25 = ["p", "q", "r"].into_iter().any(|role| {
+        root.as_os_str() == std::path::Path::new(WALLET_GUI_S25_ROOT).join(role).as_os_str()
+    });
     let wallet_s05b = root
         .parent()
         .is_some_and(|parent| parent == std::path::Path::new(WALLET_W06_W10_S05B_ROOT));
@@ -1773,6 +1787,7 @@ pub fn verify_local_endpoint_files(
             || wallet_s06
             || wallet_s05b
             || wallet_gui_s11
+            || wallet_gui_s25
             || wallet_s07r1
             || wallet_s09
             || wallet_s10)
@@ -1860,6 +1875,12 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
     let s11 = std::path::Path::new(WALLET_GUI_S11_ROOT).join("p");
     if endpoint == s11.join("c.sock") {
         return Ok(s11);
+    }
+    for role in ["p", "q", "r"] {
+        let root = std::path::Path::new(WALLET_GUI_S25_ROOT).join(role);
+        if endpoint.as_os_str() == root.join("c.sock").as_os_str() {
+            return Ok(root);
+        }
     }
     let s05b = std::path::Path::new(WALLET_W06_W10_S05B_ROOT).join("p");
     if endpoint.as_os_str() == s05b.join("c.sock").as_os_str() {

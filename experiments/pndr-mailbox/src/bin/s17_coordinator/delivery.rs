@@ -979,9 +979,12 @@ fn receiver_discovery_route(kit: &Path) -> Option<(PathBuf, bool)> {
     {
         return None;
     }
-    let gui_s18 = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_GUI_S18_R1_ROOT).join("q");
-    if kit.as_os_str() == gui_s18.join("own-receive-original").as_os_str() {
-        return Some((gui_s18, true));
+    use pndr_mailbox::pndr_s28_grant as grant;
+    for run in [grant::WALLET_GUI_S18_R1_ROOT, grant::WALLET_GUI_S25_ROOT] {
+        let q = Path::new(run).join("q");
+        if kit.as_os_str() == q.join("own-receive-original").as_os_str() {
+            return Some((q, true));
+        }
     }
     let receive = match kit.file_name()?.to_str()? {
         "receive-discovery" => true,
@@ -992,6 +995,10 @@ fn receiver_discovery_route(kit: &Path) -> Option<(PathBuf, bool)> {
     let s11 = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_GUI_S11_ROOT);
     if inputs.as_os_str() == s11.join("c/recovered/owner").as_os_str() {
         return Some((s11.join("p"), receive));
+    }
+    let s25 = Path::new(grant::WALLET_GUI_S25_ROOT);
+    if inputs.as_os_str() == s25.join("desktop/destination/recovered/owner").as_os_str() {
+        return Some((s25.join("q"), receive));
     }
     if inputs.file_name()? != "owner" {
         return None;
@@ -1029,9 +1036,13 @@ struct ReceiverDiscoveryEvidence<'a> {
 
 /// Acquire the same q's read-only endpoint evidence inside the provider
 /// namespace. The native installation independently pins the projected bytes.
-pub(super) fn project_gui_s18_receiver(output: &Path) -> Result<()> {
+pub(super) fn project_gui_receiver(run: &Path, output: &Path) -> Result<()> {
     use pndr_mailbox::pndr_s28_grant as grant;
-    let root = Path::new(grant::WALLET_GUI_S18_R1_ROOT).join("q");
+    let root = run.join("q");
+    l::need(
+        run.as_os_str() == Path::new(grant::WALLET_GUI_S18_R1_ROOT).as_os_str()
+            || l::is_wallet_gui_s25_root(run),
+    )?;
     l::need(output.as_os_str() == root.join("receiver-endpoint-evidence-v1").as_os_str())?;
     let read = |leaf| l::read(&root.join(leaf), 16384);
     let original = read("original")?;
@@ -1118,7 +1129,7 @@ fn authenticate_receiver_original(
     let evidence = grant::parse_dpos_receiver_endpoint_evidence(receiver.evidence)
         .map_err(|_| Error::Denied)?;
     l::need(receiver.own_enrollment == evidence.own_receive_enrollment && scopes.len() == 2)?;
-    if root.as_os_str() == Path::new(grant::WALLET_GUI_S18_R1_ROOT).join("q").as_os_str() {
+    if kit.as_os_str() == root.join("own-receive-original").as_os_str() {
         for (name, expected) in [
             ("enrollment", evidence.enrollment),
             ("original-recovery-kit", evidence.original_kit),
@@ -1246,7 +1257,27 @@ fn retrieve_current_original_domain(scope: &OriginalReadScope) -> Result<Zeroizi
 /// Current original READ authority only. Authentication of both complete scopes
 /// precedes network access, and no result exists until both verified copies do.
 pub(super) fn retrieve_current_original(raw: &[u8]) -> Result<()> {
-    let (kit, output, receiver) = current_original_request(raw)?;
+    retrieve_original(current_original_request(raw)?)
+}
+
+pub(super) fn retrieve_gui_s25_receiver(request: &Path, raw: &[u8]) -> Result<()> {
+    let selected = current_original_request(raw)?;
+    let (kit, output, receiver) = &selected;
+    let run = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_GUI_S25_ROOT);
+    let scope = receiver_discovery_route(kit).ok_or(Error::Denied)?.0;
+    l::need(
+        receiver.is_some()
+            && scope.as_os_str() == run.join("q").as_os_str()
+            && request.parent().is_some_and(|parent| {
+                output.as_os_str() == parent.join("objects").as_os_str()
+            }),
+    )?;
+    retrieve_original(selected)
+}
+
+fn retrieve_original(
+    (kit, output, receiver): (PathBuf, PathBuf, Option<ReceiverDiscoveryEvidence<'_>>),
+) -> Result<()> {
     let file;
     let discovery = if let Some(receiver) = &receiver {
         receiver.discovery
@@ -1299,7 +1330,7 @@ mod original_scope_tests {
         }
         assert!(current_original_request(&request)?.2.is_some());
         assert!(retrieve_current_original(&request).is_err());
-        assert!(project_gui_s18_receiver(&run.join("p/receiver-endpoint-evidence-v1")).is_err());
+        assert!(project_gui_receiver(run, &run.join("p/receiver-endpoint-evidence-v1")).is_err());
         Ok(())
     }
 

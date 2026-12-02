@@ -428,6 +428,7 @@ pub(crate) enum RecoveryProfile<'a> {
     WalletW04W05S10,
     WalletW06W10S05b,
     WalletGuiS11,
+    WalletGuiS25,
     WalletW06W10S06,
     WalletW06W10S06R2Primary,
     WalletW06W10S06R2Replacement,
@@ -596,6 +597,8 @@ impl<'a> RecoveryProfile<'a> {
             Ok(Self::WalletW06W10S05b)
         } else if destination == Self::WalletGuiS11.restored_root() {
             Ok(Self::WalletGuiS11)
+        } else if cec_core::pndr_wallet_gui_s25_binding::is_restored_owner_root(destination) {
+            Ok(Self::WalletGuiS25)
         } else if destination == Self::WalletW04W05S10.restored_root() {
             Ok(Self::WalletW04W05S10)
         } else if destination == Self::WalletW04W05S09.restored_root() {
@@ -694,6 +697,7 @@ impl<'a> RecoveryProfile<'a> {
                 | Self::WalletW04W05S10
                 | Self::WalletW06W10S05b
                 | Self::WalletGuiS11
+                | Self::WalletGuiS25
                 | Self::WalletW06W10S06R2Primary
                 | Self::WalletW06W10S06R2Replacement
                 | Self::WalletW06W10S06R3
@@ -711,6 +715,10 @@ impl<'a> RecoveryProfile<'a> {
                 | Self::WalletW06W10S06
         ) || self.is_wallet_w03_s07()
     }
+    pub(crate) fn requires_installed_receiver(self) -> bool {
+        matches!(self, Self::WalletGuiS11 | Self::WalletGuiS25)
+    }
+
     pub(crate) fn is_dpos_recovery(self) -> bool {
         matches!(
             self,
@@ -784,6 +792,7 @@ impl<'a> RecoveryProfile<'a> {
             }
             cec_core::pndr_wallet_s05b_binding::PROFILE => Some(Self::WalletW06W10S05b),
             cec_core::pndr_wallet_gui_s11_binding::PROFILE => Some(Self::WalletGuiS11),
+            cec_core::pndr_wallet_gui_s25_binding::PROFILE => Some(Self::WalletGuiS25),
             cec_core::pndr_wallet_w06_s06_binding::PROFILE => Some(Self::WalletW06W10S06),
             cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_PROFILE => {
                 Some(Self::WalletW06W10S06R2Primary)
@@ -835,6 +844,7 @@ impl<'a> RecoveryProfile<'a> {
             Self::DposS02(destination) => return destination.parent().unwrap().parent().unwrap(),
             Self::WalletW06W10S05b => cec_core::pndr_wallet_s05b_binding::RUN_ROOT,
             Self::WalletGuiS11 => cec_core::pndr_wallet_gui_s11_binding::RUN_ROOT,
+            Self::WalletGuiS25 => cec_core::pndr_wallet_gui_s25_binding::RUN_ROOT,
             Self::WalletW06W10S06 => cec_core::pndr_wallet_w06_s06_binding::RUN_ROOT,
             Self::WalletW06W10S06R2Primary => {
                 cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY.root
@@ -928,6 +938,7 @@ impl<'a> RecoveryProfile<'a> {
             }
             Self::WalletW06W10S05b => cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT,
             Self::WalletGuiS11 => cec_core::pndr_wallet_gui_s11_binding::RESTORED_OWNER_ROOT,
+            Self::WalletGuiS25 => cec_core::pndr_wallet_gui_s25_binding::RESTORED_OWNER_ROOT,
             Self::WalletW06W10S06 => cec_core::pndr_wallet_w06_s06_binding::RESTORED_OWNER_ROOT,
             Self::WalletW06W10S06R2Primary => {
                 cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY.restored
@@ -1043,6 +1054,7 @@ impl<'a> RecoveryProfile<'a> {
             }
             Self::WalletW06W10S05b => cec_core::pndr_wallet_s05b_binding::verify(value),
             Self::WalletGuiS11 => cec_core::pndr_wallet_gui_s11_binding::verify(value),
+            Self::WalletGuiS25 => cec_core::pndr_wallet_gui_s25_binding::verify(value),
             Self::WalletW06W10S06 => cec_core::pndr_wallet_w06_s06_binding::verify(value),
             Self::WalletW06W10S06R2Primary
             | Self::WalletW06W10S06R2Replacement
@@ -1128,6 +1140,7 @@ impl<'a> RecoveryProfile<'a> {
             | Self::SwapsS04R17 => SWAPS_S04_STALE_WRITER_SCHEMA,
             Self::WalletW06W10S05b => "cec-pndr-wallet-s05b-stale-writer-request-v1",
             Self::WalletGuiS11 => "cec-pndr-wallet-gui-s11-stale-writer-request-v1",
+            Self::WalletGuiS25 => "cec-pndr-wallet-gui-s25-stale-writer-request-v1",
             Self::WalletW06W10S06 => "cec-pndr-wallet-w06-s06-stale-writer-request-v1",
             Self::WalletW06W10S06R2Primary => {
                 "cec-pndr-wallet-w06-s06-r2-primary-stale-writer-request-v1"
@@ -1178,6 +1191,7 @@ impl<'a> RecoveryProfile<'a> {
             | Self::WalletW04W05S10
             | Self::WalletW06W10S05b
             | Self::WalletGuiS11
+            | Self::WalletGuiS25
             | Self::WalletW06W10S06R2Primary
             | Self::WalletW06W10S06R2Replacement
             | Self::WalletW06W10S06R3
@@ -3601,6 +3615,7 @@ fn is_recovered_master_destination(destination: &Path) -> bool {
         cec_core::pndr_wallet_s10_binding::RESTORED_OWNER_ROOT,
         cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT,
         cec_core::pndr_wallet_gui_s11_binding::RESTORED_OWNER_ROOT,
+        cec_core::pndr_wallet_gui_s25_binding::RESTORED_OWNER_ROOT,
         cec_core::pndr_wallet_w06_s06_binding::RESTORED_OWNER_ROOT,
         cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY.restored,
         cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT.restored,
@@ -3639,6 +3654,7 @@ pub(crate) fn restore_recovered_destination(
             | RecoveryProfile::WalletW04W05S10
             | RecoveryProfile::WalletW06W10S05b
             | RecoveryProfile::WalletGuiS11
+            | RecoveryProfile::WalletGuiS25
             | RecoveryProfile::WalletW06W10S06R2Primary
             | RecoveryProfile::WalletW06W10S06R2Replacement
             | RecoveryProfile::WalletW06W10S06R3
@@ -3661,7 +3677,7 @@ pub(crate) fn restore_recovered_destination(
                 .join(profile.coordinator_role())
                 .join("c.sock")
         || !matches!(request.archive_codec, ArchiveCodecSettings::DposI5LocalV1)
-        || (profile == RecoveryProfile::WalletGuiS11) != receiver_evidence.is_some()
+        || profile.requires_installed_receiver() != receiver_evidence.is_some()
         || receiver_evidence.is_some() != receiver_archive_opener.is_some()
         || guarded(cec_abci::local_custody::read_marker(&request.destination))?
             != Some(records.vault_id())
@@ -4114,7 +4130,7 @@ fn shared_prearchive_phase(
             expected.insert("reconstruction".into());
         }
     }
-    if destination == Path::new(cec_core::pndr_wallet_gui_s11_binding::RESTORED_OWNER_ROOT) {
+    if crate::receiver_endpoint::installed_recovery_endpoint(destination).is_some() {
         expected.insert(crate::receiver_endpoint::NAME.into());
         expected.insert(format!("{}.authority-lock", crate::receiver_endpoint::NAME).into());
     }
@@ -4764,6 +4780,7 @@ fn restore_mode_with_shared_completion(
     if s08 != (shared && w06_s09.is_none()) {
         return restore_stage("RESTORE_SHARED_PROFILE", Err(WalletError::Network));
     }
+    let wallet_gui_s25 = current_history.profile == cec_core::pndr_wallet_gui_s25_binding::PROFILE;
     let b04 = current_history.profile == cec_core::pndr_dpos_b04_binding::PROFILE;
     let b06 = current_history.profile == cec_core::pndr_dpos_b06_binding::PROFILE;
     let dpos_s02 = current_history.profile == cec_core::pndr_dpos_s02_binding::PROFILE;
@@ -4777,6 +4794,7 @@ fn restore_mode_with_shared_completion(
         || current_history.profile == cec_core::pndr_wallet_s10_binding::PROFILE
         || current_history.profile == cec_core::pndr_wallet_s05b_binding::PROFILE
         || current_history.profile == cec_core::pndr_wallet_gui_s11_binding::PROFILE
+        || wallet_gui_s25
         || current_history.profile == cec_core::pndr_wallet_w06_s06_binding::PROFILE
         || cec_core::pndr_wallet_w06_s06_r2_binding::for_profile(&current_history.profile)
             .is_some()
@@ -4802,6 +4820,7 @@ fn restore_mode_with_shared_completion(
         || swaps_s04 != recovery_destination.is_some_and(|p| p.is_swaps_s04())
         || s12 != recovery_destination.is_some_and(|p| p.is_nam_s12())
         || (!shared && s06 != recovery_destination.is_some_and(|p| p.is_dpos_recovery()))
+        || wallet_gui_s25 != (recovery_destination == Some(RecoveryProfile::WalletGuiS25))
         || b04 != recovery_destination.is_some_and(|p| p == RecoveryProfile::DposB04)
         || b06 != recovery_destination.is_some_and(|p| p == RecoveryProfile::DposB06)
         || dpos_s02 != recovery_destination.is_some_and(RecoveryProfile::is_dpos_s02)
@@ -4907,6 +4926,14 @@ fn restore_mode_with_shared_completion(
             cec_core::cj::parse(&current_history.authorization()?, MAX_HISTORY_SOURCE_BYTES)
                 .map_err(|_| WalletError::Artifact)?;
         let binding = profile.binding(&permit["pndr_binding"])?;
+        if profile == RecoveryProfile::WalletGuiS25 {
+            let opener = protected.and_then(|custody| custody.receiver_archive_opener)
+                .ok_or(WalletError::RecoveryGuarded)?;
+            let expected = &binding.workers["receiver_archive_opener"];
+            if opener.path != expected.path || opener.sha256 != expected.sha256 {
+                return restore_stage("RESTORE_RECEIVER_OPENER", Err(WalletError::RecoveryGuarded));
+            }
+        }
         if profile.restored_root() != request.destination {
             return restore_stage("RESTORE_EARLY_NETWORK", Err(WalletError::Network));
         }
@@ -5762,9 +5789,14 @@ fn restore_mode_with_shared_completion(
                         selected.vault_id,
                     )?,
                 };
-                match receiver_evidence {
-                    Some(evidence) => archive.select_receiver_endpoint_evidence(evidence.clone()),
-                    None => Ok(archive),
+                let archive = match receiver_evidence {
+                    Some(evidence) => archive.select_receiver_endpoint_evidence(evidence.clone())?,
+                    None => archive,
+                };
+                if wallet_gui_s25 {
+                    archive.select_gui_s25_restore_opener()
+                } else {
+                    Ok(archive)
                 }
             })(),
         )?;
@@ -6081,9 +6113,11 @@ fn restore_mode_with_shared_completion(
                 } else {
                     // Materialization and history verification can outlive the
                     // prior Catalog observation. Challenge the exact live head
-                    // before dispatching a new S11 FENCE. Adoption above only
-                    // reads the already signed original certificate.
-                    if recovery_destination == Some(RecoveryProfile::WalletGuiS11) {
+                    // before dispatching a new installed recovery FENCE.
+                    // Adoption above reads the already signed original certificate.
+                    if recovery_destination
+                        .is_some_and(RecoveryProfile::requires_installed_receiver)
+                    {
                         let check_catalog = protected
                             .and_then(|custody| custody.before_new_fence)
                             .ok_or(WalletError::RecoveryGuarded)?;
@@ -6353,7 +6387,19 @@ fn restore_mode_with_shared_completion(
             archive_verifier: worker(&request.archive_verifier),
             envelope_worker: worker(&request.envelope_worker),
             provider_worker: worker(&request.provider_worker),
-            current_discovery_worker: None,
+            current_discovery_worker: if wallet_gui_s25 {
+                let permit = genesis.ledger().descriptor().local_pndr_authorization()
+                    .ok_or(WalletError::Network)?;
+                let binding = cec_core::pndr_wallet_gui_s25_binding::verify_manifest(permit.manifest())
+                    .map_err(|_| WalletError::Network)?;
+                let reader = &binding.workers["current_discovery"];
+                Some(crate::pndr_owner_services::WorkerPin {
+                    path: reader.path.clone(),
+                    sha256: reader.sha256,
+                })
+            } else {
+                None
+            },
             directory_floor: None,
             history_helper: worker(&request.history_helper),
             engine_genesis: engine_path,
@@ -8289,6 +8335,19 @@ pub(crate) fn decode_protected_wallet_history(
             cec_core::pndr_wallet_gui_s11_binding::PROFILE,
             cec_core::pndr_wallet_gui_s11_binding::verify,
         )?,
+        cec_core::pndr_wallet_gui_s25_binding::HISTORY_SCHEMA => {
+            use cec_core::pndr_wallet_gui_s25_binding as s25;
+            validate_original_pair_history(
+                &value, original, s25::HISTORY_SCHEMA, s25::PROFILE, s25::verify,
+            )?;
+            let binding = s25::verify(&value.binding).map_err(|_| WalletError::Network)?;
+            let helper = &binding.workers["history_helper"];
+            if value.history_helper_path != helper.path
+                || value.history_helper_sha256_hex != hex::encode(helper.sha256)
+            {
+                return Err(WalletError::Network);
+            }
+        }
         WALLET_S10_HISTORY_SOURCE_SCHEMA => validate_original_pair_history(
             &value,
             original,
@@ -8832,6 +8891,7 @@ impl CurrentHistorySourceV2 {
             || schema["schema"] == WALLET_W06_S06_HISTORY_SOURCE_SCHEMA
             || schema["schema"] == WALLET_S05B_HISTORY_SOURCE_SCHEMA
             || schema["schema"] == cec_core::pndr_wallet_gui_s11_binding::HISTORY_SCHEMA
+            || schema["schema"] == cec_core::pndr_wallet_gui_s25_binding::HISTORY_SCHEMA
             || schema["schema"] == WALLET_W06_S10_HISTORY_SOURCE_SCHEMA
             || schema["schema"] == WALLET_S07R1_HISTORY_SOURCE_SCHEMA
             || schema["schema"] == WALLET_S10_HISTORY_SOURCE_SCHEMA
@@ -8873,6 +8933,7 @@ impl CurrentHistorySourceV2 {
                 | "wallet-w04-w05-s10-local-v1"
                 | "wallet-w06-w10-s05b-local-v1"
                 | cec_core::pndr_wallet_gui_s11_binding::PROFILE
+                | cec_core::pndr_wallet_gui_s25_binding::PROFILE
                 | cec_core::pndr_wallet_w06_s10_binding::PRIMARY_PROFILE
                 | cec_core::pndr_wallet_w06_s10_binding::REPLACEMENT_PROFILE
                 | cec_core::pndr_wallet_s07r1_binding::PROFILE
@@ -8957,6 +9018,7 @@ impl CurrentHistorySourceV2 {
                     | "wallet-w04-w05-s10-local-v1"
                     | "wallet-w06-w10-s05b-local-v1"
                     | cec_core::pndr_wallet_gui_s11_binding::PROFILE
+                    | cec_core::pndr_wallet_gui_s25_binding::PROFILE
                     | cec_core::pndr_wallet_w06_s10_binding::PRIMARY_PROFILE
                     | cec_core::pndr_wallet_w06_s10_binding::REPLACEMENT_PROFILE
                     | cec_core::pndr_wallet_s07r1_binding::PROFILE
@@ -9008,6 +9070,7 @@ impl CurrentHistorySourceV2 {
         let wallet_w06_s06 = self.profile == cec_core::pndr_wallet_w06_s06_binding::PROFILE;
         let wallet_s05b = self.profile == cec_core::pndr_wallet_s05b_binding::PROFILE;
         let wallet_gui_s11 = self.profile == cec_core::pndr_wallet_gui_s11_binding::PROFILE;
+        let wallet_gui_s25 = self.profile == cec_core::pndr_wallet_gui_s25_binding::PROFILE;
         let wallet_w06_s10 = cec_core::pndr_wallet_w06_s10_binding::for_profile(&self.profile);
         let wallet_s07r1 = self.profile == cec_core::pndr_wallet_s07r1_binding::PROFILE;
         let wallet_s10 = self.profile == cec_core::pndr_wallet_s10_binding::PROFILE;
@@ -9046,6 +9109,8 @@ impl CurrentHistorySourceV2 {
             cec_core::pndr_wallet_s07r1_binding::AUTHORIZATION_SCHEMA
         } else if wallet_s05b {
             cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
+        } else if wallet_gui_s25 {
+            cec_core::pndr_wallet_gui_s25_binding::AUTHORIZATION_SCHEMA
         } else if wallet_gui_s11 {
             cec_core::pndr_wallet_gui_s11_binding::AUTHORIZATION_SCHEMA
         } else if wallet_s10 {
@@ -9121,6 +9186,7 @@ impl CurrentHistorySourceV2 {
                         || wallet_w06_s06
                         || wallet_s05b
                         || wallet_gui_s11
+                        || wallet_gui_s25
                         || wallet_w06_s10.is_some()
                         || wallet_s07r1
                         || swaps_s04
@@ -9178,6 +9244,9 @@ impl CurrentHistorySourceV2 {
                 .map_err(|_| WalletError::Network)?;
         } else if wallet_s05b {
             cec_core::pndr_wallet_s05b_binding::verify(&permit["pndr_binding"])
+                .map_err(|_| WalletError::Network)?;
+        } else if wallet_gui_s25 {
+            cec_core::pndr_wallet_gui_s25_binding::verify_manifest(&permit)
                 .map_err(|_| WalletError::Network)?;
         } else if wallet_gui_s11 {
             cec_core::pndr_wallet_gui_s11_binding::verify(&permit["pndr_binding"])

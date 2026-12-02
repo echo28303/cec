@@ -73,6 +73,38 @@ impl StartAdmission {
 fn catalog_bound_destination(directory: &Path) -> bool {
     directory.as_os_str()
         == Path::new(cec_core::pndr_wallet_gui_s11_binding::RESTORED_OWNER_ROOT).as_os_str()
+        || cec_core::pndr_wallet_gui_s25_binding::is_restored_owner_root(directory)
+}
+
+fn gui_s25_restore_scope(destination: &Path, coordinator: &Path) -> bool {
+    use cec_core::pndr_wallet_gui_s25_binding as binding;
+    binding::is_restored_owner_root(destination)
+        && coordinator.as_os_str() == Path::new(binding::COORDINATOR).as_os_str()
+}
+
+#[test]
+fn gui_s25_restore_requires_its_separate_exact_catalog_and_coordinator() {
+    use cec_core::pndr_wallet_gui_s25_binding as binding;
+    let destination = Path::new(binding::RESTORED_OWNER_ROOT);
+    assert!(catalog_bound_destination(destination));
+    assert!(gui_s25_restore_scope(
+        destination,
+        Path::new(binding::COORDINATOR)
+    ));
+    assert!(!gui_s25_restore_scope(
+        destination,
+        &Path::new(binding::RUN_ROOT).join("p/c.sock")
+    ));
+    assert!(!gui_s25_restore_scope(
+        Path::new(binding::OWNER_ROOT),
+        Path::new(binding::COORDINATOR)
+    ));
+    let unscoped = StartAdmission {
+        checkpoint: [7; 32],
+        observation_only: false,
+        catalog: None,
+    };
+    assert!(unscoped.check_catalog(destination).is_err());
 }
 
 fn recovered_start_catalog_binding(base: Id, head: Option<Id>) -> Id {
@@ -380,6 +412,7 @@ pub(crate) struct RecoveredStart {
     generation: u64,
     pause_first: bool,
     checkpoint: Id,
+    verified_height: u64,
     observation_only: bool,
     shared_binding: Option<Id>,
     catalog: Option<CatalogStartGuard>,
@@ -388,6 +421,9 @@ pub(crate) struct RecoveredStart {
     prepared_s18: Option<PreparedS18Start>,
 }
 impl RecoveredStart {
+    pub(crate) fn verified_height(&self) -> u64 {
+        self.verified_height
+    }
     pub(crate) fn paused(&self) -> bool {
         self.paused
     }
@@ -555,7 +591,8 @@ impl NativeOwnerRestore {
             .any(|(destination, root)| {
                 request.destination == Path::new(destination)
                     && request.coordinator == Path::new(root).join("p/c.sock")
-            }) || s18_restore_scope(&request.destination, &request.coordinator))
+            }) || s18_restore_scope(&request.destination, &request.coordinator)
+                || gui_s25_restore_scope(&request.destination, &request.coordinator))
             || !matches!(
                 request.archive_codec,
                 crate::pndr_owner_runtime::ArchiveCodecSettings::DposI5LocalV1
@@ -738,7 +775,7 @@ impl NativeOwnerRestore {
                 eprintln!("PNDR_RECOVERED_OWNER stage=NATIVE_ACTION class={error}")
             })?;
         let request = action.request.as_ref().ok_or(WalletError::RecoveryGuarded)?;
-        let selected = crate::receiver_endpoint::gui_s11_destination(&request.destination);
+        let selected = catalog_bound_destination(&request.destination);
         if (receiver.is_some() && !selected)
             || (receiver.is_none()
                 && selected
@@ -1178,6 +1215,7 @@ impl NativeRecoveredWallet {
                 generation,
                 pause_first,
                 checkpoint,
+                verified_height: current.view.height(),
                 observation_only: false,
                 shared_binding: Some(ready.binding),
                 catalog: None,
@@ -1354,6 +1392,42 @@ impl NativeRecoveredWallet {
             .publish_session(session, || report)
             .map_err(|_| E::Session)
     }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn renew_gui_s25_chain_trust(
+        &self,
+        session: &Session,
+        engine: &Path,
+        blocks: &Path,
+        height: u64,
+        deadline: Instant,
+        still_current: impl Fn() -> bool,
+        commit_current: impl FnOnce(
+            &mut dyn FnMut() -> std::result::Result<(), cec_abci::client_trust::ClientTrustError>,
+        ) -> std::result::Result<(), cec_abci::client_trust::ClientTrustError>,
+    ) -> crate::native_chain_trust::Result<()> {
+        use crate::native_chain_trust::NativeTrustError as E;
+        let owner = self.selected(session).map_err(|_| E::Session)?;
+        if !cec_core::pndr_wallet_gui_s25_binding::is_restored_owner_root(&owner.report().destination) {
+            return Err(E::Required);
+        }
+        let chain = self
+            .authority
+            .chain_trust()
+            .map_err(|_| E::Session)?
+            .ok_or(E::Required)?;
+        self.authority.retire_chain_grants().map_err(|_| E::Session)?;
+        let result = chain.renew_guarded(
+            engine,
+            blocks,
+            height,
+            deadline,
+            || still_current() && self.authority.check_session(session).is_ok(),
+            commit_current,
+        );
+        self.authority.retire_chain_grants().map_err(|_| E::Session)?;
+        result
+    }
     pub(crate) fn publish_start_policy(
         &self,
         session: &Session,
@@ -1426,6 +1500,54 @@ impl NativeRecoveredWallet {
     fn selected(&self, session: &Session) -> Result<&RecoveredOwner> {
         self.authority.check_session(session).map_err(refused)?;
         self.owner.as_ref().ok_or(WalletError::RecoveryGuarded)
+    }
+
+    /// Authenticated recovery selects one bounded payment original. Its
+    /// identity survives GTK reply loss, Lock and destination-only reopen.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn gui_s25_payment_original(
+        &self,
+        session: &Session,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+    ) -> Result<Option<String>> {
+        use cec_core::pndr_wallet_gui_s25_binding as binding;
+
+        let owner = self.selected(session)?;
+        if !binding::is_restored_owner_root(&owner.report().destination) {
+            return Ok(None);
+        }
+        let descriptor = genesis.ledger().descriptor();
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if !descriptor.network_admission_allowed()
+            || binding::verify_manifest(permit.manifest()).is_err()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        owner.check_chain_context(genesis)?;
+        let mut digest = Sha256::new();
+        digest.update(b"CEC-PEERLYNC-S25-RECOVERED-PAYMENT-ORIGINAL-v1\0");
+        digest.update(owner.binding());
+        Ok(Some(hex::encode(&digest.finalize()[..16])))
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn require_gui_s25_start_chain(
+        &self,
+        session: &Session,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+        view: &cec_abci::incremental::VerifiedIncremental,
+    ) -> Result<()> {
+        if self.gui_s25_payment_original(session, genesis)?.is_some() {
+            self.authority
+                .chain_trust()
+                .map_err(refused)?
+                .ok_or(WalletError::RecoveryGuarded)?
+                .check_snapshot(genesis, view.height(), view.state_hash(), view.root())
+                .map_err(refused)?;
+        }
+        Ok(())
     }
     pub(crate) fn recovered_start_preview(
         &self,
@@ -1571,6 +1693,9 @@ impl NativeRecoveredWallet {
                 return Err(error);
             }
         };
+        let verified_height = current.view.height();
+        #[cfg(feature = "pndr-local-network-candidate")]
+        self.require_gui_s25_start_chain(session, &genesis, &current.view)?;
         let (paused, generation) = crate::pndr_owner_backend::read_owner_policy(
             &mut current.wallet.store,
             genesis.ledger().context().network,
@@ -1651,6 +1776,7 @@ impl NativeRecoveredWallet {
                 generation,
                 pause_first,
                 checkpoint,
+                verified_height,
                 observation_only,
                 shared_binding: None,
                 catalog,
@@ -1930,6 +2056,8 @@ impl NativeRecoveredWallet {
         if checked? != action.checkpoint {
             return Err(WalletError::JournalRollback);
         }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        self.require_gui_s25_start_chain(session, &genesis, &current.view)?;
         if held_checkpoint.is_some() && Instant::now() >= runtime_deadline {
             return Err(WalletError::RecoveryGuarded);
         }

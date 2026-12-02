@@ -59,7 +59,25 @@ pub const GUI_S18_R1_ROOT: &str = crate::pndr_s28_grant::WALLET_GUI_S18_R1_ROOT;
 pub const GUI_S18_R1_BINDING_SCHEMA: &str = "cec-wallet-gui-s18-installed-r1-binding-v1";
 pub const GUI_S18_AUTHORIZATION_SCHEMA: &str =
     "cec-wallet-gui-s18-installed-local-network-authorization-v1";
-pub const GUI_PAYMENT_BINDINGS: [(&str, &str); 12] = [
+
+/// The installed application accepts these two exact, independently admitted
+/// purposes. The caller still verifies the corresponding native permit.
+pub fn installed_payment_root(manifest: &Value) -> Option<&'static std::path::Path> {
+    match (
+        manifest["schema_version"].as_str(),
+        manifest["pndr_binding"]["schema_version"].as_str(),
+    ) {
+        (Some(GUI_S18_AUTHORIZATION_SCHEMA), Some(GUI_S18_R1_BINDING_SCHEMA)) => {
+            Some(std::path::Path::new(GUI_S18_R1_ROOT))
+        }
+        (
+            Some(crate::pndr_wallet_gui_s25_binding::AUTHORIZATION_SCHEMA),
+            Some(crate::pndr_wallet_gui_s25_binding::SCHEMA),
+        ) => Some(std::path::Path::new(crate::pndr_wallet_gui_s25_binding::RUN_ROOT)),
+        _ => None,
+    }
+}
+pub const GUI_PAYMENT_BINDINGS: [(&str, &str); 13] = [
     (GUI_S02_ROOT, GUI_S02_BINDING_SCHEMA),
     (GUI_S02_R2_ROOT, GUI_S02_R2_BINDING_SCHEMA),
     (GUI_S02_R3_ROOT, GUI_S02_R3_BINDING_SCHEMA),
@@ -72,12 +90,19 @@ pub const GUI_PAYMENT_BINDINGS: [(&str, &str); 12] = [
     (GUI_S07_R2_ROOT, GUI_S07_R2_BINDING_SCHEMA),
     (GUI_S07_R3_ROOT, GUI_S07_R3_BINDING_SCHEMA),
     (GUI_S18_R1_ROOT, GUI_S18_R1_BINDING_SCHEMA),
+    (
+        crate::pndr_wallet_gui_s25_binding::RUN_ROOT,
+        crate::pndr_wallet_gui_s25_binding::SCHEMA,
+    ),
 ];
 
 /// The installed role uses the allocation created by the ordinary desktop.
 /// The other exact disposable roles retain their established layout.
 pub fn financial_owner_root(root: &std::path::Path, role: &str) -> std::path::PathBuf {
-    if root.as_os_str() == std::path::Path::new(GUI_S18_R1_ROOT).as_os_str() && role == "q" {
+    if role == "q"
+        && (root.as_os_str() == std::path::Path::new(GUI_S18_R1_ROOT).as_os_str()
+            || crate::pndr_wallet_gui_s25_binding::is_fixture_root(root))
+    {
         root.join("desktop/source/account")
     } else {
         root.join("custody").join(role).join("account")
@@ -104,6 +129,7 @@ pub fn gui_runtime_role_root(schema: &Value) -> Option<&'static std::path::Path>
         GUI_S07_R2_BINDING_SCHEMA => GUI_S07_R2_ROOT,
         GUI_S07_R3_BINDING_SCHEMA => GUI_S07_R3_ROOT,
         GUI_S18_R1_BINDING_SCHEMA => GUI_S18_R1_ROOT,
+        crate::pndr_wallet_gui_s25_binding::SCHEMA => crate::pndr_wallet_gui_s25_binding::RUN_ROOT,
         _ => return None,
     }))
 }
@@ -170,7 +196,10 @@ pub fn lifecycle_binding_schema(root: &std::path::Path) -> Option<&'static str> 
         .find_map(|(path, schema)| (root.as_os_str() == std::path::Path::new(path).as_os_str()).then_some(schema))
 }
 
-pub use crate::pndr_s28_grant::w16_w20_dpos_financial_roots as financial_fixture_roots;
+pub fn financial_fixture_roots() -> impl Iterator<Item = &'static str> {
+    crate::pndr_s28_grant::w16_w20_dpos_financial_roots()
+        .chain([crate::pndr_wallet_gui_s25_binding::RUN_ROOT])
+}
 
 pub fn is_financial_fixture_root(root: &std::path::Path) -> bool {
     financial_fixture_roots().any(|allowed| root.as_os_str() == std::path::Path::new(allowed).as_os_str())
@@ -246,6 +275,9 @@ pub fn is_fixture_root(root: &std::path::Path) -> bool {
 /// The selected destination is data authenticated by the original binding;
 /// a path match never supplies FENCE or writable-owner authority.
 pub fn restored_owner_root(root: &std::path::Path) -> Option<std::path::PathBuf> {
+    if crate::pndr_wallet_gui_s25_binding::is_fixture_root(root) {
+        return Some(crate::pndr_wallet_gui_s25_binding::RESTORED_OWNER_ROOT.into());
+    }
     if is_financial_fixture_root(root) {
         return Some(root.join("restored/bob"));
     }
@@ -329,7 +361,33 @@ fn verify_w03_s07(value: &Value) -> Result<Binding> {
         })
         .ok_or(Error::InvalidAuthorization)
 }
+/// Preserve the exact protected custody paths around the common worker parser.
+pub(super) fn verify_financial_owners(mut value: Value, selected_root: &str) -> Result<Binding> {
+    let root = std::path::Path::new(selected_root);
+    let owners = value["owners"].as_array_mut().ok_or(Error::Malformed)?;
+    let roles = [("alice", "p", "p"), ("bob", "q", "q"), ("carol", "r", "r")];
+    for (owner, (_, role, _)) in owners.iter_mut().zip(roles) {
+        if owner["owner_root"] != serde_json::json!(financial_owner_root(root, role)) {
+            return Err(Error::InvalidAuthorization);
+        }
+        owner["owner_root"] = serde_json::json!(root.join("w").join(role));
+    }
+    let mut binding = pndr_p6_binding::verify_for_capacity(
+        &value,
+        selected_root,
+        &roles,
+        crate::pndr_publication::Capacity::DposI5LocalV1.identity(),
+    )?;
+    for (owner, (_, role, _)) in binding.owners.iter_mut().zip(roles) {
+        owner.owner_root = financial_owner_root(root, role);
+    }
+    Ok(binding)
+}
+
 pub fn verify(value: &Value) -> Result<Binding> {
+    if value["schema_version"] == crate::pndr_wallet_gui_s25_binding::SCHEMA {
+        return crate::pndr_wallet_gui_s25_binding::verify(value);
+    }
     if is_wallet_financial_schema(&value["schema_version"]) {
         let mut original = value.clone();
         let fields = original.as_object_mut().ok_or(Error::Malformed)?;
@@ -356,28 +414,7 @@ pub fn verify(value: &Value) -> Result<Binding> {
         {
             return Err(Error::InvalidAuthorization);
         }
-        let root = std::path::Path::new(selected_root);
-        let owners = fields
-            .get_mut("owners")
-            .and_then(Value::as_array_mut)
-            .ok_or(Error::Malformed)?;
-        let roles = [("alice", "p", "p"), ("bob", "q", "q"), ("carol", "r", "r")];
-        for (owner, (_, role, _)) in owners.iter_mut().zip(roles) {
-            if owner["owner_root"] != serde_json::json!(financial_owner_root(root, role)) {
-                return Err(Error::InvalidAuthorization);
-            }
-            owner["owner_root"] = serde_json::json!(root.join("w").join(role));
-        }
-        let mut binding = pndr_p6_binding::verify_for_capacity(
-            &original,
-            selected_root,
-            &roles,
-            crate::pndr_publication::Capacity::DposI5LocalV1.identity(),
-        )?;
-        for (owner, (_, role, _)) in binding.owners.iter_mut().zip(roles) {
-            owner.owner_root = financial_owner_root(root, role);
-        }
-        return Ok(binding);
+        return verify_financial_owners(original, selected_root);
     }
     if value["schema_version"] == crate::pndr_wallet_w06_s10_binding::SCHEMA {
         return crate::pndr_wallet_w06_s10_binding::verify(value);
@@ -467,7 +504,9 @@ mod tests {
     }
     #[test]
     fn financial_binding_requires_its_exact_typed_root() {
-        for root in financial_fixture_roots() {
+        for root in financial_fixture_roots()
+            .filter(|root| *root != crate::pndr_wallet_gui_s25_binding::RUN_ROOT)
+        {
             let mut selected = binding(root);
             assert!(verify(&selected).is_err());
             let schema = lifecycle_binding_schema(std::path::Path::new(root))

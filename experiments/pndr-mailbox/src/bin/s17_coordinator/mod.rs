@@ -2151,7 +2151,13 @@ impl Driver {
         if input.try_exists().map_err(|_| Error::StorageUnavailable)? {
             let retained = l::read(&input, 8192)?;
             if retained.as_slice() != plan {
-                s19::check_s02_rebound_owner_request(self, role, paths, &retained)?;
+                if l::current_local_root(&self.sender.work)
+                    .is_some_and(|root| l::is_wallet_gui_s25_root(&root))
+                {
+                    s19::check_gui_s25_rebound_owner_request(self, role, paths, &retained)?;
+                } else {
+                    s19::check_s02_rebound_owner_request(self, role, paths, &retained)?;
+                }
             }
             child_exit_success(&l::read(&dir.join(format!("{name}.exit")), 64)?)?;
             l::need(
@@ -3609,6 +3615,19 @@ impl Drop for Driver {
 
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
+    if cfg!(feature = "gui-s25-receiver-reader") {
+        let run = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_GUI_S25_ROOT);
+        if args.len() == 3 && args[1] == "--project-gui-s25-receiver" {
+            return delivery::project_gui_receiver(run, Path::new(&args[2]));
+        }
+        l::need(args.len() == 2)?;
+        let request = Path::new(&args[1]);
+        l::need(
+            l::current_local_root(request).as_deref() == Some(run)
+                && request.file_name().is_some_and(|name| name == "request"),
+        )?;
+        return delivery::retrieve_gui_s25_receiver(request, &l::read(request, 192 * 1024)?);
+    }
     if args.len() == 3
         && matches!(
             args[1].to_str(),
@@ -3636,7 +3655,10 @@ fn run() -> Result<()> {
         return current_local::complete_late_reservation(Path::new(&args[2]));
     }
     if args.len() == 3 && args[1] == "--project-gui-s18-receiver" {
-        return delivery::project_gui_s18_receiver(Path::new(&args[2]));
+        return delivery::project_gui_receiver(
+            Path::new(pndr_mailbox::pndr_s28_grant::WALLET_GUI_S18_R1_ROOT),
+            Path::new(&args[2]),
+        );
     }
     l::need(args.len() == 2)?;
     let raw = l::read(Path::new(&args[1]), 192 * 1024)?;

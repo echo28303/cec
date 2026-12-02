@@ -20,7 +20,7 @@ pub(crate) struct Evidence {
     pub(crate) expected: grant::ReceiverEndpointExpectations,
 }
 pub(crate) fn selected(path: &Path) -> bool {
-    gui_s11_destination(path)
+    installed_recovery_endpoint(path).is_some()
         || cec_core::pndr_wallet_w06_s09_binding::R2_ROUTES
             .into_iter()
             .any(|route| {
@@ -30,15 +30,13 @@ pub(crate) fn selected(path: &Path) -> bool {
             })
 }
 
-pub(crate) fn gui_s11_destination(path: &Path) -> bool {
-    path.as_os_str()
-        == Path::new(cec_core::pndr_wallet_gui_s11_binding::RESTORED_OWNER_ROOT).as_os_str()
-}
-
-fn gui_s11_installation_path() -> std::path::PathBuf {
-    Path::new(cec_core::pndr_wallet_gui_s11_binding::RUN_ROOT)
-        .join("trust")
-        .join(NAME)
+pub(crate) fn installed_recovery_endpoint(path: &Path) -> Option<std::path::PathBuf> {
+    use cec_core::{pndr_wallet_gui_s11_binding as s11, pndr_wallet_gui_s25_binding as s25};
+    if s25::is_restored_owner_root(path) {
+        return Some(Path::new(s25::RUN_ROOT).join("q"));
+    }
+    (path.as_os_str() == Path::new(s11::RESTORED_OWNER_ROOT).as_os_str())
+        .then(|| Path::new(s11::RUN_ROOT).join("p"))
 }
 
 impl Evidence {
@@ -60,6 +58,13 @@ impl Evidence {
         if endpoint == Path::new(cec_core::pndr_wallet_gui_s11_binding::RUN_ROOT).join("p/c.sock") {
             let genesis = genesis.ok_or(publication::Error::Guarded)?;
             return transport.with_gui_s11_recovery_deadline(genesis);
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if endpoint.as_os_str()
+            == Path::new(cec_core::pndr_wallet_gui_s25_binding::COORDINATOR).as_os_str()
+        {
+            let genesis = genesis.ok_or(publication::Error::Guarded)?;
+            return transport.with_gui_s25_recovery_deadline(genesis);
         }
         let _ = genesis;
         Ok(transport)
@@ -83,7 +88,7 @@ impl Evidence {
         bytes.extend(self.expected.evidence_digest);
         bytes
     }
-    fn encode(&self) -> Zeroizing<Vec<u8>> {
+    pub(crate) fn encode(&self) -> Zeroizing<Vec<u8>> {
         let mut bytes = Zeroizing::new(MAGIC.to_vec());
         bytes.extend(self.expectations_bytes());
         bytes.extend((self.bytes.len() as u32).to_be_bytes());
@@ -150,7 +155,7 @@ pub(crate) fn acquire_or_reopen(
     endpoint: &Path,
     completed: bool,
 ) -> Result<Option<Evidence>> {
-    if gui_s11_destination(records.root()) {
+    if installed_recovery_endpoint(records.root()).is_some() {
         return Err(WalletError::RecoveryGuarded);
     }
     if !selected(records.root()) {
@@ -228,19 +233,22 @@ pub(crate) fn project_gui_s11_installation(
 /// The owner-installed pin authenticates setup provenance. The independently
 /// opened original factor binds the evidence to this account. Once accepted,
 /// all ordinary opens take the exact selected bytes from destination custody.
-pub(crate) fn acquire_or_reopen_gui_s11(
+pub(crate) fn acquire_or_reopen_installed(
     records: &SelectedRecordKey,
     original: &[u8; 160],
     kit: &[u8],
     installation: Option<&crate::pndr_owner_runtime::PinnedFile>,
     completed: bool,
 ) -> Result<Evidence> {
-    if !gui_s11_destination(records.root()) {
-        return Err(WalletError::RecoveryGuarded);
-    }
+    let endpoint = installed_recovery_endpoint(records.root()).ok_or(WalletError::RecoveryGuarded)?;
+    let installation_path = endpoint
+        .parent()
+        .ok_or(WalletError::RecoveryGuarded)?
+        .join("trust")
+        .join(NAME);
     let pin = installation
         .map(|pin| {
-            if pin.path.as_os_str() != gui_s11_installation_path().as_os_str() {
+            if pin.path.as_os_str() != installation_path.as_os_str() {
                 return Err(WalletError::RecoveryGuarded);
             }
             let mut digest = [0; 32];
@@ -341,6 +349,25 @@ mod tests {
             root.join("c/recovered/owner"),
         ] {
             assert!(!selected(&other));
+        }
+    }
+
+    #[test]
+    fn gui_s25_receiver_admission_selects_only_the_restored_q_geometry() {
+        use cec_core::pndr_wallet_gui_s25_binding as s25;
+
+        let run = Path::new(s25::RUN_ROOT);
+        let destination = Path::new(s25::RESTORED_OWNER_ROOT);
+        assert_eq!(installed_recovery_endpoint(destination), Some(run.join("q")));
+        for denied in [
+            run.join("desktop/source/account"),
+            run.join("desktop/destination"),
+            destination.join("owner"),
+            destination.join("."),
+            run.join("q"),
+            run.join("restored/bob"),
+        ] {
+            assert!(!selected(&denied), "{}", denied.display());
         }
     }
 

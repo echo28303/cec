@@ -3907,6 +3907,7 @@ pub(crate) struct PinnedArchiveWorker {
     runtime_files: std::collections::BTreeMap<std::path::PathBuf, std::sync::Arc<File>>,
     component: Option<cec_core::pndr_in_process::ComponentScope>,
     receiver_evidence: Option<crate::receiver_endpoint::Evidence>,
+    gui_s25_restore_opener: bool,
 }
 #[cfg(feature = "pndr-send-candidate")]
 impl PinnedArchiveWorker {
@@ -3947,6 +3948,7 @@ impl PinnedArchiveWorker {
             executable,
             component: None,
             receiver_evidence: None,
+            gui_s25_restore_opener: false,
             protected: false,
             original_check_only: false,
             credential: None,
@@ -4052,6 +4054,18 @@ impl PinnedArchiveWorker {
         }
         evidence.verify()?;
         self.receiver_evidence = Some(evidence);
+        Ok(self)
+    }
+    /// Only the separately verified Restore opener uses these read-only roles.
+    pub(crate) fn select_gui_s25_restore_opener(mut self) -> Result<Self> {
+        if !self.protected
+            || self.receiver_evidence.is_none()
+            || !self.authority_root.as_deref()
+                .is_some_and(cec_core::pndr_wallet_gui_s25_binding::is_restored_owner_root)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.gui_s25_restore_opener = true;
         Ok(self)
     }
     pub(crate) fn select_protected_backend(
@@ -4585,7 +4599,7 @@ impl PinnedArchiveWorker {
                 && self
                     .authority_root
                     .as_deref()
-                    .is_some_and(crate::receiver_endpoint::gui_s11_destination);
+                    .is_some_and(|path| crate::receiver_endpoint::installed_recovery_endpoint(path).is_some());
             if (!matches!(role, 4 | 5) && !selected_archive) || !self.protected {
                 return Err(WalletError::RecoveryGuarded);
             }
@@ -4678,7 +4692,12 @@ impl PinnedArchiveWorker {
         } else {
             tag.to_vec()
         };
-        let worker_namespace = if receiver_archive {
+        let worker_namespace = if self.gui_s25_restore_opener {
+            if !receiver_route || !matches!(role, 3 | 5) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            Path::new(cec_core::pndr_s28_grant::WALLET_GUI_S25_PROTECTED_WORKER_ROOT)
+        } else if receiver_archive {
             Path::new(cec_core::pndr_s28_grant::WALLET_GUI_S11_PROTECTED_WORKER_ROOT)
         } else {
             self.protected_namespace()?
@@ -5971,6 +5990,9 @@ fn w16_w20_protected_scope(path: &Path) -> Option<&'static str> {
 /// account and provider endpoint. Its enclosing master/root is not authority.
 #[cfg(feature = "pndr-send-candidate")]
 fn s09_protected_authority_scope(path: &Path) -> bool {
+    if cec_core::pndr_wallet_gui_s25_binding::is_restored_owner_root(path) {
+        return true;
+    }
     #[cfg(feature = "pndr-local-network-candidate")]
     if cec_core::pndr_dpos_s02_binding::run_for_owner(path).is_some()
         || cec_core::pndr_dpos_s02_binding::run_for_endpoint(path).is_some()

@@ -74,7 +74,7 @@ fn identity() {
     mkdir(&base);
     let owners = [(0, "alice"), (1, "bob"), (2, "carol")]
         .into_iter()
-        .filter(|(index, _)| fixture() != Fixture::GuiS18 || *index != 1)
+        .filter(|(index, _)| !matches!(fixture(), Fixture::GuiS18 | Fixture::GuiS25) || *index != 1)
         .map(|(index, label)| {
             let directory = base.join(role(index).name());
             let vault = random();
@@ -399,13 +399,13 @@ fn sync(owner: &Owner, client: &RuntimeClient, env: &SetupEnvironment<'_>) {
         .join(format!("commit-{}.json", previous + 2))
         .is_file()
     {
-        if fixture() == Fixture::GuiS18 {
+        if matches!(fixture(), Fixture::GuiS18 | Fixture::GuiS25) {
             let deadline = Instant::now() + WAIT_TIMEOUT;
             let mut observe_only = false;
             loop {
                 assert!(
                     Instant::now() < deadline,
-                    "S18 signed peer history and private scan"
+                    "installed peer signed history and private scan"
                 );
                 // A managed Status is evaluated on the same control lane as
                 // Sync. Require an actual observation after a lost reply.
@@ -413,7 +413,7 @@ fn sync(owner: &Owner, client: &RuntimeClient, env: &SetupEnvironment<'_>) {
                     assert!(
                         status.verified_height >= previous
                             && status.private_scan_height >= before.private_scan_height,
-                        "S18 peer history regressed"
+                        "installed peer history regressed"
                     );
                     let advanced = status.verified_height > previous
                         || status.private_scan_height > before.private_scan_height;
@@ -1892,6 +1892,10 @@ pub(super) fn run(workers: &Workers) {
     let selection = PathBuf::from(std::env::args_os().nth(1).unwrap());
     if fixture() == Fixture::GuiS18 {
         return gui_s18_installed::run(&env, workers, &authorization, &phase);
+    }
+    if fixture() == Fixture::GuiS25 {
+        cec_core::pndr_wallet_gui_s25_binding::verify_manifest(&authorization).unwrap();
+        return gui_s18_installed::run_s25(&env, workers, &authorization, &phase);
     }
     if let [flag, name] = phase.as_slice() {
         if flag == "--phase" && home_assets_fixture::accepts_phase(name) {

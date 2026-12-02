@@ -3196,8 +3196,7 @@ impl WalletV2 {
             #[cfg(feature = "pndr-local-network-candidate")]
             SubmissionTransport::Local(_, current)
                 if descriptor.local_pndr_authorization().is_some_and(|permit| {
-                    permit.manifest()["schema_version"]
-                        == cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
+                    cec_core::pndr_dpos_s06_binding::installed_payment_root(permit.manifest()).is_some()
                 }) => Some(*current),
             _ => None,
         };

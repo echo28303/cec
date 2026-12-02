@@ -867,6 +867,10 @@ impl Node {
                         == cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
                 {
                     cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
+                } else if descriptor.dpos_s06_local()
+                    && cec_core::pndr_wallet_gui_s25_binding::verify_manifest(permit.manifest()).is_ok()
+                {
+                    cec_core::pndr_wallet_gui_s25_binding::AUTHORIZATION_SCHEMA
                 } else if descriptor.dpos_s06_local() {
                     "cec-dpos-s06-local-network-authorization-v3"
                 } else if descriptor.nam_s12_local() {

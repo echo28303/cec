@@ -1748,6 +1748,38 @@ capture. Its successful verification and any later failed observation remain
 distinct, and restoring the captured material uses the independent inactive
 staging path.
 
+### Financial recovery of one installed account
+
+The S25 isolated profile selects the original installed account, two Catalog
+providers, the original factor checker, and distinct reduced receiver and
+archive workers. It uses the DPoS S06 local chain with 12-second blocks and
+five-block epochs. The installed wallet takes its original payment deadline
+from the authenticated installer selection. Recovery checks the exact
+original kit and its retained service scope.
+
+Before a funded capture, stop and join the installed owner. The completed
+Create route can open the original Catalog for explicit enrollment or check
+both original provider decisions. Release this Catalog owner before opening
+another exclusive user of its Vault. A Catalog enrollment that changes
+CURRENT retires the selected wallet presentation. After fresh Unlock, save
+and check the encrypted companion with its independently protected opener.
+The verified FullWallet v3 package, independent restore record, backup
+password, and Catalog material have separate custody requirements.
+
+Stage the original account through the destination's own protected wallet.
+Native Catalog RECOVER and account Restore/FENCE require distinct reviews
+and current paired authority. The supported recovered owner checks the
+original account, signed replay and private cut, obligation census, and sole
+writer before a separately authorized Start. The selected CEC payment then
+requires independent recipient acceptance and exact native financial review.
+On reply loss or cold reopen, use the retained payment original and its
+durable result. Native authorization for additional effects always requires
+an independently admitted operation.
+
+This contract covers the selected local Derived account and the surviving
+authenticated services needed for its recovery. Other account types and
+broader deployment have their own contracts.
+
 ## W06–W10 S11 network view and routing
 
 Use normal `wallet-accounts-candidate,pndr-local-network-candidate` features on

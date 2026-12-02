@@ -205,6 +205,11 @@ pub(super) fn takeover(driver: &mut Driver) -> Result<Vec<u8>> {
 pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
     let normalized;
     let body = if l::current_local_root(&driver.sender.work)
+        .is_some_and(|root| l::is_wallet_gui_s25_root(&root))
+    {
+        normalized = current_local::gui_s25_rebind_inputs(driver, body)?;
+        normalized.as_slice()
+    } else if l::current_local_root(&driver.sender.work)
         .is_some_and(|root| l::is_swaps_s18_root(&root))
     {
         normalized = current_local::s18_rebind_inputs(driver, body)?;
@@ -250,7 +255,9 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
         ["p", "q"].iter().any(|name| root == run.join(name))
     } else {
         root == if let Some(recovery_root) = recovery_root {
-            recovery_root.join(if l::is_bob_same_pair_recovery_root(&recovery_root) {
+            recovery_root.join(if l::is_bob_same_pair_recovery_root(&recovery_root)
+                || l::is_wallet_gui_s25_root(&recovery_root)
+            {
                 "q"
             } else {
                 "p"

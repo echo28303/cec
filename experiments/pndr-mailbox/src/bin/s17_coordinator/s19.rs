@@ -1457,6 +1457,37 @@ pub(super) fn check_s02_rebound_owner_request(
     )
 }
 
+pub(super) fn check_gui_s25_rebound_owner_request(
+    driver: &Driver,
+    role: u8,
+    paths: &[&Path],
+    retained: &[u8],
+) -> Result<()> {
+    let run = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
+    let q = run.join("q");
+    l::need(
+        l::is_wallet_gui_s25_root(&run)
+            && driver.sender.work.as_os_str() == q.join("send").as_os_str()
+            && driver.sender.pair.capacity == w::Capacity::DposI5LocalV1
+            && (2..=5).contains(&role),
+    )?;
+    let restored = current_local::i5_recovery_inputs(driver)?.ok_or(Error::Denied)?;
+    l::need(driver.sender.original == restored[0] && driver.owner_backend == restored[1])?;
+    let old = run.join("w/q");
+    l::need(
+        retained
+            == staging_owner_request(
+                driver.sender.pair.capacity,
+                role,
+                [old.join("original"), old.join("recovery-backend")]
+                    .each_ref()
+                    .map(PathBuf::as_path),
+                &q,
+                paths,
+            )?,
+    )
+}
+
 fn s02_rebound_owner_request(
     work: &Path,
     capacity: w::Capacity,
@@ -1547,6 +1578,11 @@ fn check_staging_owner(driver: &Driver, dir: &Path, role: u8, paths: &[&Path]) -
     let retained = l::read(&dir.join(format!("{name}.request")), 8192)?;
     if retained.as_slice() != plan && driver.restored_s02 {
         check_s02_rebound_owner_request(driver, role, paths, &retained)?;
+    } else if retained.as_slice() != plan
+        && l::current_local_root(&driver.sender.work)
+            .is_some_and(|root| l::is_wallet_gui_s25_root(&root))
+    {
+        check_gui_s25_rebound_owner_request(driver, role, paths, &retained)?;
     } else if retained.as_slice() != plan {
         let captured = s18_rebound_staging_request(
             &driver.sender.work,

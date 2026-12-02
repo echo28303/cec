@@ -2711,13 +2711,10 @@ fn protect_wallet_with_custody(
         target_os = "linux"
     ))]
     if let Some(permit) = descriptor.local_pndr_authorization()
-        && permit.manifest()["schema_version"]
-            == cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
-        && root.as_path()
-            == cec_core::pndr_dpos_s06_binding::financial_owner_root(
-                Path::new(cec_core::pndr_dpos_s06_binding::GUI_S18_R1_ROOT),
-                "q",
-            )
+        && cec_core::pndr_dpos_s06_binding::installed_payment_root(permit.manifest())
+            .is_some_and(|run| {
+                root.as_path() == cec_core::pndr_dpos_s06_binding::financial_owner_root(run, "q")
+            })
     {
         use cec_crypto::pndr_nd1::{Context, Purpose};
         let ProtectionCustody::Selected(_) = &custody else {

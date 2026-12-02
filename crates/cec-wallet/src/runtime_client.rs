@@ -3227,7 +3227,7 @@ impl RuntimeClient {
 
     /// One delivery attempt per retained local action; no automatic retransmit.
     pub fn deliver_once(&self, retained: &RetainedCommand) -> Result<RuntimeResponse> {
-        self.deliver_once_inner(retained, None)
+        self.deliver_once_inner(retained, None, || Ok(()))
     }
 
     /// An explicit exact approval is ephemeral and never changes retained bytes.
@@ -3236,13 +3236,46 @@ impl RuntimeClient {
         retained: &RetainedCommand,
         authorization: &WireAuthorization,
     ) -> Result<RuntimeResponse> {
-        self.deliver_once_inner(retained, Some(authorization))
+        self.deliver_once_inner(retained, Some(authorization), || Ok(()))
+    }
+
+    /// A recovered payment also checks the initiating native workspace at
+    /// the existing protected write fence. Retirement keeps any durable
+    /// original/attempt so a later opening can only reconcile it.
+    #[cfg(all(
+        feature = "pndr-local-network-candidate",
+        feature = "wallet-accounts-candidate",
+        target_os = "linux"
+    ))]
+    pub fn deliver_recovered_contact_authorized(
+        &self,
+        retained: &RetainedCommand,
+        authorization: &WireAuthorization,
+        still_current: impl Fn() -> bool,
+    ) -> Result<RuntimeResponse> {
+        self.managed_identity()?;
+        if !matches!(
+            retained.command(),
+            TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Confirm { .. }
+            }
+        ) {
+            return Err(ClientError::Invalid);
+        }
+        self.deliver_once_inner(retained, Some(authorization), || {
+            if still_current() {
+                Ok(())
+            } else {
+                Err(runtime_ipc::IpcError::Permissions)
+            }
+        })
     }
 
     fn deliver_once_inner(
         &self,
         retained: &RetainedCommand,
         authorization: Option<&WireAuthorization>,
+        guard: impl FnMut() -> runtime_ipc::Result<()>,
     ) -> Result<RuntimeResponse> {
         self.check_delivery_authorization(retained.command(), authorization)?;
         let current = self.load(retained.local_request_id())?;
@@ -3333,7 +3366,7 @@ impl RuntimeClient {
             _ => None,
         };
         let response = self
-            .managed_call(current.record.request.command, authorization)
+            .managed_call_guarded(current.record.request.command, authorization, guard)
             .unwrap_or_else(|_| unknown(retained.command_id()));
         #[cfg(feature = "pndr-send-candidate")]
         let response = if contact_original.is_some_and(|operation| {
@@ -4744,6 +4777,37 @@ impl RuntimeClient {
         })
     }
 
+    /// Reopen the fixed native recovered-payment original. Partial request,
+    /// receipt or lock evidence is guarded instead of reporting an empty slot.
+    /// This read cannot retain or dispatch a command.
+    #[cfg(all(
+        feature = "pndr-local-network-candidate",
+        feature = "wallet-accounts-candidate",
+        target_os = "linux"
+    ))]
+    pub fn recovered_contact_confirmation(&self, original: &str) -> Result<Option<RetainedCommand>> {
+        self.managed_identity()?;
+        let retained = match self.load_original_data(original) {
+            Ok(retained) => retained,
+            Err(error) => {
+                if self.has_original_route(original)?
+                    || self.has_original_delivery_records(original)?
+                {
+                    return Err(error);
+                }
+                return Ok(None);
+            }
+        };
+        if !matches!(retained.command(),
+            TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Confirm { command_id, .. }
+            } if command_id == original)
+        {
+            return Err(ClientError::Context);
+        }
+        Ok(Some(retained))
+    }
+
     /// Read the original approval and attempted receipt without delivering IPC.
     /// The returned command is retained DATA, not fresh release authority.
     #[cfg(feature = "pndr-send-candidate")]
@@ -5824,6 +5888,68 @@ mod tests {
                 quote,
             },
         }
+    }
+
+    #[test]
+    #[cfg(all(
+        target_os = "linux",
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate"
+    ))]
+    fn recovered_confirmation_reopens_original_and_guards_incomplete_request() {
+        let fixture = Fixture::new();
+        let open = || {
+            let authority = InteractiveAuthority::new([81; 32], true, [82; 32]).unwrap();
+            let session = authority
+                .open_session_if(&authority.authentication_stamp().unwrap())
+                .unwrap();
+            let client = RuntimeClient::open_protected_managed(
+                &fixture.socket(),
+                &fixture.directory.join("state"),
+                protected_key(&fixture),
+                authority.clone(),
+                session.clone(),
+            )
+            .unwrap();
+            (client, authority, session)
+        };
+        let command = route_confirmation(&route_binding(10));
+        let original = command.command_id().unwrap().to_owned();
+        let (client, authority, session) = open();
+        assert!(
+            client.recovered_contact_confirmation(&original).unwrap().is_none()
+        );
+        let preview = authority.preview_runtime(&session, &command).unwrap();
+        let grant = authority.approve_ordinary(&session, &preview).unwrap();
+        let retained = client.retain(command).unwrap();
+        let receipt_path = client.receipt_file(&retained).unwrap();
+        let request_path = client.request_file(&retained).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(fixture.socket()).unwrap();
+        fs::set_permissions(fixture.socket(), Permissions::from_mode(0o600)).unwrap();
+        let response = client
+            .deliver_recovered_contact_authorized(&retained, &grant, || false)
+            .unwrap();
+        assert!(response.status == ResponseStatus::Unknown);
+        assert_eq!(client.financial_dispatch_counts(), (1, 0));
+        listener.set_nonblocking(true).unwrap();
+        let (mut connection, _) = listener.accept().unwrap();
+        assert_eq!(connection.read(&mut [0u8]).unwrap(), 0);
+        let receipt = fs::read(&receipt_path).unwrap();
+        drop(client);
+        authority.revoke();
+
+        let (cold, _, _) = open();
+        let reloaded = cold
+            .recovered_contact_confirmation(&original)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reloaded.request_sha256_hex(), retained.request_sha256_hex());
+        assert!(cold.recorded_response(&reloaded).unwrap().unwrap().status == ResponseStatus::Unknown);
+        assert_eq!(fs::read(receipt_path).unwrap(), receipt);
+        assert_eq!(cold.financial_dispatch_counts(), (0, 0));
+
+        fs::rename(&request_path, request_path.with_extension("held")).unwrap();
+        assert!(cold.recovered_contact_confirmation(&original).is_err());
     }
 
     #[test]

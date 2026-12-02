@@ -97,6 +97,23 @@ impl CatalogLifecycle {
 pub struct CatalogOpening {
     lifecycle: CatalogLifecycle,
     completed: bool,
+    #[cfg(all(feature = "pndr-local-network-candidate", target_os = "linux"))]
+    installed: Option<InstalledSource>,
+}
+
+#[cfg(all(feature = "pndr-local-network-candidate", target_os = "linux"))]
+pub(super) struct InstalledSource {
+    directory: PathBuf,
+    id: Id,
+    authority: Arc<InteractiveAuthority>,
+    revoke: Arc<dyn Fn() + Send + Sync>,
+}
+
+#[cfg(all(feature = "pndr-local-network-candidate", target_os = "linux"))]
+impl Drop for InstalledSource {
+    fn drop(&mut self) {
+        self.authority.remove_revoke(&self.revoke);
+    }
 }
 /// Independently installed native selection for resuming one original
 /// owner-preparation candidate while reopening staged Catalog custody.
@@ -142,7 +159,7 @@ impl CatalogOpening {
         work: impl FnOnce() -> Result<(NativeCatalog, Session)>,
     ) -> Result<(NativeCatalog, Session)> {
         self.check_pending()?;
-        let (native, session) = work()?;
+        let (mut native, session) = work()?;
         let mut state = self.lifecycle.0.state.lock().map_err(refused)?;
         if state.revoked {
             native.gate.revoke();
@@ -154,6 +171,10 @@ impl CatalogOpening {
             .gate
             .publish_session(&session, || ())
             .map_err(refused)?;
+        #[cfg(all(feature = "pndr-local-network-candidate", target_os = "linux"))]
+        {
+            native.installed_source = self.installed.take();
+        }
         self.completed = true;
         drop(state);
         Ok((native, session))
@@ -175,6 +196,45 @@ impl CatalogOpening {
         endpoints: [PathBuf; 2],
     ) -> Result<(NativeCatalog, Session)> {
         self.finish(|| NativeCatalog::open_source_resume(directory, id, current, endpoints))
+    }
+
+    #[cfg(all(feature = "pndr-local-network-candidate", target_os = "linux"))]
+    pub(crate) fn bind_installed_source(
+        &mut self,
+        wallet: &crate::native_session::NativeWallet,
+        session: &Session,
+    ) -> Result<()> {
+        let authority = wallet.authority.clone();
+        let lifecycle = self.lifecycle.clone();
+        let revoke: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = lifecycle.notify(LifecycleEvent::ManualLock);
+        });
+        authority.on_revoke(revoke.clone()).map_err(refused)?;
+        self.installed = Some(InstalledSource {
+            directory: wallet.directory.clone(),
+            id: wallet.vault_id,
+            authority,
+            revoke,
+        });
+        // A concurrent Lock can precede hook registration. Recheck the exact
+        // parent after attaching the callback and before collecting a factor.
+        wallet.authority.check_session(session).map_err(refused)
+    }
+
+    /// Open the exact completed installed Create selected before the prompt.
+    #[cfg(all(feature = "pndr-local-network-candidate", target_os = "linux"))]
+    pub fn open_installed_source(
+        self,
+        current: Credential<'_>,
+        endpoints: [PathBuf; 2],
+    ) -> Result<(NativeCatalog, Session)> {
+        let selection = self
+            .installed
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let directory = selection.directory.clone();
+        let id = selection.id;
+        self.finish(|| NativeCatalog::open_source(&directory, id, current, endpoints))
     }
     pub fn open_recovered(
         self,
@@ -360,6 +420,8 @@ impl NativeCatalog {
                 windows: AtomicU16::new(1),
             })),
             completed: false,
+            #[cfg(all(feature = "pndr-local-network-candidate", target_os = "linux"))]
+            installed: None,
         }
     }
     pub fn lifecycle_handle(&self) -> CatalogLifecycle {

@@ -1636,6 +1636,35 @@ impl ProtectedSetup {
         }
         Ok(data)
     }
+
+    #[cfg(all(
+        target_os = "linux",
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate"
+    ))]
+    pub(crate) fn fixture_gui_s25_source_derivation(&self) -> Result<cec_wallet_keys::DerivationPath> {
+        use cec_core::pndr_wallet_gui_s25_binding as s25;
+
+        if self.directory.join("account").as_os_str() != Path::new(s25::OWNER_ROOT).as_os_str()
+            || !self.is_protected()?
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let data = self.load()?;
+        let receipt = data.allocation_receipt.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        let catalog = Catalog::open(
+            &self.directory.join("catalog"),
+            StorageKey::from_bytes(data.catalog_key),
+            data.allocation.scope,
+            data.catalog_expected.as_ref(),
+        )
+        .map_err(catalog_error)?;
+        if catalog.recovery_allocation(receipt.path).map_err(catalog_error)? != Some(receipt) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(receipt.path)
+    }
+
     fn check_external_swap_method(&self, change: &MethodChange<'_>) -> Result<()> {
         if matches!(change, MethodChange::Unprotect)
             && (self.load()?.external_swap_custody.is_some()

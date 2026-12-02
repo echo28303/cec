@@ -64,6 +64,7 @@ pub enum Fixture {
     GuiS07R2,
     GuiS07R3,
     GuiS18,
+    GuiS25,
     W21ProtectionRepair,
 }
 impl Fixture {
@@ -103,6 +104,7 @@ impl Fixture {
             Self::GuiS07R2 => cec_core::pndr_dpos_s06_binding::GUI_S07_R2_ROOT,
             Self::GuiS07R3 => cec_core::pndr_dpos_s06_binding::GUI_S07_R3_ROOT,
             Self::GuiS18 => cec_core::pndr_dpos_s06_binding::GUI_S18_R1_ROOT,
+            Self::GuiS25 => cec_core::pndr_wallet_gui_s25_binding::RUN_ROOT,
             Self::W21ProtectionRepair => cec_core::pndr_s28_grant::WALLET_W21_W27_S04_ROOT,
         })
     }
@@ -128,7 +130,7 @@ impl Fixture {
             Self::GuiS07R1 => Some("cec-wallet-gui-s07-repeat-r1-selection-v1"),
             Self::GuiS07R2 => Some("cec-wallet-gui-s07-repeat-r2-selection-v1"),
             Self::GuiS07R3 => Some("cec-wallet-gui-s07-composition-r3-selection-v1"),
-            Self::GuiS18 => Some("cec-wallet-gui-s18-installed-r1-fixture-v1"),
+            Self::GuiS18 | Self::GuiS25 => Some("cec-wallet-gui-s18-installed-r1-fixture-v1"),
             _ => None,
         }
     }
@@ -137,7 +139,7 @@ impl Fixture {
         match self {
             Self::GuiS02 | Self::GuiS02R2 => Some(1_800),
             Self::GuiS02R3 | Self::GuiS03R1 => Some(3_600),
-            Self::GuiS18 => Some(3_600),
+            Self::GuiS18 | Self::GuiS25 => Some(3_600),
             Self::GuiS04R1 => Some(cec_core::pndr_dpos_s06_binding::GUI_S04_SERVICE_SECONDS),
             Self::GuiS05R1 | Self::GuiS05R2 | Self::GuiS05R3 => Some(cec_core::pndr_dpos_s06_binding::GUI_S05_SERVICE_SECONDS),
             Self::GuiS07R1 | Self::GuiS07R2 | Self::GuiS07R3 => Some(cec_core::pndr_dpos_s06_binding::GUI_S07_SERVICE_SECONDS),
@@ -377,6 +379,24 @@ pub struct GuiS02AccountingOutput {
     pub commitment: Id,
     pub atoms: u64,
     pub change: bool,
+}
+
+/// Private qualification evidence for the single installed S25 funding note.
+#[doc(hidden)]
+pub struct GuiS25SourceNote {
+    pub height: u64,
+    pub commitment: Id,
+    pub nullifier: Id,
+    pub atoms: u64,
+}
+
+/// Exact public and reduced reader inputs for the one S25 source account.
+#[doc(hidden)]
+pub struct GuiS25RecoveryInputs {
+    pub path: cec_wallet_keys::DerivationPath,
+    pub card: crate::pndr_recovery_kit::KitTrust,
+    pub change_bundle: Vec<u8>,
+    pub receiver_evidence: zeroize::Zeroizing<Vec<u8>>,
 }
 
 #[doc(hidden)]
@@ -983,6 +1003,7 @@ impl NativeWallet {
             Fixture::GuiS03R1,
             Fixture::GuiS04R1,
             Fixture::GuiS18,
+            Fixture::GuiS25,
         ]
         .into_iter()
         .find(|fixture| selected.directory() == fixture.root().join("custody/p/account"));
@@ -993,13 +1014,22 @@ impl NativeWallet {
                     use cec_core::pndr_dpos_s06_binding::{lifecycle_binding_schema, verify};
 
                     let binding = &permit.manifest()["pndr_binding"];
-                    binding["schema_version"].as_str() == lifecycle_binding_schema(fixture.root())
-                        && verify(binding).is_ok_and(|binding| {
-                            binding
-                                .owners
-                                .first()
-                                .is_some_and(|owner| owner.owner_root == selected.directory())
+                    let checked = if fixture == Fixture::GuiS25 {
+                        cec_core::pndr_wallet_gui_s25_binding::verify_manifest(permit.manifest())
+                    } else if binding["schema_version"].as_str()
+                        == lifecycle_binding_schema(fixture.root())
+                    {
+                        verify(binding)
+                    } else {
+                        return false;
+                    };
+                    checked.is_ok_and(|binding| {
+                        binding.owners.first().is_some_and(|owner| {
+                            owner.owner_root == selected.directory()
+                                && (fixture != Fixture::GuiS25
+                                    || selected.public_owner().is_ok_and(|key| key == owner.owner_key))
                         })
+                    })
                 })
         });
         require(historical_fee_payer || direct_payer)?;
@@ -1399,6 +1429,131 @@ impl NativeWallet {
         require(env.history_blocks == root.join("history"))?;
         self.open_retained_activity_owner(session, &env.genesis)?
             .with_read(|reader| reader.observe_original(original, request_sha256))
+    }
+
+    fn fixture_gui_s25_stopped_source(
+        &self,
+        session: &Session,
+        env: &SetupEnvironment<'_>,
+    ) -> Result<&crate::protected_setup::SelectedOwner> {
+        use cec_core::pndr_wallet_gui_s25_binding as s25;
+
+        let selected = self.selected(session)?;
+        let descriptor = env.genesis.ledger().descriptor();
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        let binding = s25::verify_manifest(permit.manifest()).map_err(|_| WalletError::Network)?;
+        require(
+            self.runtime_is_finished()
+                && descriptor.dpos_s06_local()
+                && selected.directory().as_os_str() == Path::new(s25::OWNER_ROOT).as_os_str()
+                && binding.owners[1].owner_key == selected.public_owner()?
+                && env.history_blocks == Path::new(s25::RUN_ROOT).join("history"),
+        )?;
+        Ok(selected)
+    }
+
+    /// Verify one exact disposable source note after closing the ordinary app.
+    /// This guarded read owns no live runtime or financial authority.
+    #[doc(hidden)]
+    pub fn fixture_gui_s25_source_note(
+        &self,
+        session: &Session,
+        env: &SetupEnvironment<'_>,
+        incoming: Id,
+        commitment: Id,
+    ) -> Result<GuiS25SourceNote> {
+        let selected = self.fixture_gui_s25_stopped_source(session, env)?;
+        let _lease = selected.setup_lease()?;
+        let store = selected.open_guarded_financial_store()?;
+        let mut view = cec_abci::incremental::VerifiedIncremental::restore(
+            &env.genesis,
+            store.joint_head()?,
+            &selected.directory().join("public-pages"),
+        )
+        .map_err(|_| WalletError::History)?;
+        let mut wallet = crate::wallet_v2::WalletV2::from_store(store);
+        let notes = wallet.store.nam_notes(None, 2)?;
+        let [note] = notes.as_slice() else {
+            return Err(WalletError::Note);
+        };
+        require(
+            note.origin == incoming
+                && note.commitment == commitment
+                && note.output_index == 0
+                && !note.internal
+                && wallet.store.inspection_locks()?.is_empty()
+                && view.spend(&note.nullifier).map_err(|_| WalletError::History)?.is_none(),
+        )?;
+        let association = wallet
+            .store
+            .pndr_association(&note.nullifier)?
+            .ok_or(WalletError::Note)?;
+        let mut validation = wallet.pndr_ordinary_validation(&mut view)?;
+        let checked = wallet.pndr_eligible_note_at_cut(&mut view, note, &association, &mut validation)?;
+        require(
+            checked.opening.asset == cec_nam::note::NATIVE
+                && matches!(
+                    wallet.store.check_native_writable(),
+                    Err(WalletError::PersistenceUncertain)
+                ),
+        )?;
+        self.selected(session)?;
+        Ok(GuiS25SourceNote {
+            height: view.height(),
+            commitment,
+            nullifier: note.nullifier,
+            atoms: checked.opening.amount,
+        })
+    }
+
+    /// Export only S25's independently checked original card DATA, public
+    /// change policy and narrow recipient-reader evidence from stopped custody.
+    #[doc(hidden)]
+    pub fn fixture_gui_s25_recovery_inputs(
+        &self,
+        session: &Session,
+        env: &SetupEnvironment<'_>,
+        install: &crate::installed_setup::InstalledSetup,
+        credential: crate::protected_setup::Credential<'_>,
+    ) -> Result<GuiS25RecoveryInputs> {
+        use cec_crypto::pndr_nd1::{Context, Purpose};
+        use crate::pndr_send_contact::CheckedReceivingPolicy;
+
+        let selected = self.fixture_gui_s25_stopped_source(session, env)?;
+        let path = crate::protected_setup::ProtectedSetup::open(
+            &self.directory, self.vault_id, credential,
+        )?
+        .fixture_gui_s25_source_derivation()?;
+        let _lease = selected.setup_lease()?;
+        let card = selected.retained_recovery_trust()?;
+        let change_bundle = selected.read(
+            &selected.directory().join("change-bundle"),
+            cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64,
+        )?;
+        let context = env.genesis.ledger().context();
+        let delivery = Context::new(
+            context.network, context.config, context.profile, env.genesis.ledger().genesis_hash(),
+            Purpose::Delivery, 2, 1,
+        ).map_err(|_| WalletError::Artifact)?;
+        let change = CheckedReceivingPolicy::verify_archival_original(
+            &change_bundle, card.change_root, &delivery,
+        )?;
+        require(
+            change.generation() == 1
+                && change.parent() == [0; 32]
+                && change.destination() == selected.public_owner()?
+                && change.valid_until() == card.required_until,
+        )?;
+        let receiver_evidence = install.fixture_guarded_s25_receiver_evidence(self, session)?;
+        self.selected(session)?;
+        Ok(GuiS25RecoveryInputs {
+            path,
+            card,
+            change_bundle: change_bundle.to_vec(),
+            receiver_evidence,
+        })
     }
 
     /// Reconcile only the retained S22 payer original proved in independently
@@ -2102,6 +2257,7 @@ impl NativeWallet {
             DposS06HistorySourceV3, HISTORY_SOURCE_SCHEMA, NAM_HISTORY_SOURCE_SCHEMA,
             NamHistorySourceV1, OriginalHistorySource,
         };
+        use cec_core::pndr_wallet_gui_s25_binding as s25;
         let selected = self.selected(session)?;
         require(
             selected.directory()
@@ -2127,16 +2283,22 @@ impl NativeWallet {
         let trust = env.genesis.initialization_trust();
         if fixture.is_dpos_financial_fixture() {
             let binding = &authorization.manifest()["pndr_binding"];
+            let (schema, profile) = if fixture == Fixture::GuiS25 {
+                s25::verify_manifest(authorization.manifest()).map_err(|_| WalletError::Network)?;
+                (s25::HISTORY_SCHEMA, s25::PROFILE)
+            } else {
+                (DPOS_S06_HISTORY_SOURCE_SCHEMA, "dpos-s06-local-v3")
+            };
             let address = authorization.manifest()["nodes"][0]["api_address"]
                 .as_str()
                 .ok_or(WalletError::Network)?
                 .parse()
                 .map_err(|_| WalletError::Network)?;
             let source = DposS06HistorySourceV3 {
-                schema: DPOS_S06_HISTORY_SOURCE_SCHEMA.into(),
+                schema: schema.into(),
                 history: CurrentHistorySourceV2 {
                     schema: CURRENT_HISTORY_SOURCE_SCHEMA.into(),
-                    profile: "dpos-s06-local-v3".into(),
+                    profile: profile.into(),
                     source: OriginalHistorySource {
                         schema: HISTORY_SOURCE_SCHEMA.into(),
                         engine_genesis_sha256_hex: hex::encode(env.genesis.engine_sha256()),
@@ -2158,7 +2320,12 @@ impl NativeWallet {
                 binding: binding.clone(),
             };
             let raw = serde_json::to_vec(&source).map_err(|_| WalletError::Artifact)?;
-            DposS06HistorySourceV3::decode(&raw, &selected.original()?.0)?;
+            let original = selected.original()?.0;
+            if fixture == Fixture::GuiS25 {
+                CurrentHistorySourceV2::decode(&raw, &original)?;
+            } else {
+                DposS06HistorySourceV3::decode(&raw, &original)?;
+            }
             let path = selected.directory().join("history-trust");
             selected.retain(&path, &raw, 262144)?;
             return Ok(path);
@@ -2282,8 +2449,8 @@ impl NativeWallet {
             archive_verifier: workers.verifier.clone(),
             envelope_worker: workers.envelope.clone(),
             provider_worker: workers.provider.clone(),
-            current_discovery_worker: fixture
-                .is_dpos_financial_fixture()
+            current_discovery_worker: (fixture.is_dpos_financial_fixture()
+                && fixture != Fixture::GuiS25)
                 .then(|| workers.provider.clone()),
             required_until,
         })

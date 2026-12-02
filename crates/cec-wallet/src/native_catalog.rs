@@ -56,9 +56,9 @@ pub use recovery_set::{HardwareRecoveryDestination, HardwareRecoverySetAction};
 mod owner;
 pub(crate) use owner::CatalogStartGuard;
 pub use owner::{
-    MasterOwnerRestore, MasterOwnerSelection, MasterStart, ReceiverRestoreTrust, RecoveredMasterOwner,
-    RecoveredMasterWallet, RecoveredOperationEffect, RecoveredOperationReview,
-    RecoveredOperationView, RecoveryReadiness,
+    MasterOwnerRestore, MasterOwnerSelection, MasterStart, ReceiverRestoreTrust,
+    RecoveredMasterOwner, RecoveredMasterWallet, RecoveredOperationEffect,
+    RecoveredOperationReview, RecoveredOperationView, RecoveryReadiness,
 };
 // JSON encodes a ciphertext byte in at most four bytes (three digits and a
 // delimiter). Bound one original enrollment payload plus one pending payload.
@@ -70,6 +70,118 @@ pub struct CatalogProviders {
     pub identities: [a::Provider; 2],
     pub network: Id,
     pub capabilities: [Vec<u8>; 2],
+}
+
+impl CatalogProviders {
+    /// Decode the selected coordinator's original two-provider enrollment
+    /// export. The stores separately enforce the grant's current authority.
+    pub fn from_enrollment_export(
+        endpoints: [PathBuf; 2],
+        network: Id,
+        raw: &[u8],
+    ) -> Result<Self> {
+        let mut raw = raw
+            .strip_prefix(b"PNDRW09CATS\x01")
+            .ok_or(WalletError::Artifact)?;
+        let mut identities = Vec::with_capacity(2);
+        let mut capabilities = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let (row, remainder) = raw.split_at_checked(98).ok_or(WalletError::Artifact)?;
+            let service = row[..32].try_into().map_err(refused)?;
+            let key = row[32..64].try_into().map_err(refused)?;
+            let size = u16::from_be_bytes(row[96..98].try_into().map_err(refused)?) as usize;
+            let (grant, next) = remainder
+                .split_at_checked(size)
+                .ok_or(WalletError::Artifact)?;
+            if row[64..96] != network
+                || network == [0; 32]
+                || service == [0; 32]
+                || grant.len() != 226
+                || !matches!(&grant[..9], b"PNDRS09C\x03" | b"PNDRS09C\x04")
+                || grant[9..41] != network
+                || grant[41..73] != service
+                || grant[137] != 1
+            {
+                return Err(WalletError::Artifact);
+            }
+            cec_core::pndr_send_protection::verify_service_signature(
+                key,
+                b"CEC-PNDR-S09-AUTH\x01",
+                1,
+                &grant[..162],
+                &grant[162..],
+            )
+            .map_err(refused)?;
+            identities.push(a::Provider { service, key });
+            capabilities.push(grant.to_vec());
+            raw = next;
+        }
+        if !raw.is_empty()
+            || endpoints[0] == endpoints[1]
+            || endpoints.iter().any(|path| !path.is_absolute())
+            || identities[0].service == identities[1].service
+            || identities[0].key == identities[1].key
+        {
+            return Err(WalletError::Artifact);
+        }
+        Ok(Self {
+            endpoints,
+            identities: identities.try_into().map_err(refused)?,
+            network,
+            capabilities: capabilities.try_into().map_err(refused)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod provider_export_tests {
+    use super::*;
+    use ed25519_dalek::Signer;
+
+    #[test]
+    fn selected_provider_export_checks_both_original_grants() {
+        let network = [42; 32];
+        let mut export = b"PNDRW09CATS\x01".to_vec();
+        for index in [1, 2] {
+            let key = SigningKey::from_bytes(&[index; 32]);
+            let service = [index + 10; 32];
+            let mut grant = [0; 162];
+            grant[..9].copy_from_slice(b"PNDRS09C\x04");
+            grant[9..41].copy_from_slice(&network);
+            grant[41..73].copy_from_slice(&service);
+            grant[137] = 1;
+            let mut msg = b"CEC-PNDR-S09-AUTH\x01\x01".to_vec();
+            msg.extend((grant.len() as u32).to_be_bytes());
+            msg.extend(grant);
+            export.extend(service);
+            export.extend(key.verifying_key().to_bytes());
+            export.extend(network);
+            export.extend(226u16.to_be_bytes());
+            export.extend(grant);
+            export.extend(key.sign(&msg).to_bytes());
+        }
+        let endpoints = [
+            PathBuf::from("/private/sa/m.sock"),
+            PathBuf::from("/private/sb/m.sock"),
+        ];
+        assert!(
+            CatalogProviders::from_enrollment_export(endpoints.clone(), network, &export).is_ok()
+        );
+        assert!(
+            CatalogProviders::from_enrollment_export(endpoints.clone(), [41; 32], &export).is_err()
+        );
+        assert!(
+            CatalogProviders::from_enrollment_export(
+                endpoints.clone(),
+                network,
+                &export[..export.len() - 1]
+            )
+            .is_err()
+        );
+        let last = export.last_mut().unwrap();
+        *last ^= 1;
+        assert!(CatalogProviders::from_enrollment_export(endpoints, network, &export).is_err());
+    }
 }
 pub struct CatalogInventory {
     pub identity: cec_wallet_catalog::Expectation,
@@ -91,6 +203,12 @@ pub struct EnrollmentAction {
 impl EnrollmentAction {
     pub fn authorization_preview(&self) -> &ActionPreview {
         &self.approval
+    }
+
+    /// Exact protected Catalog being enrolled, for the native review.
+    pub fn initial_catalog(&self) -> Result<(u64, Id)> {
+        let enrollment = Enrollment::authenticate(&self.signed).map_err(refused)?;
+        Ok((enrollment.initial.generation, enrollment.initial.digest))
     }
 }
 pub struct PeerEnrollmentAction {
@@ -114,6 +232,27 @@ impl CompanionAction {
     pub fn authorization_preview(&self) -> &ActionPreview {
         &self.approval
     }
+}
+
+pub struct SavedCompanionAction {
+    action: CompanionAction,
+    opening_path: PathBuf,
+    identity: age::x25519::Identity,
+}
+
+impl SavedCompanionAction {
+    pub fn catalog_cut(&self) -> (u64, Id) {
+        let decision = self.action.current.decision();
+        (decision.state().generation, decision.head())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SourceEnrollment {
+    Unenrolled,
+    CustodyPending,
+    ProvidersPending,
+    Enrolled,
 }
 pub struct CatalogRecoveryAction {
     approval: ActionPreview,
@@ -306,6 +445,8 @@ pub struct NativeCatalog {
     protected: bool,
     poisoned: bool,
     closed: Arc<AtomicBool>,
+    #[cfg(all(feature = "pndr-local-network-candidate", target_os = "linux"))]
+    installed_source: Option<opening::InstalledSource>,
 }
 impl NativeCatalog {
     pub(crate) fn open_source(
@@ -934,6 +1075,8 @@ impl NativeCatalog {
             protected,
             poisoned: false,
             closed: Arc::new(AtomicBool::new(false)),
+            #[cfg(all(feature = "pndr-local-network-candidate", target_os = "linux"))]
+            installed_source: None,
         };
         if sequence == 0 {
             this.persist()?;
@@ -990,6 +1133,43 @@ impl NativeCatalog {
     pub fn lock(&mut self) {
         self.closed.store(true, Ordering::Release);
         self.gate.revoke();
+    }
+    pub fn source_enrollment(&self, session: &Session) -> Result<SourceEnrollment> {
+        self.gate.check_session(session).map_err(refused)?;
+        if !matches!(&self.custody, Custody::Source(_)) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(if self.journal.enrollment.is_empty() {
+            SourceEnrollment::Unenrolled
+        } else if self.journal.custody_save.is_some() {
+            SourceEnrollment::CustodyPending
+        } else if self.journal.enrollment_payload.is_some() {
+            SourceEnrollment::ProvidersPending
+        } else {
+            SourceEnrollment::Enrolled
+        })
+    }
+
+    /// Refuse a launcher selection that crosses a retained original, even if
+    /// the same socket names would happen to resolve in that environment.
+    pub fn check_source_enrollment(
+        &self,
+        session: &Session,
+        providers: &CatalogProviders,
+        peer: Id,
+    ) -> Result<SourceEnrollment> {
+        let state = self.source_enrollment(session)?;
+        if state != SourceEnrollment::Unenrolled {
+            let enrollment = self.e()?;
+            if enrollment.network != providers.network
+                || enrollment.providers != providers.identities
+                || enrollment.peers != [self.signer().verifying_key().to_bytes(), peer]
+                || self.client.transport.endpoints != providers.endpoints
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        Ok(state)
     }
     pub fn preview_enrollment(
         &self,
@@ -1110,6 +1290,16 @@ impl NativeCatalog {
         path: &Path,
         recipient: age::x25519::Recipient,
     ) -> Result<CompanionAction> {
+        self.preview_companion_inner(session, path, recipient, None)
+    }
+
+    fn preview_companion_inner(
+        &self,
+        session: &Session,
+        path: &Path,
+        recipient: age::x25519::Recipient,
+        opening_path: Option<&Path>,
+    ) -> Result<CompanionAction> {
         self.gate.check_session(session).map_err(refused)?;
         if !path.is_absolute() || self.journal.pending.is_some() || self.journal.recovery.is_none()
         {
@@ -1123,6 +1313,10 @@ impl NativeCatalog {
         bytes.extend(path.as_os_str().as_encoded_bytes());
         bytes.extend(recipient.to_string().as_bytes());
         bytes.extend(current.decision().head());
+        if let Some(opening_path) = opening_path {
+            bytes.extend(b"independent-opening-file");
+            bytes.extend(opening_path.as_os_str().as_encoded_bytes());
+        }
         let binding = a::identity(b"native-companion-export", &bytes);
         let approval = self
             .gate
@@ -1144,6 +1338,82 @@ impl NativeCatalog {
         current: Credential<'_>,
         confirm_unprotected: bool,
     ) -> Result<()> {
+        self.save_companion_inner(
+            session,
+            action,
+            identity,
+            current,
+            confirm_unprotected,
+            None,
+            || Ok(()),
+        )
+    }
+
+    /// Freeze the exact companion and independent opener destinations before
+    /// review. Reuse an existing private opener if an earlier save was
+    /// interrupted. Opening text never leaves native custody.
+    pub fn preview_saved_companion(
+        &self,
+        session: &Session,
+        path: &Path,
+        opening_path: &Path,
+    ) -> Result<SavedCompanionAction> {
+        self.gate.check_session(session).map_err(refused)?;
+        if path.starts_with(&self.directory)
+            || opening_path.starts_with(&self.directory)
+            || path.parent() == opening_path.parent()
+        {
+            return Err(WalletError::Permissions);
+        }
+        let companion_exists = files::exists(path)?;
+        let identity = if files::exists(opening_path)? {
+            let bytes = files::read(opening_path, 1024)?;
+            std::str::from_utf8(&bytes)
+                .map_err(refused)?
+                .parse::<age::x25519::Identity>()
+                .map_err(refused)?
+        } else if companion_exists {
+            return Err(WalletError::RecoveryGuarded);
+        } else {
+            age::x25519::Identity::generate()
+        };
+        let action =
+            self.preview_companion_inner(session, path, identity.to_public(), Some(opening_path))?;
+        Ok(SavedCompanionAction {
+            action,
+            opening_path: opening_path.into(),
+            identity,
+        })
+    }
+
+    pub fn save_companion_with_independent_opening(
+        &mut self,
+        session: &Session,
+        action: SavedCompanionAction,
+        current: Credential<'_>,
+        admit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.save_companion_inner(
+            session,
+            action.action,
+            &action.identity,
+            current,
+            false,
+            Some(&action.opening_path),
+            admit,
+        )
+    }
+
+    fn save_companion_inner(
+        &mut self,
+        session: &Session,
+        action: CompanionAction,
+        identity: &age::x25519::Identity,
+        current: Credential<'_>,
+        confirm_unprotected: bool,
+        opening_path: Option<&Path>,
+        admit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         self.sensitive(
             session,
             &action.approval,
@@ -1156,11 +1426,22 @@ impl NativeCatalog {
         if observed.decision().head() != action.current.decision().head() {
             return Err(WalletError::RecoveryGuarded);
         }
+        self.gate.check_session(session).map_err(refused)?;
+        admit()?;
         self.remember(observed.decision())?;
         let continuity = self.continuity();
         let e = self.e()?;
         let catalog = self.custody.catalog()?;
         let scope = catalog.identity().map_err(refused)?.scope;
+        if let Some(opening_path) = opening_path {
+            use age::secrecy::ExposeSecret;
+            let secret = identity.to_string();
+            let bytes = secret.expose_secret().as_bytes();
+            if !files::exists(opening_path)? {
+                files::publish_new(opening_path, bytes)?;
+            }
+            files::resync(opening_path, bytes)?;
+        }
         crate::protected_master_recovery::save_companion(
             &action.path,
             &continuity,
@@ -1190,6 +1471,34 @@ impl NativeCatalog {
         current: Credential<'_>,
         confirm_unprotected: bool,
     ) -> Result<(Session, Vec<u8>)> {
+        self.enroll_inner(session, action, current, confirm_unprotected, || Ok(()))
+    }
+
+    /// Existing exact enrollment with the installed host's CURRENT
+    /// transition admitted at the first durable mutation.
+    #[cfg(all(feature = "pndr-local-network-candidate", target_os = "linux"))]
+    pub fn enroll_installed_source(
+        &mut self,
+        session: &Session,
+        action: EnrollmentAction,
+        current: Credential<'_>,
+        admit: impl FnOnce() -> Result<()>,
+    ) -> Result<Session> {
+        if self.installed_source.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.enroll_inner(session, action, current, false, admit)
+            .map(|(session, _)| session)
+    }
+
+    fn enroll_inner(
+        &mut self,
+        session: &Session,
+        action: EnrollmentAction,
+        current: Credential<'_>,
+        confirm_unprotected: bool,
+        admit: impl FnOnce() -> Result<()>,
+    ) -> Result<(Session, Vec<u8>)> {
         self.sensitive(
             session,
             &action.approval,
@@ -1208,6 +1517,7 @@ impl NativeCatalog {
         {
             return Err(WalletError::RecoveryGuarded);
         }
+        admit()?;
         self.journal.enrollment_payload = Some(action.payload);
         self.journal.enrollment = action.signed;
         self.journal.recovery = Some(*action.recovery);
@@ -1271,6 +1581,24 @@ impl NativeCatalog {
     ) -> Result<Session> {
         self.gate.check_session(session).map_err(refused)?;
         self.custody.authenticate(&current)?;
+        self.finish_custody_save(&current)?;
+        self.reopen_session()
+    }
+
+    #[cfg(all(feature = "pndr-local-network-candidate", target_os = "linux"))]
+    pub fn resume_installed_enrollment_custody(
+        &mut self,
+        session: &Session,
+        current: Credential<'_>,
+        admit: impl FnOnce() -> Result<()>,
+    ) -> Result<Session> {
+        if self.installed_source.is_none()
+            || self.source_enrollment(session)? != SourceEnrollment::CustodyPending
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.custody.authenticate(&current)?;
+        admit()?;
         self.finish_custody_save(&current)?;
         self.reopen_session()
     }

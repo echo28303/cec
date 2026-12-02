@@ -696,8 +696,7 @@ impl NativeWallet {
     #[cfg(feature = "pndr-local-network-candidate")]
     fn gui_receive_only(selected: &SelectedOwner, env: &setup::SetupEnvironment<'_>) -> Result<bool> {
         use cec_core::pndr_dpos_s06_binding::{
-            GUI_S18_AUTHORIZATION_SCHEMA, GUI_S18_R1_BINDING_SCHEMA, GUI_S18_R1_ROOT,
-            gui_runtime_role_root, verify,
+            gui_runtime_role_root, installed_payment_root, verify,
         };
 
         let descriptor = env.genesis.ledger().descriptor();
@@ -727,13 +726,13 @@ impl NativeWallet {
             .and_then(|name| name.to_str())
             .ok_or(WalletError::Network)?;
         if owner.owner_key != owner_key {
-            let public = Path::new(GUI_S18_R1_ROOT).join("public-retained");
-            if manifest["schema_version"] == GUI_S18_AUTHORIZATION_SCHEMA
-                && binding["schema_version"] == GUI_S18_R1_BINDING_SCHEMA
-                && role == "q"
+            if role == "q"
                 && binding["runtime_roles"][role] == "ordinary"
-                && env.engine_genesis.as_os_str() == public.join("engine-genesis.json").as_os_str()
-                && env.history_blocks.as_os_str() == public.join("history").as_os_str()
+                && installed_payment_root(manifest).is_some_and(|root| {
+                    let public = root.join("public-retained");
+                    env.engine_genesis.as_os_str() == public.join("engine-genesis.json").as_os_str()
+                        && env.history_blocks.as_os_str() == public.join("history").as_os_str()
+                })
             {
                 // The checked installer uses the issuer as the provisional q
                 // binding while ordinary Create enrolls its own Derived owner.
@@ -756,9 +755,11 @@ impl NativeWallet {
     ) -> Result<()> {
         use cec_core::pndr_dpos_s06_binding::{GUI_S18_R1_ROOT, financial_owner_root};
 
+        let directory = self.selected(session)?.directory();
         if self.runtime_is_finished()
-            || self.selected(session)?.directory()
-                != financial_owner_root(Path::new(GUI_S18_R1_ROOT), "q")
+            || !(directory == financial_owner_root(Path::new(GUI_S18_R1_ROOT), "q")
+                || directory.as_os_str()
+                    == Path::new(cec_core::pndr_wallet_gui_s25_binding::OWNER_ROOT).as_os_str())
         {
             return Err(WalletError::RecoveryGuarded);
         }

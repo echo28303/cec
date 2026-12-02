@@ -29,6 +29,7 @@ import wallet_gui_s20 as s20
 import wallet_gui_s21 as s21
 import wallet_gui_s22 as s22
 import wallet_gui_s23 as s23
+import wallet_gui_s25 as s25
 
 SOURCE = Path(__file__).resolve().parents[1]
 CEC = Path("/media/echo/WD4TB1/privacy_coin/cec")
@@ -463,7 +464,7 @@ def clock_update(origin, valid_until):
 
 
 def installation_term_owner(selected):
-    return next((module for module in (s23, s22, s21) if module.is_selected(selected)), s20)
+    return next((module for module in (s25, s23, s22, s21) if module.is_selected(selected)), s20)
 
 
 def install_runtime(selection, permit, setup, until):
@@ -498,6 +499,8 @@ def install_runtime(selection, permit, setup, until):
                         ("envelope_worker", "envelope"), ("provider_worker", "provider"),
                         ("current_discovery_worker", "provider")):
         service[field] = selection["workers"][role]
+    if s25.is_selected(selection):
+        service["current_discovery_worker"] = selection["initial_receiver_worker"]
     installed_public = ROOT / "public-retained"
     live_path = ROOT / "admission/live-authorization.json"
     assert live_path.is_file()
@@ -592,9 +595,10 @@ def publish_admission(history, selected, path, issuer, origin, setup, confirmati
     stable_publish(admit / "live-authorization.json", local_permit)
     profile = read_json(ROOT / "public-retained/profile/initialization-trust.json")
     retained = canonical({
-        "schema": "cec-pndr-original-dpos-s06-history-source-v3",
+        "schema": s25.HISTORY_SCHEMA if s25.is_selected(selected) else "cec-pndr-original-dpos-s06-history-source-v3",
         "history": {
-            "schema": "cec-pndr-original-current-history-source-v2", "profile": "dpos-s06-local-v3",
+            "schema": "cec-pndr-original-current-history-source-v2",
+            "profile": s25.PROFILE if s25.is_selected(selected) else "dpos-s06-local-v3",
             "source": {"schema": "cec-pndr-original-history-source-v1",
                        "engine_genesis_sha256_hex": permit["engine_genesis_sha256_hex"],
                        "address": permit["nodes"][0]["api_address"]},
@@ -614,7 +618,8 @@ def publish_admission(history, selected, path, issuer, origin, setup, confirmati
     stable_publish(admit / "history-trust", retained)
     if read_json(path)["schema"] == INITIAL_INSTALLATION_SCHEMA:
         publish_initial_discovery(selected["initial_receiver_worker"], setup, issuer, message,
-                                  hashlib.sha256(runtime).digest(), confirmation.parent, tick)
+                                  hashlib.sha256(runtime).digest(), confirmation.parent, tick,
+                                  s25.is_selected(selected))
     # Setup starts by looking for this last file. All its companion bytes
     # and scoped service mounts must already be visible by that point.
     signature = admit / "signature"
@@ -669,7 +674,7 @@ def header_pin(history, issuer, installation, successor=None, *, publish_current
     write_json(ROOT / "peer-anchor.json", height, replace=True)
 
 
-def publish_initial_discovery(observer, setup, issuer, predecessor, runtime_pin, record, tick):
+def publish_initial_discovery(observer, setup, issuer, predecessor, runtime_pin, record, tick, recovery=False):
     admit = ROOT / "admission"
     executable = Path(observer["path"])
     need(digest(executable) == observer["sha256_hex"] and not executable.stat().st_mode & 0o222,
@@ -678,7 +683,8 @@ def publish_initial_discovery(observer, setup, issuer, predecessor, runtime_pin,
     sidecar = admit / "receiver-discovery-initial-v1.json"
     retained = sidecar.is_file()
     if not retained:
-        process = isolated_child([executable, "--project-gui-s18-receiver", source], "initial-receiver-projection", record=record)
+        command = "--project-gui-s25-receiver" if recovery else "--project-gui-s18-receiver"
+        process = isolated_child([executable, command, source], "initial-receiver-projection", record=record)
         try:
             wait_join(process, "initial-receiver-projection", tick)
         finally:
@@ -1020,8 +1026,9 @@ def run_inside(selection, expected, retained=None, continuation=None):
     envelope = resources.cpu_envelope(policy)
     need(policy["config_sha256"] == RESOURCE_SHA, "S18_RESOURCE_POLICY_PIN")
     selected = read_json(selection)
+    fresh_s25 = s25.is_selected(selected)
     fresh_s23 = s23.is_selected(selected)
-    if fresh_s23:
+    if fresh_s25 or fresh_s23:
         resources.apply_cpu_envelope(envelope, policy)
     need((retained is None) == (continuation is None), "S18_EXACT_CONTINUATION_RECORD")
     record = ROOT if continuation is None else ROOT / continuation
@@ -1033,7 +1040,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
     write_json(record / "namespace-resources.json", {
         "config_sha256": policy["config_sha256"], "effective_cpu_threads": envelope["effective_cpu_threads"],
         "online_logical_cpus": len(envelope["root_cpus"]),
-        **({"applied_affinity": sorted(os.sched_getaffinity(0))} if fresh_s23 else {}),
+        **({"applied_affinity": sorted(os.sched_getaffinity(0))} if fresh_s25 or fresh_s23 else {}),
     })
     qualification = selected.get("qualification", {}).get("schema")
     fresh_s20 = qualification == s20.SELECTION
@@ -1044,7 +1051,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
     if fresh_s23 and s23.is_cold_continuation(continuation):
         return s23.resume_inside(sys.modules[__name__], selected, expected, retained, record)
     fresh_s19 = qualification in S19_SELECTIONS
-    fresh_qualification = fresh_s20 or fresh_s21 or fresh_s22 or fresh_s23
+    fresh_qualification = fresh_s20 or fresh_s21 or fresh_s22 or fresh_s23 or fresh_s25
     need(not (fresh_s19 or fresh_qualification) or retained is None, "GUI_FRESH_INSTALLATION_ONLY")
     lab = s13.load("gui_s18_inner_lab", SOURCE / "scripts/cec-lab")
     ctl = s07.load_controller()
@@ -1053,7 +1060,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
     key = ROOT / "issuer/key.pem"
     issuer = public_key(key)
     primary = sys.modules[__name__]
-    peer_image = selected["executable"] if fresh_s21 or fresh_s22 or fresh_s23 else s20.peer_pin(primary, selected)
+    peer_image = selected["executable"] if fresh_s21 or fresh_s22 or fresh_s23 or fresh_s25 else s20.peer_pin(primary, selected)
     term_owner = installation_term_owner(selected)
     peer = Path(peer_image["path"])
     final_plan = ROOT / "installed-plan.json"
@@ -1065,6 +1072,8 @@ def run_inside(selection, expected, retained=None, continuation=None):
         provisional = plan["dpos_s06_binding"]["owners"][1]
         provisional["owner_root"] = str(ROOT / "desktop/source/account")
         provisional["owner_key_hex"] = issuer.hex()
+        if fresh_s25:
+            s25.bind_recovery(plan["dpos_s06_binding"], selected)
         ctl.save(lab, final_plan, plan)
         ctl.invoke(
             lab, [sys.executable, "-B", SOURCE / "scripts/cec-lab", "init", "--run", NATIVE,
@@ -1224,7 +1233,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
             print("S18 resumed original signed successor and retained q enrollment", flush=True)
 
         def tick():
-            clock_update(origin, valid_until)
+            clock_update(origin, origin + WINDOW if fresh_s25 else valid_until)
             if paid_restart and history.last == 255:
                 return
             handover.tick()
@@ -1240,7 +1249,9 @@ def run_inside(selection, expected, retained=None, continuation=None):
                                publish_current=not fresh_s23 or not (ROOT / s23.WITHHOLD).exists())
 
         def peer_job(name, *arguments, custody="peer", output=ROOT, renewal_approval=None):
-            if fresh_s23 and name in (s23.AUDIT_PHASE, s23.PREFLIGHT_PHASE):
+            if fresh_s25:
+                series = "s25"
+            elif fresh_s23 and name in (s23.AUDIT_PHASE, s23.PREFLIGHT_PHASE):
                 series = "s23"
             elif (fresh_s22 or fresh_s23) and name in s22.PEER_PHASES:
                 series = "s22"
@@ -1307,6 +1318,9 @@ def run_inside(selection, expected, retained=None, continuation=None):
             "installed_admission_sha256": digest(admitted),
             "continuation_sha256": digest(record / "selection.json"),
         })
+        if fresh_s25:
+            return s25.run_journey(primary, selected, expected, ctl, lab, runner, history,
+                                   handover, provider, peer_job, installation, key, setup, tick)
         if fresh_s20:
             return s20.run_journey(sys.modules[__name__], selected, expected, ctl, lab, runner, history,
                                    handover, provider, peer, peer_job, installation, key, setup, tick)
@@ -1553,7 +1567,10 @@ def select_build(selection, expected, *, retained=False):
     _, build = store.select(selected["artifact_build"])
     qualification = selected.get("qualification")
     workers = selected["workers"]
-    if s23.is_selected(selected) or s22.is_selected(selected) or s21.is_selected(selected):
+    if s25.is_selected(selected):
+        need(not retained, "S25_FRESH_CONTROLLER_SELECTION")
+        s25.check_selection(sys.modules[__name__], selected, build)
+    elif s23.is_selected(selected) or s22.is_selected(selected) or s21.is_selected(selected):
         need(not retained, "S21_FRESH_PHASE_CONTROL_ONLY")
         installation_term_owner(selected).check_selection(sys.modules[__name__], selected, build)
         workers = {role: pin for role, pin in workers.items() if role != "verifier"}
@@ -1609,14 +1626,15 @@ def launch(args):
     fresh_s21 = s21.is_selected(selected)
     fresh_s22 = s22.is_selected(selected)
     fresh_s23 = s23.is_selected(selected)
-    backing_name = (s23.BACKING if fresh_s23 else s22.BACKING if fresh_s22 else s21.BACKING if fresh_s21 else s20.BACKING if fresh_s20 else S19_BACKING
+    fresh_s25 = s25.is_selected(selected)
+    backing_name = (s25.BACKING if fresh_s25 else s23.BACKING if fresh_s23 else s22.BACKING if fresh_s22 else s21.BACKING if fresh_s21 else s20.BACKING if fresh_s20 else S19_BACKING
                     if fresh_s19 else re.compile(r"gui-s18-r1-[a-z0-9-]+"))
     need(root.is_absolute() and str(root) == str(root.resolve()) and root.parent == SOURCE / ".local"
          and backing_name.fullmatch(root.name) and not os.path.lexists(root),
          "S18_FRESH_DISK_BACKING")
-    if fresh_s20 or fresh_s21 or fresh_s22 or fresh_s23:
+    if fresh_s20 or fresh_s21 or fresh_s22 or fresh_s23 or fresh_s25:
         need(root == Path(qualification["backing"]), "GUI_EXACT_SEALED_BACKING")
-    virgin_v2 = (fresh_s19 or fresh_s20 or fresh_s21 or fresh_s22 or fresh_s23
+    virgin_v2 = (fresh_s19 or fresh_s20 or fresh_s21 or fresh_s22 or fresh_s23 or fresh_s25
                  or root.name in ("gui-s18-r1-05", "gui-s18-r1-06"))
     need(virgin_v2 == (selected.get("installation_schema") == INITIAL_INSTALLATION_SCHEMA),
          "S18_NEW_V2_INSTALLATION_HAS_DISTINCT_VIRGIN_CUSTODY")
@@ -1633,6 +1651,9 @@ def launch(args):
         (main / name).mkdir(mode=0o700)
     for name in (*TMP_DIRS, "admission", "desktop", "issuer"):
         (memory / name).mkdir(mode=0o700)
+    if fresh_s25:
+        for name in s25.PRIVATE_DIRECTORY_MOUNTS:
+            (memory / name).mkdir(mode=0o700)
     for role in ROLES:
         (memory / "w" / role).mkdir(mode=0o700)
     for role in ("p", "r"):
@@ -2589,7 +2610,8 @@ def launch_namespace(root, main, memory, selected, expected, *, record=None):
            "--tmpfs", "/sys/kernel", "--tmpfs", "/dev/shm",
            "--setenv", "PATH", "/usr/sbin:/usr/bin", "--setenv", "HOME", "/tmp",
            "--setenv", "PYTHONNOUSERSITE", "1", "--setenv", "RAYON_NUM_THREADS", "4",
-           "--setenv", "CEC_LAB_REPOSITORY", str(CEC), "--setenv", "CEC_LAB_GUI_S18_NATIVE", str(NATIVE),
+           "--setenv", "CEC_LAB_REPOSITORY", str(CEC), "--setenv",
+           "CEC_LAB_GUI_S25_NATIVE" if s25.is_selected(selected) else "CEC_LAB_GUI_S18_NATIVE", str(NATIVE),
            "--setenv", "CEC_RESOURCE_CONFIG", str(RESOURCE)]
     for directory in ("/bin", "/sbin", "/lib", "/lib64"):
         cmd += ["--symlink", os.readlink(directory), directory]
@@ -2604,6 +2626,9 @@ def launch_namespace(root, main, memory, selected, expected, *, record=None):
     if "initial_receiver_worker" in selected:
         worker = selected["initial_receiver_worker"]["path"]
         cmd += ["--ro-bind", worker, worker]
+    if s25.is_selected(selected):
+        opener = selected["qualification"]["receiver_archive_opener"]["path"]
+        cmd += ["--ro-bind", opener, opener]
     if selected.get("qualification", {}).get("schema") == s20.SELECTION:
         helper = selected["qualification"]["native_helper"]["path"]
         cmd += ["--ro-bind", helper, helper]
@@ -2622,6 +2647,9 @@ def launch_namespace(root, main, memory, selected, expected, *, record=None):
             cmd += ["--ro-bind", helper, helper]
     for name in (*TMP_DIRS, "admission", "desktop", "issuer", "clock"):
         cmd += ["--bind", str(memory / name), str(ROOT / name)]
+    if s25.is_selected(selected):
+        for name in s25.PRIVATE_DIRECTORY_MOUNTS:
+            cmd += ["--bind", str(memory / name), str(ROOT / name)]
     # linkat requires a single mount for both socket paths. Keep this common
     # tmpfs view in the controller and mask it in every child actor namespace.
     cmd += ["--bind", str(memory), str(PROJECTION)]
@@ -3017,7 +3045,14 @@ def main():
     s21.add_commands(commands)
     s22.add_commands(commands)
     s23.add_commands(commands)
+    s25.add_commands(commands)
     args = parser.parse_args()
+    primary = sys.modules[__name__]
+    if args.action in ("inside", "launch") and s25.is_selected(read_json(args.selection)):
+        s25.activate(primary)
+    if args.action in s25.COMMANDS:
+        s25.activate(primary)
+        return s25.COMMANDS[args.action](primary, args)
     if args.action == "inside":
         return run_inside(args.selection, args.sha256, args.retained, args.continuation)
     if args.action == "stop":

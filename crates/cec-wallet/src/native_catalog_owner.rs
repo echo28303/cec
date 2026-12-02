@@ -526,9 +526,16 @@ impl RecoveredMasterOwner {
     }
 }
 
-/// Exact actual local policy/Start selection. Values are projected only through
-/// the live wallet, rather than by serializing or inspecting this capability.
+/// Exact local policy/Start selection. Its verified cut height is status DATA,
+/// while the live wallet owns policy publication and approval.
 pub struct MasterStart(recovered::RecoveredStart);
+
+impl MasterStart {
+    /// Verified cut bound to this exact native Start action.
+    pub fn verified_height(&self) -> u64 {
+        self.0.verified_height()
+    }
+}
 pub use crate::native_session_operation_review::{
     RecoveredOperationEffect, RecoveredOperationView,
 };
@@ -760,6 +767,33 @@ impl RecoveredMasterWallet {
             .map_err(|_| crate::native_chain_trust::NativeTrustError::Session)?;
         self.wallet.current_chain_observation(&self.session)
     }
+    /// Advance the S25 recovered original's retained signed continuity to
+    /// the checked successor of its new resident private cut.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn renew_gui_s25_chain_trust(
+        &self,
+        engine: &Path,
+        blocks: &Path,
+        height: u64,
+        deadline: Instant,
+        still_current: impl Fn() -> bool,
+        commit_current: impl FnOnce(
+            &mut dyn FnMut() -> std::result::Result<(), cec_abci::client_trust::ClientTrustError>,
+        ) -> std::result::Result<(), cec_abci::client_trust::ClientTrustError>,
+    ) -> crate::native_chain_trust::Result<()> {
+        self.lifecycle
+            .check_pending()
+            .map_err(|_| crate::native_chain_trust::NativeTrustError::Session)?;
+        self.wallet.renew_gui_s25_chain_trust(
+            &self.session,
+            engine,
+            blocks,
+            height,
+            deadline,
+            still_current,
+            commit_current,
+        )
+    }
     #[cfg(test)]
     pub(crate) fn test_backend_start_refused(
         &mut self,
@@ -913,6 +947,16 @@ impl RecoveredMasterWallet {
     pub fn client(&self, socket: &Path, state: &Path) -> Result<RuntimeClient> {
         self.lifecycle.check_pending()?;
         self.wallet.client(&self.session, socket, state)
+    }
+    /// Discover the single supported payment slot from the authenticated
+    /// original recovery and its independently selected signed network.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn gui_s25_payment_original(
+        &self,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+    ) -> Result<Option<String>> {
+        self.lifecycle.check_pending()?;
+        self.wallet.gui_s25_payment_original(&self.session, genesis)
     }
     pub fn review_original_contact_payment(
         &self,

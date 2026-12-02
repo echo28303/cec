@@ -1,0 +1,430 @@
+"""Exact fixture selection and financial observations for installed recovery."""
+
+from __future__ import annotations
+
+import fcntl
+import re
+import secrets
+import time
+from pathlib import Path
+
+from cec_artifacts import Store, need, read_json, write_json
+
+
+ROOT = Path("/run/user/1000/cec-t25")
+BINDING = "cec-wallet-gui-s25-installed-recovery-binding-v1"
+AUTHORIZATION = "cec-wallet-gui-s25-installed-recovery-local-network-authorization-v1"
+HISTORY_SCHEMA = "cec-wallet-gui-s25-installed-recovery-history-source-v1"
+PROFILE = "wallet-gui-s25-installed-recovery-local-v1"
+SELECTION = "cec-wallet-gui-s25-installed-recovery-selection-v1"
+BACKING = re.compile(r"gui-s25-r1-(?:0[1-9]|[1-9][0-9]+)")
+PRIVATE_DIRECTORY_MOUNTS = ("recovery-inputs", "trust", "protected-worker", "ipc")
+RETAINED_ROLE_SELECTION = "e30df8d7ed394abb9c852f8e73c02e2a8a9b3ed5255facdb96eafafa5a0bb303"
+INITIAL_SECONDS = 1800
+SERVICE_SECONDS = 3600
+TIMING = {"block_seconds": 12, "epoch_blocks": 5, "trust_seconds": 500, "terminal_height": 255}
+NATIVE_ARTIFACTS = {
+    "node": "cec-node",
+    "wallet": "cec-wallet",
+    "generator": "cec-lab",
+    "verifier": "pndr-archive-verifier",
+    "setup": "send_financial",
+    "archive": "s17-archive-owner",
+    "coordinator": "s17-coordinator",
+    "initial_receiver": "s17-coordinator",
+    "receiver_archive_opener": "s17-archive-owner",
+}
+
+
+def is_selected(selection):
+    return selection.get("qualification", {}).get("schema") == SELECTION
+
+
+def activate(owner):
+    owner.ROOT = ROOT
+    owner.NATIVE = ROOT / "native"
+    owner.HISTORY = ROOT / "history"
+    owner.BINDING = BINDING
+    owner.AUTHORIZATION = AUTHORIZATION
+    owner.PROJECTION = Path("/tmp/s25-socket-projection")
+
+
+def initial_action_seconds(owner, selected):
+    purpose = selected["qualification"]
+    need(is_selected(selected) and purpose["timing"] == TIMING
+         and purpose["initial_action_seconds"] == INITIAL_SECONDS
+         and purpose["payer_action_seconds"] == SERVICE_SECONDS
+         and selected["installation_schema"] == owner.INITIAL_INSTALLATION_SCHEMA
+         and selected["funded_seconds"] == owner.WINDOW == SERVICE_SECONDS,
+         "S25_EXACT_INSTALLED_AND_RECOVERY_SERVICE_TERMS")
+    return INITIAL_SECONDS
+
+
+def initial_installation(owner, selected, path):
+    seconds = initial_action_seconds(owner, selected)
+    value = read_json(path)
+    origin, until = value["clock_seconds"], value["funded_until"]
+    need(value["schema"] == owner.INITIAL_INSTALLATION_SCHEMA
+         and value["initial_action_seconds"] == seconds
+         and type(origin) is int and type(until) is int and until == origin + seconds,
+         "S25_EXACT_SIGNED_ORIGINAL_INSTALLATION")
+    return origin, until
+
+
+def bind_recovery(binding, selected):
+    binding["restored_owner_root"] = str(ROOT / "desktop/destination/recovered")
+    binding["workers"]["current_discovery"] = {
+        **selected["initial_receiver_worker"], "abi": "pndr-current-discovery-request-file-v1",
+    }
+    binding["recovery_workers"] = {
+        "receiver_archive_opener": {
+            **selected["qualification"]["receiver_archive_opener"], "abi": "pndr-s17-archive-request-file-v1",
+        },
+        "history_helper": {
+            **selected["history_helper"], "abi": "cec-native-history-observer-stdio-v1",
+        },
+    }
+
+
+def check_selection(owner, selected, build):
+    initial_action_seconds(owner, selected)
+    purpose = selected["qualification"]
+    backing = Path(purpose["backing"])
+    source = build["provenance"]["source"]
+    need(backing.resolve() == backing and backing.parent == owner.SOURCE / ".local"
+         and BACKING.fullmatch(backing.name)
+         and purpose["controller_sha256"] == owner.digest(Path(__file__))
+         and purpose["retained_role_selection_sha256"] == RETAINED_ROLE_SELECTION
+         and selected["source"] == source
+         and build["provenance"]["resource_policy_sha256"] == owner.digest(owner.RESOURCE)
+         and build["provenance"]["guard_candidate_sha256"] == owner.digest(owner.GUARD),
+         "S25_EXACT_CONTROLLER_SOURCE_AND_BACKING")
+    roles = build["provenance"]["frozen_roles"]
+    for name, pin in (
+        ("setup", selected["executable"]), ("wallet", selected["wallet"]),
+        ("archive", selected["workers"]["archive"]), ("coordinator", selected["workers"]["coordinator"]),
+        ("verifier", selected["workers"]["verifier"]), ("initial_receiver", selected["initial_receiver_worker"]),
+        ("receiver_archive_opener", purpose["receiver_archive_opener"]),
+    ):
+        need(roles[name]["binary_sha256"] == pin["sha256_hex"], "S25_EXACT_EXECUTABLE_ROLE")
+    need(selected["workers"]["provider"] == selected["workers"]["coordinator"]
+         and len({roles[name]["binary_sha256"] for name in
+                  ("archive", "verifier", "receiver_archive_opener", "coordinator", "initial_receiver")}) == 5,
+         "S25_DISTINCT_ARCHIVE_AND_REDUCED_RECEIVER_EXECUTION")
+    store = Store(selected["artifact_export"], create=False)
+    need(store.verify(purpose["receiver_archive_opener"]["sha256_hex"])
+         == Path(purpose["receiver_archive_opener"]["path"]), "S25_RECEIVER_ARCHIVE_OBJECT")
+    app = purpose["ordinary_app"]
+    app_path = Path(app["executable"]["path"])
+    binding_path = Path(app["binding_path"])
+    binding = read_json(binding_path)
+    need(owner.digest(binding_path) == app["binding_sha256"]
+         and owner.digest(app_path) == app["executable"]["sha256_hex"] == binding["artifact_sha256"]
+         and app_path.stat().st_mode & 0o777 == 0o500
+         and binding["app_artifact"]["features"] == []
+         and binding["source"]["cec"]["root"] == str(owner.SOURCE)
+         and binding["source"]["cec"]["commit"] == source["head"]
+         and binding["source"]["cec"]["tree"] == source["tree"], "S25_EXACT_ORDINARY_BUILD")
+
+
+def seal(owner, args):
+    need(owner.digest(args.retained_selection) == RETAINED_ROLE_SELECTION
+         and not owner.git("status", "--porcelain", "--untracked-files=no")
+         and not args.output.exists() and not args.backing.exists(), "S25_NEW_SEALED_SELECTION")
+    previous = read_json(args.retained_selection)
+    store = Store(previous["artifact_export"], create=False)
+    _, base = store.select(previous["artifact_build"])
+    inherited = {role: store.verify(base["roles"][role]["sha256"]) for role in ("engine", "engine_guard", "helper")}
+    lab = owner.s13.load("gui_s25_seal_lab", owner.SOURCE / "scripts/cec-lab")
+    lab.reviewed_guard_candidate(owner.GUARD, inherited["engine_guard"],
+                                 owner.SOURCE / "artifacts/abci-engine-lock.json", dpos_s06=True)
+    source = {"head": owner.git("rev-parse", "HEAD"), "tree": owner.git("rev-parse", "HEAD^{tree}"), "dirty_tree": []}
+    slots = read_json(args.role_builds)
+    need(set(slots) == set(NATIVE_ARTIFACTS), "S25_COMPLETE_NATIVE_BUILD_SET")
+    frozen = {}
+    for role, artifact in NATIVE_ARTIFACTS.items():
+        directory = Path(slots[role])
+        need((directory / "cec-source.txt").read_text().splitlines() == [source["head"], source["tree"]],
+             "S25_EXACT_NATIVE_BUILD_SOURCE")
+        frozen[role] = owner.build_roles(store, directory / "compiler.jsonl", directory,
+                                         {artifact: role})[role]
+    def pin(role):
+        sha = frozen[role]["binary_sha256"]
+        return {"path": str(store.verify(sha)), "sha256_hex": sha}
+
+    workers = {role: previous["workers"][role] for role in ("contact", "envelope", "seal")}
+    for role, prior in workers.items():
+        need(store.verify(prior["sha256_hex"]) == Path(prior["path"]), f"S25_INHERITED_{role.upper()}_OBJECT")
+    workers.update({name: pin(name) for name in ("archive", "coordinator", "verifier")})
+    workers["provider"] = workers["coordinator"]
+    roles = {**inherited, **{role: Path(pin(role)["path"]) for role in ("node", "wallet", "generator")},
+             "driver": owner.SOURCE / "scripts/cec-lab", "artifact_helper": owner.SOURCE / "scripts/cec_artifacts.py"}
+    build_id = store.publish_build(roles, {
+        "purpose": "Ordinary installed account financial recovery on the isolated S25 chain",
+        "source": source, "frozen_roles": frozen, "inherited_build": previous["artifact_build"],
+        "inherited_contact_envelope_roles": ["contact", "envelope", "seal"],
+        "guard_candidate_sha256": owner.digest(owner.GUARD), "resource_policy_sha256": owner.digest(owner.RESOURCE),
+    })
+    binding = args.ordinary_app.with_name("artifact-binding.json")
+    selected = {
+        "schema": owner.SCHEMA, "fixture": str(ROOT), "funded_seconds": SERVICE_SECONDS,
+        "source": source, "script_sha256": owner.digest(Path(owner.__file__)),
+        "workers": workers, "history_helper": owner.file_pin(inherited["helper"]),
+        "executable": pin("setup"), "wallet": pin("wallet"), "artifact_export": str(store.root),
+        "artifact_build": build_id, "guard_candidate": str(owner.GUARD),
+        "installation_schema": owner.INITIAL_INSTALLATION_SCHEMA, "initial_receiver_worker": pin("initial_receiver"),
+        "qualification": {
+            "schema": SELECTION, "backing": str(args.backing), "timing": TIMING,
+            "initial_action_seconds": INITIAL_SECONDS, "payer_action_seconds": SERVICE_SECONDS,
+            "retained_role_selection_sha256": RETAINED_ROLE_SELECTION,
+            "controller_sha256": owner.digest(Path(__file__)), "receiver_archive_opener": pin("receiver_archive_opener"),
+            "ordinary_app": {"executable": owner.file_pin(args.ordinary_app), "binding_path": str(binding),
+                             "binding_sha256": owner.digest(binding)},
+        },
+    }
+    _, build = store.select(build_id)
+    check_selection(owner, selected, build)
+    write_json(args.output, selected)
+    print(owner.digest(args.output), flush=True)
+
+
+def check_writer(account):
+    with (account / "keyring/writer.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        need(not (account / "actor.sock").exists(), "S25_NATIVE_WRITER_JOINED")
+
+
+def publish_operational(owner, selected, history, peer, setup, pin, *, cold=False):
+    trust = ROOT / "trust"
+    live_authorization = ROOT / "admission/live-authorization.json"
+    permit = read_json(live_authorization)
+    projection = read_json(trust / "source-recovery-public-projection.json")
+    account = projection["account"]
+    change = owner.file_pin(trust / "change-bundle")
+    receiver = owner.file_pin(trust / "receiver-endpoint-evidence")
+    need(projection["installation_sha256"] == owner.digest(ROOT / "public-retained/installation.json")
+         and projection["change_bundle_sha256"] == change["sha256_hex"]
+         and projection["receiver_endpoint_evidence_sha256"] == receiver["sha256_hex"]
+         and account["receive_root_hex"] == setup[96:128].hex()
+         and account["change_root_hex"] == setup[128:160].hex()
+         and time.time() < account["required_until"],
+         "S25_CHECKED_ORIGINAL_CARD_AND_RECOVERY_ADJUNCTS")
+    destination = ROOT / "desktop/destination/recovered"
+    inputs = destination / "original-inputs"
+    def pre_restore(name):
+        return {"path": str(inputs / name), "sha256_hex": "00" * 32}
+
+    runtime = read_json(ROOT / "admission/runtime.json")
+    endpoint = ROOT / "q"
+    recipient_key = owner.file_pin(ROOT / "w/p/receive-key.cipher")
+    runtime.update({
+        "owner_root": str(destination), "wallet_directory": str(destination / "wallet"),
+        "keyring_directory": str(destination / "keyring"), "socket": str(ROOT / "ipc/recovered-q.sock"),
+        "history_blocks": str(destination / "history-cache"), "public_pages": str(destination / "public-pages"),
+        "history_target": None,
+    })
+    runtime["services"].update({
+        "current_local_plan": None, "original": pre_restore("original"),
+        "receive_enrollment": pre_restore("enrollment"), "writer_context": pre_restore("writer-context"),
+        "recovery_backend": pre_restore("software-backend"), "sender_key_cipher": pre_restore("change-key-cipher"),
+        "discovery_original": pre_restore("receive-discovery"), "discovery_key_cipher": pre_restore("receive-key-cipher"),
+        "required_until": account["required_until"],
+        "recipients": {recipient_key["sha256_hex"]: {
+            "enrollment": owner.file_pin(endpoint / "routes" / recipient_key["sha256_hex"] / "enrollment"),
+            "key_cipher": recipient_key,
+        }},
+    })
+    chain_trust = {"pin": owner.file_pin(pin), "guard": str(trust / "recovered-q-guard"),
+                   "history": str(ROOT / "history")}
+    if cold:
+        manifest = read_json(trust / "operational-restore.json")
+        manifest.update({"companion_opener": None, "receiver_endpoint_evidence": None,
+                         "receiver_archive_opener": None, "chain_trust": chain_trust})
+    else:
+        manifest = {
+            "schema": "peerlync-recovery-operational-v1",
+            "catalog_endpoints": [str(endpoint / domain / "m.sock") for domain in ("sa", "sb")],
+            "companion_opener": str(ROOT / "saved-material/opener/identity"),
+            "account": account, "restore_operation_hex": secrets.token_hex(32),
+            "restore_destination": str(destination), "coordinator": str(endpoint / "c.sock"), "clock": str(ROOT / "clock"),
+            **{field: selected["workers"][role] for field, role in
+               (("archive", "archive"), ("archive_verifier", "verifier"), ("envelope_worker", "envelope"),
+                ("provider_worker", "provider"))},
+            "history_helper": selected["history_helper"], "engine_genesis": runtime["engine_genesis"],
+            "receiver_endpoint_evidence": receiver, "receiver_archive_opener": selected["qualification"]["receiver_archive_opener"],
+            "runtime": runtime, "recipient_root_hex": peer["contact_root"],
+            "recipient_bundle": owner.file_pin(trust / "recipient-bundle"), "change_bundle": change,
+            "chain_trust": chain_trust,
+        }
+    phase = "cold" if cold else "restore"
+    path = trust / f"operational-{phase}.json"
+    owner.publish(path, manifest, mode=0o400)
+    context = [permit[name] for name in ("network_id_hex", "config_hash_hex", "proof_profile_id_hex", "genesis_hash_hex")]
+    owner.publish(ROOT / "exchange" / f"native-{phase}-ready.json", {
+        "schema": "cec-wallet-gui-s25-operational-ready-v1", "operational": owner.file_pin(path),
+        "chain_height": history.last, "context": context, "valid_until": account["required_until"],
+        "source_catalog_sha256": owner.digest(trust / "source-catalog-current.json"),
+    })
+
+
+def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
+                provider, peer_job, installation, issuer, setup, tick):
+    exchange = ROOT / "exchange"
+    stop = exchange / "stop"
+
+    def pump():
+        need(provider.poll() is None, "S25_LIVE_SELECTED_PROVIDER")
+        tick()
+
+    def wait_for(path):
+        while not path.is_file():
+            if stop.exists():
+                return False
+            pump()
+            time.sleep(0.25)
+        return True
+
+    def join(name, *args, custody="peer"):
+        child = peer_job(name, *args, custody=custody)
+        try:
+            owner.wait_join(child, name, pump)
+        finally:
+            if child.poll() is None:
+                owner.s13_setup.shut_down(child, Path(selected["executable"]["path"]))
+
+    join("protect-peers")
+    peer = read_json(ROOT / "peer-receiving.json")
+    origin, initial_until = initial_installation(owner, selected, installation)
+    owner.stable_publish(exchange / "source-financial-ready.json", owner.canonical({
+        "schema": "cec-wallet-gui-s25-source-financial-ready-v1", "selection_sha256": expected,
+        "peer_receiving_sha256": owner.digest(ROOT / "peer-receiving.json"),
+        "original_term": initial_until, "recovery_provider_ceiling": origin + SERVICE_SECONDS,
+    }))
+    share = exchange / "receiving-share.bin"
+    if not wait_for(share):
+        return
+    need(not (ROOT / "peer-incoming-original.json").exists()
+         and history.monetary_counts() == owner.s07.expected_counters(0), "S25_ONE_ORIGINAL_FUNDING")
+    join("fund-source")
+    check_writer(ROOT / "custody/p/account")
+    funding_file = ROOT / "peer-incoming-settlement.json"
+    funding = read_json(funding_file)
+    need(funding["principal"] == 50 and funding["fee"] == 1 and funding["signed_successor"] == funding["height"] + 1
+         and history.monetary_counts() == owner.s07.expected_counters(1), "S25_AUTHENTICATED_SINGLE_FUNDING")
+    owner.publish(exchange / "funded.json", {
+        "schema": "cec-wallet-gui-s18-funded-v1", "candidate": funding["candidate"],
+        "height": funding["height"], "output_index": funding["output_index"], "principal": "50", "fee": "1",
+        "installed_initial_atoms": "0", "onward_principal": "10", "onward_fee": "1",
+        "audit_sha256": owner.digest(funding_file), "peer_receiving": peer,
+    })
+    request = exchange / "source-audit-request.json"
+    if not wait_for(request):
+        return
+    source_join = read_json(request)
+    need(source_join["funding"]["candidate"] == funding["candidate"]
+         and source_join["actor_socket_absent"] is True and source_join["writer_lock_released"] is True,
+         "S25_ACTUAL_STOPPED_SOURCE")
+    check_writer(ROOT / "desktop/source/account")
+    while history.last <= source_join["funding"].get("verified_height", funding["signed_successor"]) + 2:
+        if stop.exists():
+            return
+        pump()
+        time.sleep(0.25)
+    join("source-audit", history.last - 1, history.checkpoint_hash(history.last - 1), custody="installed")
+    source_audit = ROOT / "s25-source-stopped-accounting.json"
+    owner.publish(exchange / "source-audited.json", {
+        "schema": "cec-wallet-gui-s25-source-audited-v1", "candidate": funding["candidate"],
+        "complete_and_empty": True, "available_atoms": "50", "reserved_atoms": "0", "audit_sha256": owner.digest(source_audit),
+    })
+    backup_joined = exchange / "source-backup-joined.json"
+    if not wait_for(backup_joined):
+        return
+    backup = read_json(backup_joined)
+    need(backup["schema"] == "cec-wallet-gui-s25-source-backup-joined-v1" and backup["actor_socket_absent"] is True
+         and backup["writer_lock_released"] is True, "S25_SAVED_RECOVERY_SET_AND_STOPPED_SOURCE")
+    check_writer(ROOT / "desktop/source/account")
+    join("source-catalog", custody="installed")
+
+    def latest_independent_pin(after=0):
+        while history.last <= after or not history.fresh_successor(history.last):
+            if stop.exists():
+                return None
+            pump()
+            time.sleep(0.25)
+        history.save_pin(history.last)
+        return ROOT / "native" / f"independent-pin-{history.last}.json"
+
+    warm_pin = latest_independent_pin()
+    if warm_pin is None:
+        return
+    warm_height = history.last
+    join("create-recovered-trust", warm_height, owner.digest(warm_pin), custody=None)
+    publish_operational(owner, selected, history, peer, setup, warm_pin)
+    staged = exchange / "onward-review-staged.json"
+    if not wait_for(staged):
+        return
+    review = read_json(staged)
+    pump()
+    need(review["schema"] == "cec-wallet-gui-s25-onward-review-staged-v1"
+         and review["incoming_transaction_id"] == funding["candidate"]
+         and (review["amount_atoms"], review["fee_atoms"], review["change_atoms"]) == ("10", "1", "39")
+         and review["quote_id"] and re.fullmatch("[0-9a-f]{64}", review["native_review_sha256"])
+         and funding["signed_successor"] <= review["verified_height"] <= history.last
+         and time.time() < review["review_valid_until"] <= origin + SERVICE_SECONDS
+         and history.last + 2 < TIMING["terminal_height"]
+         and history.monetary_counts() == owner.s07.expected_counters(1), "S25_EXACT_ONWARD_REVIEW_AND_HEADROOM")
+    owner.publish(exchange / "onward-approval-enabled.json", {
+        "schema": "cec-wallet-gui-s25-onward-approval-enabled-v1", "review_sha256": owner.digest(staged),
+        "native_review_sha256": review["native_review_sha256"], "quote_id": review["quote_id"],
+        "signed_height": history.last,
+    })
+    held = exchange / "held-acknowledgement.json"
+    if not wait_for(held):
+        return
+    witness = read_json(held)
+    original = witness["submission"]
+    transaction = original["transaction_id"]
+    need(witness["schema"] == "cec-wallet-gui-s25-held-acknowledgement-v1"
+         and witness["approval_calls"] == 1 and witness["quote_id"] == review["quote_id"]
+         and witness["native_review_sha256"] == review["native_review_sha256"]
+         and re.fullmatch("[0-9a-f]{32}", original["original_id"])
+         and re.fullmatch("[0-9a-f]{64}", transaction), "S25_EXACT_FIRST_ORIGINAL_ACKNOWLEDGEMENT")
+    height = owner.included_height(history, transaction)
+    while height is None or history.last <= height:
+        if stop.exists():
+            return
+        pump()
+        height = owner.included_height(history, transaction)
+        time.sleep(0.25)
+    join("audit", funding["candidate"], transaction, custody=None)
+    signed = ROOT / "s25-signed-accounting.json"
+    owner.publish(exchange / "onward-observed.json", {
+        "schema": "cec-wallet-gui-s25-onward-observed-v1", "original_id": original["original_id"],
+        "transaction_id": transaction, "height": height, "successor_height": height + 1,
+        "audit_sha256": owner.digest(signed),
+    })
+    join("intake", transaction, height, custody="peer-intake")
+    check_writer(ROOT / "custody/p/account")
+    receipt = ROOT / "peer-onward-intake.json"
+    owner.publish(exchange / "onward-peer-available.json", {
+        "schema": "cec-wallet-gui-s25-onward-peer-available-v1", "transaction_id": transaction,
+        "amount_atoms": "10", "audit_sha256": owner.digest(receipt),
+    })
+    if not wait_for(exchange / "recovered-warm-joined.json"):
+        return
+    cold_pin = latest_independent_pin(after=max(height, warm_height))
+    if cold_pin is None:
+        return
+    publish_operational(owner, selected, history, peer, setup, cold_pin, cold=True)
+    while not stop.exists():
+        pump()
+        time.sleep(0.25)
+
+
+COMMANDS = {"seal-s25": seal}
+
+
+def add_commands(commands):
+    sealing = commands.add_parser("seal-s25")
+    for name in ("retained-selection", "role-builds", "ordinary-app", "backing", "output"):
+        sealing.add_argument("--" + name, type=Path, required=True)

@@ -140,6 +140,43 @@ pub fn is_wallet_s07r1_root(path: &Path) -> bool {
 pub fn is_wallet_gui_s11_root(path: &Path) -> bool {
     path.as_os_str() == Path::new(crate::pndr_s28_grant::WALLET_GUI_S11_ROOT).as_os_str()
 }
+pub fn is_wallet_gui_s25_root(path: &Path) -> bool {
+    path.as_os_str() == Path::new(crate::pndr_s28_grant::WALLET_GUI_S25_ROOT).as_os_str()
+}
+
+fn gui_s25_local_root(path: &Path) -> Option<&'static Path> {
+    let root = Path::new(crate::pndr_s28_grant::WALLET_GUI_S25_ROOT);
+    if is_wallet_gui_s25_root(path) {
+        return Some(root);
+    }
+    let suffix = path.to_str()?.strip_prefix(crate::pndr_s28_grant::WALLET_GUI_S25_ROOT)?;
+    let suffix = suffix.strip_prefix('/')?;
+    if suffix.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return None;
+    }
+    let relative = Path::new(suffix);
+    let scoped = [
+        "p", "q", "r", "w/p", "w/q", "w/r", "custody/p/account", "custody/r/account",
+        "desktop/source/account", "desktop/destination/recovered",
+    ]
+    .iter()
+    .any(|scope| relative.starts_with(scope));
+    let control_file = matches!(suffix,
+        "clock" | "funding-origin" | "provider-setup-plan" | "provider-setup-inputs"
+        | "provider-0.plan" | "provider-1.plan" | "service-a" | "service-b" | "domain-a"
+        | "domain-b" | "session-a" | "session-b" | "session-c"
+        | "recovery-inputs" | "recovery-inputs/catalog-provider-enrollment"
+    );
+    let provider_exit = ["provider-0-", "provider-1-"].into_iter().any(|prefix| {
+        suffix.strip_prefix(prefix)
+            .and_then(|capture| capture.strip_suffix(".exit"))
+            .is_some_and(|nonce| {
+                nonce.len() == 64
+                    && nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+    });
+    (scoped || control_file || provider_exit).then_some(root)
+}
 pub fn is_wallet_s05b_root(path: &Path) -> bool {
     path.as_os_str() == Path::new(crate::pndr_s28_grant::WALLET_W06_W10_S05B_ROOT).as_os_str()
 }
@@ -421,6 +458,7 @@ pub fn is_current_same_pair_recovery_root(path: &Path) -> bool {
         || is_wallet_s10_root(path)
         || is_wallet_s05b_root(path)
         || is_wallet_gui_s11_root(path)
+        || is_wallet_gui_s25_root(path)
         || is_wallet_w06_s06_root(path)
         || is_wallet_w06_s09_root(path)
 }
@@ -465,6 +503,7 @@ pub fn uses_dpos_local_capacity(path: &Path) -> bool {
         || is_wallet_s10_root(path)
         || is_wallet_s05b_root(path)
         || is_wallet_gui_s11_root(path)
+        || is_wallet_gui_s25_root(path)
         || is_wallet_w06_s10_root(path)
         || is_wallet_s07r1_root(path)
         || is_wallet_w06_s06_root(path)
@@ -570,6 +609,9 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
     if crate::in_process::component_active() {
         return crate::in_process::component_root(path);
     }
+    if let Some(root) = gui_s25_local_root(path) {
+        return Some(root.to_path_buf());
+    }
     if let Some(root) = dpos_s02_local_root(path) {
         return Some(root.to_path_buf());
     }
@@ -663,6 +705,9 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
         return true;
     }
     if dpos_s02_local_root(path).is_some() {
+        return true;
+    }
+    if gui_s25_local_root(path).is_some() {
         return true;
     }
     let parent = Path::new(PRIVATE_S28).parent().expect("fixed root");

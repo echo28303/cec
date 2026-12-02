@@ -7,6 +7,9 @@ license = "MIT OR Apache-2.0"
 
 [workspace]
 
+[features]
+gui-s25-receiver-archive-opener = []
+
 [dependencies]
 cec-nam = { path = "../../crates/cec-nam" }
 cec-crypto = { path = "../../crates/cec-crypto", features = ["pndr-private-candidate"] }

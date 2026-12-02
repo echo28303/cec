@@ -3,6 +3,10 @@
 //! the resulting hybrid capsule and stream, never this worker or its backend.
 use pndr_private::authority_vault::{recovery_contents::financial_journal::s28_local_v1 as s28, *};
 use pndr_private::s28_grant::WALLET_GUI_S11_PROTECTED_WORKER_ROOT as GUI_S11_PROTECTED_ROOT;
+use pndr_private::s28_grant::{
+    WALLET_GUI_S25_PROTECTED_WORKER_ROOT as GUI_S25_PROTECTED_ROOT,
+    WALLET_GUI_S25_ROOT as GUI_S25_ROOT,
+};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Cursor, Read, Write},
@@ -209,6 +213,9 @@ fn s28_scope(paths: &[&Path]) -> Result<()> {
             Error::Permission,
         );
     }
+    if paths.first().is_some_and(|path| path.starts_with(GUI_S25_ROOT)) {
+        return need(paths.iter().all(|path| s25_archive_path(path)), Error::Permission);
+    }
     let selected = local_roots()
         .chain(pndr_private::s28_grant::SWAPS_S04_ROOTS)
         .chain(pndr_private::s28_grant::SWAPS_S05_ROOTS)
@@ -224,6 +231,37 @@ fn s28_scope(paths: &[&Path]) -> Result<()> {
         need(path.starts_with(selected), Error::Permission)?;
     }
     Ok(())
+}
+
+fn s25_archive_path(path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(GUI_S25_ROOT) else {
+        return false;
+    };
+    if path.components().collect::<PathBuf>().as_os_str() != path.as_os_str()
+        || path.as_os_str().len() > 1000
+    {
+        return false;
+    }
+    if cfg!(feature = "gui-s25-receiver-archive-opener") {
+        return path.parent() == Some(Path::new(GUI_S25_PROTECTED_ROOT));
+    }
+    [
+        "p", "q", "r", "w/p", "w/q", "w/r", "custody/p/account", "custody/r/account",
+        "desktop/source/account", "desktop/destination/recovered",
+    ]
+    .into_iter()
+    .any(|scope| relative.starts_with(scope))
+}
+
+#[test]
+fn gui_s25_archive_roles_keep_disjoint_exact_workspaces() {
+    let normal = Path::new(GUI_S25_ROOT).join("q/restore-inputs/original");
+    let receiver = Path::new(GUI_S25_PROTECTED_ROOT).join("original");
+    assert_eq!(s25_archive_path(&normal), !cfg!(feature = "gui-s25-receiver-archive-opener"));
+    assert_eq!(s25_archive_path(&receiver), cfg!(feature = "gui-s25-receiver-archive-opener"));
+    assert!(!s25_archive_path(&Path::new(GUI_S25_PROTECTED_ROOT).join("nested/original")));
+    assert!(!s25_archive_path(&Path::new(GUI_S25_ROOT).join("q//original")));
+    assert!(!s25_archive_path(&Path::new(GUI_S11_PROTECTED_ROOT).join("original")));
 }
 fn selected_s28_intent_profile(plain: &[u8]) -> Result<()> {
     selected_local_intent_profile(plain, pndr_private::s28_capacity::S28Local::identity())
@@ -297,6 +335,9 @@ impl<'a> Request<'a> {
     }
 }
 fn inside(path: &Path) -> Result<()> {
+    if cfg!(feature = "gui-s25-receiver-archive-opener") || path.starts_with(GUI_S25_ROOT) {
+        return need(s25_archive_path(path), Error::Permission);
+    }
     if let Some(scope) = COMPONENT.get() {
         if let Some(route) = pndr_private::in_process_scope::ORDINARY_BALANCE_ROUTES
             .into_iter()
@@ -366,6 +407,9 @@ fn inside(path: &Path) -> Result<()> {
 }
 fn parent(path: &Path) -> Result<()> {
     inside(path)?;
+    if cfg!(feature = "gui-s25-receiver-archive-opener") {
+        protected_isolation(Path::new(GUI_S25_PROTECTED_ROOT))?;
+    }
     let directory = path.parent().ok_or(Error::Storage)?;
     let s02_workspace = s02_worker_root(path);
     if let Some(workspace) = s02_workspace {
@@ -385,6 +429,7 @@ fn parent(path: &Path) -> Result<()> {
         )?;
         if s02_workspace == Some(part)
             || COMPONENT.get().is_some_and(|scope| scope.contains(part))
+            || (path.starts_with(GUI_S25_ROOT) && part.starts_with(GUI_S25_ROOT))
             || local_roots()
                 .chain(pndr_private::s28_grant::SWAPS_S04_ROOTS)
                 .chain(pndr_private::s28_grant::SWAPS_S05_ROOTS)
@@ -432,7 +477,9 @@ fn protected_isolation(root: &Path) -> Result<()> {
         !Path::new("/home").exists()
             && (!Path::new("/run").exists()
                 || (root.as_os_str() == Path::new(GUI_S11_PROTECTED_ROOT).as_os_str()
-                    && pndr_private::s28_grant::wallet_gui_s11_isolated_run_tree())),
+                    && pndr_private::s28_grant::wallet_gui_s11_isolated_run_tree())
+                || (root.as_os_str() == Path::new(GUI_S25_PROTECTED_ROOT).as_os_str()
+                    && pndr_private::s28_grant::wallet_gui_s25_isolated_run_tree())),
         Error::Permission,
     )
 }
@@ -608,6 +655,18 @@ fn run(raw: &[u8]) -> Result<u8> {
     )?;
     let original_path = r.path()?;
     let backend_path = r.path()?;
+    let gui_s25 = original_path.starts_with(GUI_S25_ROOT);
+    if gui_s25 || backend_path.starts_with(GUI_S25_ROOT) {
+        need(
+            gui_s25 && backend_path.starts_with(GUI_S25_ROOT)
+                && if cfg!(feature = "gui-s25-receiver-archive-opener") {
+                    tag == RECEIVER_TAG && matches!(role, 3 | 5)
+                } else {
+                    tag != RECEIVER_TAG
+                },
+            Error::Permission,
+        )?;
+    }
     if r.s02_workspace.is_some() {
         need(tag == DPOS_I5_TAG, Error::Permission)?;
     }
@@ -615,6 +674,7 @@ fn run(raw: &[u8]) -> Result<u8> {
     if local && tag != IN_PROCESS_TAG {
         need(
             i5 == (r.s02_workspace.is_some()
+                || gui_s25
                 || protected_roots().any(|root| original_path.starts_with(root))
                 || original_path.starts_with(NAM_S10_PREFLIGHT_ROOT)
                 || original_path.starts_with(NAM_S10_ROOT)
@@ -656,7 +716,9 @@ fn run(raw: &[u8]) -> Result<u8> {
         need(
             matches!(role, 4 | 5)
                 || (role == 3
-                    && original_path.parent() == Some(Path::new(GUI_S11_PROTECTED_ROOT))),
+                    && (original_path.parent() == Some(Path::new(GUI_S11_PROTECTED_ROOT))
+                        || (cfg!(feature = "gui-s25-receiver-archive-opener")
+                            && original_path.parent() == Some(Path::new(GUI_S25_PROTECTED_ROOT))))),
             Error::Permission,
         )?;
         let evidence = r.path()?;
@@ -894,6 +956,20 @@ fn main() {
         }
         let mut args = std::env::args_os().skip(1);
         let first = args.next().ok_or(Error::Encoding)?;
+        if cfg!(feature = "gui-s25-receiver-archive-opener") {
+            let request = Path::new(&first);
+            let workspace = Path::new(GUI_S25_PROTECTED_ROOT);
+            let expected = [3, 5].into_iter().find(|role| {
+                request.as_os_str() == workspace.join(format!("owner-role-{role}.request")).as_os_str()
+            }).ok_or(Error::Permission)?;
+            need(args.next().is_none(), Error::Permission)?;
+            let raw = read(request, REQUEST_CAP)?;
+            need(
+                raw.starts_with(RECEIVER_TAG) && raw.get(RECEIVER_TAG.len()) == Some(&expected),
+                Error::Permission,
+            )?;
+            return run(&raw);
+        }
         if first == "--protected-component-isolation-probe" {
             let root = PathBuf::from(args.next().ok_or(Error::Encoding)?);
             need(

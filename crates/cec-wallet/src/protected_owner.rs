@@ -2954,7 +2954,14 @@ impl SelectedOwner {
         self.with_kit_custody(&request.kit.trust, |_| Ok(()))
     }
 
-    #[cfg(test)]
+    #[cfg(any(
+        test,
+        all(
+            target_os = "linux",
+            feature = "wallet-accounts-candidate",
+            feature = "pndr-local-network-candidate"
+        )
+    ))]
     pub(crate) fn retained_recovery_trust(&self) -> Result<crate::pndr_recovery_kit::KitTrust> {
         self.check_saved_recovery()?;
         let selection: SavedSelection = serde_json::from_slice(
@@ -3801,7 +3808,10 @@ impl crate::pndr_owner_runtime::ProtectedRuntimeCustody for SelectedOwner {
             .into_iter()
             .any(|root| custody == Some(Path::new(root).join("custody").as_path()))
             || ["p", "q", "r"].into_iter().any(|role| {
-                self.directory == financial_owner_root(Path::new(GUI_S18_R1_ROOT), role)
+                [GUI_S18_R1_ROOT, cec_core::pndr_wallet_gui_s25_binding::RUN_ROOT]
+                    .into_iter()
+                    .any(|root| self.directory.as_os_str()
+                        == financial_owner_root(Path::new(root), role).as_os_str())
             })
         {
             // The host's configured expiry cannot extend the authenticated

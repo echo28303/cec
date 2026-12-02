@@ -188,6 +188,7 @@ fn local_api_endpoint(
                     | cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
                     | cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
                     | cec_core::pndr_wallet_gui_s11_binding::AUTHORIZATION_SCHEMA
+                    | cec_core::pndr_wallet_gui_s25_binding::AUTHORIZATION_SCHEMA
                     | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
                     | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
                     | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
@@ -531,6 +532,12 @@ impl CheckedLocalSelection {
                     cec_core::pndr_wallet_s01b_binding::verify(&permit.manifest()["pndr_binding"])
                         .map_err(|_| Error::Configuration)?;
                     "cec-wallet-w04-w05-s01b-local-network-authorization-v1"
+                } else if permit.manifest()["schema_version"]
+                    == cec_core::pndr_wallet_gui_s25_binding::AUTHORIZATION_SCHEMA
+                {
+                    cec_core::pndr_wallet_gui_s25_binding::verify_manifest(permit.manifest())
+                        .map_err(|_| Error::Configuration)?;
+                    cec_core::pndr_wallet_gui_s25_binding::AUTHORIZATION_SCHEMA
                 } else if permit.manifest()["schema_version"]
                     == cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
                 {
@@ -1353,7 +1360,11 @@ fn check_selected_runtime_workers_with_custody(
         GUI_S04_R1_ROOT, GUI_S04_SERVICE_SECONDS,
         gui_mixed_service_seconds, gui_runtime_role_root, gui_s04_request_signer,
     };
-    if let Some(root) = gui_runtime_role_root(&selected_binding["schema_version"]).filter(|_| s06) {
+    let gui_s25_recovered = cec_core::pndr_wallet_gui_s25_binding::is_restored_owner_root(&config.owner_root)
+        && permit.manifest()["schema_version"] == cec_core::pndr_wallet_gui_s25_binding::AUTHORIZATION_SCHEMA;
+    if let Some(root) = gui_runtime_role_root(&selected_binding["schema_version"])
+        .filter(|_| s06 && !gui_s25_recovered)
+    {
         // Binding verification above authenticates the exact run and role
         // map. Selected service setup also checks the custody's real owner key
         // against this same binding before the actor is opened.
@@ -1523,6 +1534,9 @@ fn protected_wallet_binding(
         Some(cec_core::pndr_wallet_gui_s11_binding::AUTHORIZATION_SCHEMA) => {
             cec_core::pndr_wallet_gui_s11_binding::verify(&manifest["pndr_binding"])
         }
+        Some(cec_core::pndr_wallet_gui_s25_binding::AUTHORIZATION_SCHEMA) => {
+            cec_core::pndr_wallet_gui_s25_binding::verify_manifest(manifest)
+        }
         Some(
             cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
             | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
@@ -1629,6 +1643,10 @@ fn check_protected_wallet_restored_runtime(
     {
         Path::new(cec_core::pndr_wallet_gui_s11_binding::RESTORED_OWNER_ROOT)
     } else if permit.manifest()["schema_version"]
+        == cec_core::pndr_wallet_gui_s25_binding::AUTHORIZATION_SCHEMA
+    {
+        Path::new(cec_core::pndr_wallet_gui_s25_binding::RESTORED_OWNER_ROOT)
+    } else if permit.manifest()["schema_version"]
         == cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
     {
         Path::new(cec_core::pndr_wallet_s10_binding::RESTORED_OWNER_ROOT)
@@ -1659,7 +1677,14 @@ fn check_protected_wallet_restored_runtime(
         || config.public_pages.parent() != Some(dest)
         || config.services.original.path != inputs.join("original")
         || config.services.writer_context.path != dest.join("writer-context")
-        || if descriptor.swaps_s18_local() {
+        || if cec_core::pndr_wallet_gui_s25_binding::is_restored_owner_root(dest) {
+            !descriptor.network_admission_allowed()
+                || config.services.endpoint_root != binding.owners[1].endpoint_root
+                || !matches!(config.release, ReleaseSettings::Local { .. })
+                || config.receive_only
+                || config.receive_only_external_abort_trade_hex.is_some()
+                || config.requests.is_some()
+        } else if descriptor.swaps_s18_local() {
             !binding.owners.iter().any(|owner| {
                 owner.owner == "bob" && config.services.endpoint_root == owner.endpoint_root
             })
@@ -1716,7 +1741,9 @@ fn check_protected_wallet_restored_runtime(
     protected_wallet_binding(&original_permit)?;
     if original_permit["schema_version"] != permit.manifest()["schema_version"]
         || original_permit["pndr_binding"] != permit.manifest()["pndr_binding"]
-        || descriptor.dpos_s02_candidate() && original_permit != *permit.manifest()
+        || (descriptor.dpos_s02_candidate()
+            || cec_core::pndr_wallet_gui_s25_binding::is_restored_owner_root(dest))
+            && original_permit != *permit.manifest()
         || config.history_helper.path != history.history_helper_path
         || config.history_helper.sha256_hex != history.history_helper_sha256_hex
     {
@@ -2061,6 +2088,7 @@ fn check_runtime_writer_context(
                         | cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_gui_s11_binding::AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_gui_s25_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
@@ -2082,6 +2110,13 @@ fn check_runtime_writer_context(
             return Err(Error::Configuration);
         }
         let binding = if permit.manifest()["schema_version"]
+            == cec_core::pndr_wallet_gui_s25_binding::AUTHORIZATION_SCHEMA
+        {
+            if !descriptor.dpos_s06_local() || !descriptor.network_admission_allowed() {
+                return Err(Error::Configuration);
+            }
+            cec_core::pndr_wallet_gui_s25_binding::verify_manifest(permit.manifest())
+        } else if permit.manifest()["schema_version"]
             == cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
         {
             let binding = &permit.manifest()["pndr_binding"];
@@ -2565,6 +2600,28 @@ fn compose_after_genesis(
             return Err(Error::PrivateState);
         }
         Some(writer_epoch.unwrap_or(epoch))
+    } else if genesis.ledger().descriptor().local_pndr_authorization()
+        .is_some_and(|permit| {
+            permit.manifest()["schema_version"]
+                == cec_core::pndr_wallet_gui_s25_binding::AUTHORIZATION_SCHEMA
+        })
+    {
+        use cec_core::pndr_wallet_gui_s25_binding as s25;
+        let local = protected.ok_or(Error::PrivateState)?;
+        let epoch: [u8; 40] = writer_context.as_slice().try_into().map_err(|_| Error::PrivateState)?;
+        let generation = u64::from_be_bytes(epoch[..8].try_into().map_err(|_| Error::PrivateState)?);
+        if writer_epoch.is_some()
+            || if s25::is_restored_owner_root(local.directory()) {
+                local.restored_inputs().is_none()
+                    || service.writer_context.path != local.directory().join("writer-context")
+                    || generation < 2
+            } else {
+                local.restored_inputs().is_some() || generation != 1
+            }
+        {
+            return Err(Error::PrivateState);
+        }
+        Some(epoch)
     } else if genesis
         .ledger()
         .descriptor()
@@ -3555,6 +3612,7 @@ impl OwnerRuntimeHandle {
                                 | cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
                                 | cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
                                 | cec_core::pndr_wallet_gui_s11_binding::AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_gui_s25_binding::AUTHORIZATION_SCHEMA
                                 | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
                                 | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
                                 | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
@@ -3718,7 +3776,19 @@ impl OwnerRuntimeHandle {
                 startup_configuration_diagnostic("S02_COMPOSE", error);
             }
         })?;
-        if contact_startup
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let recovered_s25_payment = protected.is_some_and(|selected| {
+            cec_core::pndr_wallet_gui_s25_binding::is_restored_owner_root(selected.directory())
+                && selected.restored_inputs().is_some()
+                && selected.recovered_start_admitted()
+                && !selected.recovered_observation_only()
+                && genesis.ledger().descriptor().local_pndr_authorization().is_some_and(|permit| {
+                    cec_core::pndr_wallet_gui_s25_binding::verify_manifest(permit.manifest()).is_ok()
+                })
+        });
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        let recovered_s25_payment = false;
+        if recovered_s25_payment || contact_startup
             .as_ref()
             .is_some_and(|startup| startup.require_reviewed_change)
         {
@@ -3935,23 +4005,18 @@ impl OwnerRuntimeHandle {
             .requests
             .map(|request| request.checked(context.network))
             .transpose()?;
-        let installed_chain = protected.is_some()
+        let installed_chain = recovered_s25_payment || (protected.is_some()
             && authority.is_some()
             && genesis
                 .ledger()
                 .descriptor()
                 .local_pndr_authorization()
                 .is_some_and(|permit| {
-                    use cec_core::pndr_dpos_s06_binding::{
-                        GUI_S18_AUTHORIZATION_SCHEMA, GUI_S18_R1_BINDING_SCHEMA, GUI_S18_R1_ROOT,
-                        financial_owner_root,
-                    };
-                    permit.manifest()["schema_version"] == GUI_S18_AUTHORIZATION_SCHEMA
-                        && permit.manifest()["pndr_binding"]["schema_version"]
-                            == GUI_S18_R1_BINDING_SCHEMA
-                        && config.owner_root
-                            == financial_owner_root(Path::new(GUI_S18_R1_ROOT), "q")
-                });
+                    use cec_core::pndr_dpos_s06_binding::{financial_owner_root, installed_payment_root};
+                    installed_payment_root(permit.manifest()).is_some_and(|root| {
+                        config.owner_root == financial_owner_root(root, "q")
+                    })
+                }));
         let mut backend = PndrOwnerBackend::new_protected(
             wallet,
             view,

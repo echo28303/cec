@@ -1299,6 +1299,7 @@ fn is_recovered_master(restored: &Path) -> bool {
         || restored == Path::new(cec_core::pndr_wallet_s10_binding::RESTORED_OWNER_ROOT)
         || restored == Path::new(cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT)
         || restored == Path::new(cec_core::pndr_wallet_gui_s11_binding::RESTORED_OWNER_ROOT)
+        || cec_core::pndr_wallet_gui_s25_binding::is_restored_owner_root(restored)
         || restored == Path::new(cec_core::pndr_wallet_w06_s06_binding::RESTORED_OWNER_ROOT)
         || cec_core::pndr_wallet_w06_s06_r2_binding::for_destination(restored).is_some()
 }
@@ -2841,13 +2842,13 @@ impl PndrOwnerServices {
             .descriptor()
             .local_pndr_authorization()
             .is_some_and(|permit| {
-                permit.manifest()["schema_version"]
-                    == cec_core::pndr_dpos_s06_binding::GUI_S18_AUTHORIZATION_SCHEMA
+                cec_core::pndr_dpos_s06_binding::installed_payment_root(permit.manifest()).is_some()
             })
             && matches!(
                 self.config.endpoint_root.file_name().and_then(|part| part.to_str()),
                 Some("p" | "q")
             )
+            && !cec_core::pndr_wallet_gui_s25_binding::is_restored_owner_root(&self.config.owner_root)
         {
             use cec_abci::pndr_publication::Error;
             if self.protected.is_none()
@@ -2858,7 +2859,7 @@ impl PndrOwnerServices {
                 return Err(Error::Guarded);
             }
             let original = self.original().map_err(|_| Error::Guarded)?;
-            return UnixTransport::new_gui_s18_for_capacity_with_archive_codec(
+            return UnixTransport::new_gui_installed_for_capacity_with_archive_codec(
                 &endpoint,
                 capacity,
                 self.config.archive_codec,
@@ -3010,6 +3011,7 @@ impl PndrOwnerServices {
                                     | cec_core::pndr_wallet_s10_binding::SCHEMA
                                     | cec_core::pndr_wallet_s05b_binding::SCHEMA
                                     | cec_core::pndr_wallet_gui_s11_binding::SCHEMA
+                                    | cec_core::pndr_wallet_gui_s25_binding::SCHEMA
                                     | cec_core::pndr_wallet_s07r1_binding::SCHEMA
                                     | cec_core::pndr_wallet_w06_s10_binding::SCHEMA
                                     | cec_core::pndr_wallet_w06_s06_binding::SCHEMA
@@ -4015,6 +4017,7 @@ impl PndrOwnerServices {
             cec_core::pndr_dpos_s06_binding::GUI_S07_R2_ROOT,
             cec_core::pndr_dpos_s06_binding::GUI_S07_R3_ROOT,
             cec_core::pndr_dpos_s06_binding::GUI_S18_R1_ROOT,
+            cec_core::pndr_wallet_gui_s25_binding::RUN_ROOT,
         ].contains(&run_root)
             && self.config.required_until > authority.max_funded_until
         {
@@ -4116,11 +4119,8 @@ impl PndrOwnerServices {
     ) -> Result<Self> {
         let receiver_evidence = if let Some(custody) = &custody {
             if crate::receiver_endpoint::selected(custody.records.root()) {
-                if crate::receiver_endpoint::gui_s11_destination(custody.records.root())
-                    && (config.endpoint_root.as_os_str()
-                        != Path::new(cec_core::pndr_wallet_gui_s11_binding::RUN_ROOT)
-                            .join("p")
-                            .as_os_str()
+                if let Some(endpoint) = crate::receiver_endpoint::installed_recovery_endpoint(custody.records.root())
+                    && (config.endpoint_root.as_os_str() != endpoint.as_os_str()
                         || config.original != custody.records.root().join("owner/original"))
                 {
                     return Err(WalletError::RecoveryGuarded);
@@ -7271,6 +7271,7 @@ impl PndrOwnerServices {
             cec_core::pndr_dpos_s06_binding::GUI_S07_R2_BINDING_SCHEMA,
             cec_core::pndr_dpos_s06_binding::GUI_S07_R3_BINDING_SCHEMA,
             cec_core::pndr_dpos_s06_binding::GUI_S18_R1_BINDING_SCHEMA,
+            cec_core::pndr_wallet_gui_s25_binding::SCHEMA,
         ].contains(&schema)
             && self.config.endpoint_root == root.join("r")
             && self.config.owner_root == root.join("custody/r/account");
@@ -7292,7 +7293,8 @@ impl PndrOwnerServices {
         };
         self.is_w16_w20_s07_history()
             && ([GUI_S03_R1_ROOT, GUI_S04_R1_ROOT, GUI_S05_R1_ROOT, GUI_S05_R2_ROOT, GUI_S05_R3_ROOT,
-                GUI_S07_R1_ROOT, GUI_S07_R2_ROOT, GUI_S07_R3_ROOT, GUI_S18_R1_ROOT]
+                GUI_S07_R1_ROOT, GUI_S07_R2_ROOT, GUI_S07_R3_ROOT, GUI_S18_R1_ROOT,
+                cec_core::pndr_wallet_gui_s25_binding::RUN_ROOT]
                 .into_iter()
                 .any(|root| self.config.endpoint_root.parent() == Some(Path::new(root)))
                 || [GUI_S02_R2_ROOT, GUI_S02_R3_ROOT].into_iter().any(|root| {
@@ -7340,7 +7342,21 @@ impl PndrOwnerServices {
         chain: &crate::pndr_owner_backend::ChainDispatch,
         deadline: Instant,
     ) -> Result<()> {
-        if !self.is_w16_w20_s07_history() {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let recovered = if self.gui_s25_recovered_history() {
+            chain.check()?;
+            let observed = self.download_protected_restored_history(
+                &self.config.owner_root, view.height(), deadline,
+            )?;
+            nam_history_tip_covers(observed, chain.height())?;
+            chain.check()?;
+            true
+        } else {
+            false
+        };
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        let recovered = false;
+        if !recovered && !self.is_w16_w20_s07_history() {
             return Err(WalletError::RecoveryGuarded);
         }
         let catch_up = view.height() < chain.height();
@@ -7377,6 +7393,22 @@ impl PndrOwnerServices {
         }
         chain.check_installed_sync_base(view)?;
         self.reconcile_history_inclusions(wallet, view, deadline, None, Some(chain))
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn gui_s25_recovered_history(&self) -> bool {
+        use cec_core::pndr_wallet_gui_s25_binding as s25;
+        let descriptor = self.genesis.ledger().descriptor();
+        self.protected.is_some()
+            && self.receiver_evidence.is_some()
+            && s25::is_restored_owner_root(&self.config.owner_root)
+            && self.config.endpoint_root.as_os_str() == Path::new(s25::RUN_ROOT).join("q").as_os_str()
+            && self.config.history_blocks == self.config.owner_root.join("history-cache")
+            && descriptor.dpos_s06_local()
+            && descriptor.network_admission_allowed()
+            && descriptor.local_pndr_authorization().is_some_and(|permit| {
+                s25::verify_manifest(permit.manifest()).is_ok()
+            })
     }
 
     fn available_w16_w20_s06_history(&self, mut height: u64) -> u64 {
@@ -8707,17 +8739,16 @@ impl PndrOwnerServices {
     #[cfg(feature = "pndr-local-network-candidate")]
     fn gui_s18_receiver_scope(&self) -> bool {
         use cec_core::pndr_dpos_s06_binding as s06;
-        let root = Path::new(s06::GUI_S18_R1_ROOT);
+        let descriptor = self.genesis.ledger().descriptor();
+        let Some(root) = descriptor.local_pndr_authorization()
+            .and_then(|permit| s06::installed_payment_root(permit.manifest()))
+        else {
+            return false;
+        };
         let endpoint = root.join("q");
         let owner = s06::financial_owner_root(root, "q");
-        let descriptor = self.genesis.ledger().descriptor();
         descriptor.dpos_s06_local()
             && descriptor.network_admission_allowed()
-            && descriptor.local_pndr_authorization().is_some_and(|permit| {
-                permit.manifest()["schema_version"] == s06::GUI_S18_AUTHORIZATION_SCHEMA
-                    && permit.manifest()["pndr_binding"]["schema_version"]
-                        == s06::GUI_S18_R1_BINDING_SCHEMA
-            })
             && self.config.owner_root == owner
             && self.config.original == owner.join("original")
             && self.config.endpoint_root == endpoint
@@ -8967,7 +8998,10 @@ impl PndrOwnerServices {
         )?;
         // These coordinators upload and check the selected receiving
         // recovery key in both catalogs before publishing provider readiness.
-        let require_enrolled_key = transport.is_some()
+        let s25_receiver = receiver_evidence.is_some()
+            && self.config.endpoint_root.as_os_str()
+                == Path::new(cec_core::pndr_wallet_gui_s25_binding::RUN_ROOT).join("q").as_os_str();
+        let require_enrolled_key = s25_receiver || transport.is_some()
             && [
                 cec_core::pndr_dpos_s06_binding::GUI_S02_R3_ROOT,
                 cec_core::pndr_dpos_s06_binding::GUI_S03_R1_ROOT,
@@ -8979,6 +9013,7 @@ impl PndrOwnerServices {
                 cec_core::pndr_dpos_s06_binding::GUI_S07_R2_ROOT,
                 cec_core::pndr_dpos_s06_binding::GUI_S07_R3_ROOT,
                 cec_core::pndr_dpos_s06_binding::GUI_S18_R1_ROOT,
+                cec_core::pndr_wallet_gui_s25_binding::RUN_ROOT,
             ]
             .into_iter()
             .any(|root| self.config.endpoint_root.parent() == Some(Path::new(root)));
@@ -11351,6 +11386,7 @@ pub(crate) fn recovery_same_pair_restore_layout(
         crate::pndr_owner_restore::RecoveryProfile::SwapsS18,
         crate::pndr_owner_restore::RecoveryProfile::SwapsS18R3,
         crate::pndr_owner_restore::RecoveryProfile::WalletGuiS11,
+        crate::pndr_owner_restore::RecoveryProfile::WalletGuiS25,
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S09Primary,
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S09Replacement,
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S09Final,
@@ -12715,6 +12751,32 @@ mod selected_service_custody_tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn gui_s25_services_keep_the_exact_q_original_and_recovered_writer() {
+        use cec_core::pndr_wallet_gui_s25_binding as s25;
+
+        let restored = Path::new(s25::RESTORED_OWNER_ROOT);
+        let inputs = restored.join("owner");
+        let original = inputs.join("original");
+        let writer = restored.join("writer-context");
+        let endpoint = Path::new(s25::COORDINATOR).parent().unwrap();
+        for owner in [restored, &inputs] {
+            assert_eq!(
+                recovery_same_pair_restore_layout(&original, endpoint, &writer, owner).as_deref(),
+                Some(restored),
+            );
+        }
+        let run = Path::new(s25::RUN_ROOT);
+        for (original, endpoint, writer) in [
+            (original.clone(), run.join("p"), writer.clone()),
+            (original.clone(), run.join("q/."), writer.clone()),
+            (original.clone(), endpoint.to_path_buf(), endpoint.join("writer-context")),
+            (Path::new(s25::OWNER_ROOT).join("original"), endpoint.to_path_buf(), writer),
+        ] {
+            assert!(recovery_same_pair_restore_layout(&original, &endpoint, &writer, restored).is_none());
+        }
     }
 
     #[test]

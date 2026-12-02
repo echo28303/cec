@@ -1224,6 +1224,21 @@ impl NativeSetup {
         wallet.check_backup_stopped()
     }
 
+    /// Subscribe the Catalog opening to the exact installed wallet before
+    /// prompting. Catalog takes its own exclusive Vault lease only on opening.
+    #[cfg(all(feature = "pndr-local-network-candidate", target_os = "linux"))]
+    pub fn begin_created_backup_catalog(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+        request: &setup::CreateWallet,
+    ) -> Result<crate::native_catalog::CatalogOpening> {
+        self.check_created_backup(wallet, session, request)?;
+        let mut opening = crate::native_catalog::NativeCatalog::begin_opening();
+        opening.bind_installed_source(wallet, session)?;
+        Ok(opening)
+    }
+
     #[cfg(feature = "pndr-local-network-candidate")]
     pub(crate) fn check_installed_managed_start(
         &self,

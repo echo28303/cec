@@ -97,6 +97,12 @@ where
 impl Selection {
     fn managed_selection(&self, is_managed: bool, run: &Path) -> Result<Option<ManagedSelection>> {
         let schema = self.schema.as_str();
+        if cec_core::pndr_wallet_gui_s25_binding::is_fixture_root(run)
+            && (schema != MANAGED_INITIAL_RECEIVER_SCHEMA
+                || self.initial_action_seconds != Some(S20_INITIAL_ACTION_SECONDS))
+        {
+            return Err(WalletError::Artifact);
+        }
         let term_seconds = match (is_managed, schema, self.initial_action_seconds) {
             (false, SCHEMA, None) if self.funded_until.is_none() => return Ok(None),
             (true, MANAGED_SCHEMA, None) => None,
@@ -309,7 +315,9 @@ pub(crate) fn verify_managed_funding_recipient(
     contact_root: Id,
     required_until: u64,
 ) -> Result<()> {
-    if run != Path::new(managed::GUI_S18_R1_ROOT) {
+    if run.as_os_str() != Path::new(managed::GUI_S18_R1_ROOT).as_os_str()
+        && !cec_core::pndr_wallet_gui_s25_binding::is_fixture_root(run)
+    {
         return Err(WalletError::RecoveryGuarded);
     }
     let setup_admission = setup::read(&run.join("w/q/setup-admission"), 160)?;
@@ -405,18 +413,29 @@ fn private_tmpfs(path: &Path) -> Result<()> {
 }
 
 impl InstalledSetup {
+    /// The authenticated installer selects the closed installed recovery
+    /// purpose. Catalog enrollment and source capture still need their own
+    /// protected-wallet authentication and deliberate approvals.
+    pub fn supports_financial_recovery(&self) -> bool {
+        use cec_core::pndr_wallet_gui_s25_binding as s25;
+        s25::is_fixture_root(&self.run)
+            && self.genesis.ledger().descriptor().local_pndr_authorization()
+                .is_some_and(|permit| s25::verify_manifest(permit.manifest()).is_ok())
+    }
+
     /// `expected_sha256` comes from the trusted native installer or launcher.
     /// Select exactly the bounded local worker route and its pinned public history.
     pub fn load(path: &Path, expected_sha256: Id) -> Result<Self> {
         let route = route::ROUTES[0];
-        let managed_root = Path::new(managed::GUI_S18_R1_ROOT);
-        let managed_path = managed_root.join("public-retained/installation.json");
-        let is_managed = path.as_os_str() == managed_path.as_os_str();
-        let run = PathBuf::from(if is_managed {
-            managed_root
-        } else {
-            Path::new(route.root)
-        });
+        let managed_root = [
+            managed::GUI_S18_R1_ROOT,
+            cec_core::pndr_wallet_gui_s25_binding::RUN_ROOT,
+        ]
+        .into_iter()
+        .map(Path::new)
+        .find(|root| path.as_os_str() == root.join("public-retained/installation.json").as_os_str());
+        let is_managed = managed_root.is_some();
+        let run = PathBuf::from(managed_root.unwrap_or_else(|| Path::new(route.root)));
         let installation = run.join("desktop");
         let public = run.join("public-retained");
         if path.as_os_str() != public.join("installation.json").as_os_str() {
@@ -451,7 +470,11 @@ impl InstalledSetup {
             cec_core::cj::parse(&authorization, MAX_PUBLIC).map_err(|_| WalletError::Artifact)?;
         let (schema, binding, index, role, owner_root) = if is_managed {
             (
-                managed::GUI_S18_AUTHORIZATION_SCHEMA,
+                if cec_core::pndr_wallet_gui_s25_binding::is_fixture_root(&run) {
+                    cec_core::pndr_wallet_gui_s25_binding::AUTHORIZATION_SCHEMA
+                } else {
+                    managed::GUI_S18_AUTHORIZATION_SCHEMA
+                },
                 managed::verify(&permit["pndr_binding"]),
                 1,
                 "q",
@@ -469,8 +492,7 @@ impl InstalledSetup {
         let binding = binding.map_err(|_| WalletError::Network)?;
         let installed_owner = binding.owners.get(index).ok_or(WalletError::Network)?;
         if permit["schema_version"] != schema
-            || (is_managed
-                && permit["pndr_binding"]["schema_version"] != managed::GUI_S18_R1_BINDING_SCHEMA)
+            || (is_managed && managed::installed_payment_root(&permit) != Some(run.as_path()))
             || installed_owner.owner_root != owner_root
             || installed_owner.endpoint_root != run.join(role)
             || installed_owner.owner_key != signer.to_bytes()
@@ -493,6 +515,14 @@ impl InstalledSetup {
             .map_err(|_| WalletError::Artifact)?;
         let history_helper = id(&selected.history_helper.sha256_hex)?;
         let helper = selected.history_helper.path;
+        if cec_core::pndr_wallet_gui_s25_binding::is_fixture_root(&run) {
+            let checked = cec_core::pndr_wallet_gui_s25_binding::verify_manifest(&permit)
+                .map_err(|_| WalletError::Network)?;
+            let expected = &checked.workers["history_helper"];
+            if helper != expected.path || history_helper != expected.sha256 {
+                return Err(WalletError::Artifact);
+            }
+        }
         let profile =
             NamProfileFiles::load(&public.join("profile")).map_err(|_| WalletError::Artifact)?;
         let engine = public.join("engine-genesis.json");
@@ -813,6 +843,54 @@ impl InstalledSetup {
         wallet.fixture_guarded_gui_s18_outbox(session, &admission.genesis, original, request_sha256)
     }
 
+    /// Read the reduced adjunct already approved by the installed issuer.
+    /// It carries no original writer or provider configuration.
+    pub(crate) fn fixture_guarded_s25_receiver_evidence(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        use cec_core::pndr_s28_grant::ReceiverEndpointExpectations;
+
+        if !self.supports_financial_recovery() || !wallet.runtime_is_finished() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let selected = self.selected(wallet, session)?;
+        let admission = self.owner_admission(selected)?;
+        let checked = self
+            .attach_receiver_discovery(
+                selected,
+                admission.runtime_sha256.ok_or(WalletError::RecoveryGuarded)?,
+                ReceiverDiscoverySource::Initial {
+                    admission_sha256: admission.admission_sha256,
+                },
+                None,
+            )?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let admission_files = self.run.join("admission");
+        let endpoint = self.run.join("q");
+        let bytes = setup::read(
+            &admission_files.join(INITIAL_RECEIVER_EVIDENCE_FILE),
+            crate::receiver_endpoint::MAX,
+        )?;
+        let evidence = crate::receiver_endpoint::Evidence {
+            bytes: bytes.into(),
+            expected: ReceiverEndpointExpectations {
+                original: selected.original()?.0,
+                original_kit_digest: digest(&setup::read(&endpoint.join("original-recovery-kit"), 16384)?),
+                enrollment_digest: digest(&setup::read(&endpoint.join("enrollment"), 16384)?),
+                evidence_digest: checked.evidence_sha256,
+            },
+        };
+        evidence.verify()?;
+        let encoded = evidence.encode();
+        if encoded.len() > crate::receiver_endpoint::MAX {
+            return Err(WalletError::Limit);
+        }
+        checked.check_current(&admission_files)?;
+        Ok(encoded)
+    }
+
     fn owner_admission(&self, selected: &SelectedOwner) -> Result<OwnerAdmission> {
         let evidence =
             self.authenticate_admission(selected.public_owner()?, digest(&selected.original()?.0))?;
@@ -982,6 +1060,14 @@ impl InstalledSetup {
             .path
             .to_str()
             .ok_or(WalletError::Artifact)?;
+        if self.supports_financial_recovery() {
+            let reader = &self.binding.workers["current_discovery"];
+            if selected_discovery.worker.path != reader.path
+                || id(&selected_discovery.worker.sha256_hex)? != reader.sha256
+            {
+                return Err(WalletError::Artifact);
+            }
+        }
         let original = selected.original()?;
         let mut message = tag.to_vec();
         message.extend(self.selection);
@@ -2051,6 +2137,29 @@ fn initial_managed_term_requires_exact_scoped_deadline() {
             "{field}"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn installed_recovery_keeps_the_exact_initial_managed_term() {
+    use cec_core::pndr_wallet_gui_s25_binding as s25;
+    use serde_json::json;
+
+    let select = |value: Value| {
+        serde_json::from_value::<Selection>(value)
+            .map_err(|_| WalletError::Artifact)?
+            .managed_selection(true, Path::new(s25::RUN_ROOT))
+    };
+    let historical = initial_managed_term_selection();
+    assert!(matches!(select(historical.clone()), Err(WalletError::Artifact)));
+    let mut scoped = historical;
+    scoped["initial_action_seconds"] = json!(1800);
+    scoped["funded_until"] = json!(11_800);
+    let selected = select(scoped.clone()).unwrap().unwrap();
+    assert_eq!(selected.funded_until, 11_800);
+    assert!(selected.require_initial_receiver_discovery);
+    scoped["funded_until"] = json!(11_801);
+    assert!(matches!(select(scoped), Err(WalletError::Artifact)));
 }
 
 #[cfg(test)]
