@@ -4471,8 +4471,8 @@ impl PndrOwnerServices {
         use cec_core::{pndr_dpos_s06_binding as route, pndr_wallet_gui_s25_binding as s25};
         use cec_crypto::{pndr_contacts::ContactPublicKey, pndr_nd1::{Context, Purpose}};
         use crate::pndr_owner_runtime::s22_funding::{
-            BODY_FILE, SIGNATURE_FILE, CheckedInitialFunding, validate_selection_qualification,
-            validate_s25_selection_qualification,
+            BODY_FILE, CheckedInitialFunding, INITIAL_ACTION_SECONDS, SIGNATURE_FILE,
+            validate_s25_selection_qualification, validate_selection_qualification,
         };
         let descriptor = self.genesis.ledger().descriptor();
         let permit = descriptor.local_pndr_authorization()
@@ -4505,9 +4505,11 @@ impl PndrOwnerServices {
         let selection = read(&run.join("selection.json"), 1024 * 1024)?;
         let selected: serde_json::Value = serde_json::from_slice(&selection)
             .map_err(|_| WalletError::Artifact)?;
-        if is_s25 {
-            validate_s25_selection_qualification(&selected["qualification"])?;
+        let initial_action_seconds = if is_s25 {
+            let profile = s25::initial_action_profile(permit).map_err(|_| WalletError::Network)?;
+            let qualified = validate_s25_selection_qualification(&selected["qualification"])?;
             if !descriptor.network_admission_allowed()
+                || qualified != profile
                 || selected["fixture"].as_str() != Some(s25::RUN_ROOT)
                 || config.owner_root.as_os_str() != expected_p.as_os_str()
                 || pin.path.as_os_str() != run.join(BODY_FILE).as_os_str()
@@ -4517,9 +4519,11 @@ impl PndrOwnerServices {
             {
                 return Err(WalletError::RecoveryGuarded);
             }
+            profile.seconds()
         } else {
             validate_selection_qualification(&selected["qualification"])?;
-        }
+            INITIAL_ACTION_SECONDS
+        };
         let installation = read(&run.join("public-retained/installation.json"), 65536)?;
         let installed: serde_json::Value = serde_json::from_slice(&installation)
             .map_err(|_| WalletError::Artifact)?;
@@ -4538,6 +4542,7 @@ impl PndrOwnerServices {
             &self.original()?.0,
             context,
             config.services.required_until,
+            initial_action_seconds,
         )?;
         let terms = checked.terms();
         if installed["schema"] != "cec-isolated-linux-managed-installation-v2"
@@ -4550,6 +4555,7 @@ impl PndrOwnerServices {
         if is_s25 {
             let bootstrap = cec_core::cj::encode(permit).map_err(|_| WalletError::Artifact)?;
             if installed["bootstrap_permit_sha256"] != hex::encode(digest(&bootstrap))
+                || installed["initial_action_seconds"].as_u64() != Some(initial_action_seconds)
                 || binding.owners.iter().any(|owner| owner.owner_key == terms.q_destination)
             {
                 return Err(WalletError::RecoveryGuarded);

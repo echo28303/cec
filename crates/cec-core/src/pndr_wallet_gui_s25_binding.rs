@@ -16,9 +16,42 @@ pub const AUTHORIZATION_SCHEMA: &str =
     "cec-wallet-gui-s25-installed-recovery-local-network-authorization-v1";
 pub const SCHEMA: &str = "cec-wallet-gui-s25-installed-recovery-binding-v1";
 pub const HISTORY_SCHEMA: &str = "cec-wallet-gui-s25-installed-recovery-history-source-v1";
+pub const EVALUATION_PROFILE_2400: &str = "wallet-gui-s25-installed-recovery-2400s-v1";
 
 const RECEIVER_ARCHIVE_ABI: &str = "pndr-s17-archive-request-file-v1";
 const HISTORY_HELPER_ABI: &str = "cec-native-history-observer-stdio-v1";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InitialActionProfile {
+    Compatible,
+    RecoveryEvaluation2400,
+}
+
+impl InitialActionProfile {
+    pub fn from_marker(marker: Option<&Value>) -> Result<Self> {
+        match marker {
+            None => Ok(Self::Compatible),
+            Some(Value::String(marker)) if marker == EVALUATION_PROFILE_2400 => {
+                Ok(Self::RecoveryEvaluation2400)
+            }
+            Some(_) => Err(Error::InvalidAuthorization),
+        }
+    }
+
+    pub fn seconds(self) -> u64 {
+        match self {
+            Self::Compatible => 1800,
+            Self::RecoveryEvaluation2400 => 2400,
+        }
+    }
+
+    pub fn evaluation_marker(self) -> Option<&'static str> {
+        match self {
+            Self::Compatible => None,
+            Self::RecoveryEvaluation2400 => Some(EVALUATION_PROFILE_2400),
+        }
+    }
+}
 
 pub fn is_fixture_root(path: &Path) -> bool {
     path.as_os_str() == Path::new(RUN_ROOT).as_os_str()
@@ -38,6 +71,7 @@ pub fn verify(value: &Value) -> Result<pndr_p6_binding::Binding> {
     {
         return Err(Error::InvalidAuthorization);
     }
+    InitialActionProfile::from_marker(fields.remove("evaluation_profile").as_ref())?;
     let pins = fields
         .remove("recovery_workers")
         .ok_or(Error::InvalidAuthorization)?;
@@ -77,6 +111,12 @@ pub fn verify_manifest(manifest: &Value) -> Result<pndr_p6_binding::Binding> {
         return Err(Error::InvalidAuthorization);
     }
     verify(&manifest["pndr_binding"])
+}
+
+/// Select the exact initial action profile from an authenticated native permit.
+pub fn initial_action_profile(manifest: &Value) -> Result<InitialActionProfile> {
+    verify_manifest(manifest)?;
+    InitialActionProfile::from_marker(manifest["pndr_binding"].get("evaluation_profile"))
 }
 
 #[cfg(test)]
@@ -123,6 +163,23 @@ mod tests {
             }
         });
         let binding = verify_manifest(&permit).unwrap();
+        assert_eq!(initial_action_profile(&permit).unwrap().seconds(), 1800);
+        assert_eq!(
+            initial_action_profile(&permit).unwrap().evaluation_marker(),
+            None,
+        );
+        let mut evaluation = permit.clone();
+        evaluation["pndr_binding"]["evaluation_profile"] = json!(EVALUATION_PROFILE_2400);
+        let profile = initial_action_profile(&evaluation).unwrap();
+        assert_eq!(profile, InitialActionProfile::RecoveryEvaluation2400);
+        assert_eq!(profile.seconds(), 2400);
+        assert_eq!(profile.evaluation_marker(), Some(EVALUATION_PROFILE_2400));
+        assert!(pndr_dpos_s06_binding::verify(&evaluation["pndr_binding"]).is_ok());
+        for marker in [Value::Null, json!(2400), json!("2400"), json!("other-profile")] {
+            let mut invalid = evaluation.clone();
+            invalid["pndr_binding"]["evaluation_profile"] = marker;
+            assert!(initial_action_profile(&invalid).is_err());
+        }
         assert_eq!(binding.owners[1].owner_root, Path::new(OWNER_ROOT));
         assert_eq!(
             binding.owners[1].endpoint_root.join("c.sock"),
@@ -171,9 +228,11 @@ mod tests {
                 json!(RECEIVER_ARCHIVE_ABI),
             ),
         ] {
-            let mut crossed = permit.clone();
-            *crossed.pointer_mut(pointer).unwrap() = value;
-            assert!(verify_manifest(&crossed).is_err(), "{pointer}");
+            for original in [&permit, &evaluation] {
+                let mut crossed = (*original).clone();
+                *crossed.pointer_mut(pointer).unwrap() = value.clone();
+                assert!(verify_manifest(&crossed).is_err(), "{pointer}");
+            }
         }
         assert!(!is_restored_owner_root(Path::new(&format!(
             "{RESTORED_OWNER_ROOT}/."

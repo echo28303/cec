@@ -179,6 +179,17 @@ pub(super) fn run_s25(
         panic!("expected a selected S25 peer phase");
     };
     assert_eq!(flag, "--phase");
+    let permit = env
+        .genesis
+        .ledger()
+        .descriptor()
+        .local_pndr_authorization()
+        .expect("authenticated S25 permit")
+        .manifest();
+    assert!(permit == authorization);
+    let profile = cec_core::pndr_wallet_gui_s25_binding::initial_action_profile(permit)
+        .expect("authenticated S25 action profile");
+    assert!(Some(&profile) == GUI_S25_INITIAL_ACTION_PROFILE.get());
     match (name.as_str(), arguments) {
         ("gui-s25-stage", []) => {
             for role in [Role::Payer, Role::Onward] {
@@ -234,7 +245,6 @@ fn preflight_s25_recovery(env: &SetupEnvironment<'_>, authorization: &Value) {
     };
     use cec_wallet::pndr_owner_runtime::{
         ArchiveCodecSettings, OpenMode, OwnerRuntimeConfig, PinnedFile, ReleaseSettings, SCHEMA,
-        s22_funding::INITIAL_ACTION_SECONDS,
     };
     use ed25519_dalek::{Signature, VerifyingKey};
     use zeroize::Zeroizing;
@@ -292,7 +302,8 @@ fn preflight_s25_recovery(env: &SetupEnvironment<'_>, authorization: &Value) {
     assert!(cec_core::cj::parse(&bootstrap, MAX_ADMISSION).unwrap() == *authorization);
     let issuer = binding.owners[1].owner_key;
     let origin = u64::from_be_bytes(read("funding-origin", 8).as_slice().try_into().unwrap());
-    let valid_until = origin.checked_add(INITIAL_ACTION_SECONDS).unwrap();
+    let initial_action_seconds = GUI_S25_INITIAL_ACTION_PROFILE.get().unwrap().seconds();
+    let valid_until = origin.checked_add(initial_action_seconds).unwrap();
     assert!(
         digest(&installation) == installation_id
             && installed_selection["schema"] == "cec-isolated-linux-managed-installation-v2"
@@ -301,7 +312,7 @@ fn preflight_s25_recovery(env: &SetupEnvironment<'_>, authorization: &Value) {
             && installed_selection["clock_seconds"].as_u64() == Some(origin)
             && installed_selection["funded_until"].as_u64() == Some(valid_until)
             && installed_selection["initial_action_seconds"].as_u64()
-                == Some(INITIAL_ACTION_SECONDS)
+                == Some(initial_action_seconds)
     );
     let signer = VerifyingKey::from_bytes(&issuer).unwrap();
     let history = read("admission/history-trust", MAX_ADMISSION);
@@ -781,7 +792,10 @@ fn original_action_interval() -> (u64, u64) {
     let raw = fs::read(root().join("funding-origin")).unwrap();
     let origin = u64::from_be_bytes(raw.try_into().unwrap());
     let seconds = if fixture() == Fixture::GuiS25 {
-        1_800
+        GUI_S25_INITIAL_ACTION_PROFILE
+            .get()
+            .expect("selected S25 action profile")
+            .seconds()
     } else {
         *GUI_S18_INITIAL_ACTION_SECONDS.get().expect("selected initial peer action term")
     };

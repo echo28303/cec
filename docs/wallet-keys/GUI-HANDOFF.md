@@ -1757,6 +1757,13 @@ five-block epochs. The installed wallet takes its original payment deadline
 from the authenticated installer selection. Recovery checks the exact
 original kit and its retained service scope.
 
+The compatible profile carries a 1,800-second original action term. The
+separate 2,400-second evaluation profile uses a fresh genesis and a closed
+marker in the signed S25 binding. The existing managed installation,
+funding, and provider contracts require the exact matching term and fresh
+evidence before the first payment. Existing signed original terms and
+the independent trust interval stay unchanged.
+
 Recovered Start has its own opening deadline. The admitted actor uses the
 unchanged original kit term for ongoing work and local submission, bounded
 by both verified provider grants and the current clock. Each history or

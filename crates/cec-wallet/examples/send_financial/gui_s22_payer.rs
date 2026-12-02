@@ -6,7 +6,7 @@ use cec_wallet::{
     pndr_api::Command as ContactCommand,
     pndr_owner_runtime::s22_funding::{
         BODY_FILE, InitialFunding, PAYER_ACTION_SECONDS, PayerOriginal, SCHEMA,
-        validate_selection_qualification,
+        validate_s25_selection_qualification, validate_selection_qualification,
     },
     runtime_client::OriginalCommandRoute,
 };
@@ -45,10 +45,9 @@ fn selected_until() -> (u64, u64, u64) {
     let mode = &selection["qualification"];
     let (origin, q_until) = original_action_interval();
     if fixture() == Fixture::GuiS25 {
-        assert_eq!(mode["schema"], S25_SELECTION);
-        assert_eq!(mode["initial_action_seconds"], 1800);
-        assert_eq!(mode["payer_action_seconds"], PAYER_ACTION_SECONDS);
-        assert_eq!(q_until - origin, 1800);
+        let profile = validate_s25_selection_qualification(mode).unwrap();
+        assert!(Some(&profile) == GUI_S25_INITIAL_ACTION_PROFILE.get());
+        assert_eq!(q_until - origin, profile.seconds());
     } else {
         validate_selection_qualification(mode).unwrap();
     }

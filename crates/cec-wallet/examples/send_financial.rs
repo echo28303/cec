@@ -26,6 +26,7 @@ use cec_abci::{
     genesis::{ApplicationGenesis, EngineAppState},
     observer::VerifiedReplay,
 };
+use cec_core::pndr_wallet_gui_s25_binding::InitialActionProfile;
 use cec_crypto::NativeCrypto;
 use cec_ledger::{InitializationTrust, Ledger};
 use cec_nam::{
@@ -46,6 +47,7 @@ use cec_wallet::{
     pndr_owner_setup::{CreateWallet, SetupEnvironment},
     pndr_owner_runtime::s22_funding::{
         S22_SELECTION_SCHEMA as S22_SELECTION, S23_SELECTION_SCHEMA as S23_SELECTION,
+        validate_s25_selection_qualification,
     },
     pndr_recovery_kit::{ArchiveWorkerPin, TransportMode},
     protected_setup::{Credential, Protection},
@@ -72,6 +74,7 @@ const SLOT: [u8; 16] = [0x33; 16];
 const PASSWORD: &[u8] = b"S03 disposable local monetary test custody";
 static GUI_PAYMENT_PASSWORD: OnceLock<Vec<u8>> = OnceLock::new();
 static GUI_S18_INITIAL_ACTION_SECONDS: OnceLock<u64> = OnceLock::new();
+static GUI_S25_INITIAL_ACTION_PROFILE: OnceLock<InitialActionProfile> = OnceLock::new();
 const S20_SHORT_INITIAL_ACTION_SECONDS: u64 = 1_800;
 const S21_SELECTION: &str = "cec-wallet-gui-s21-open-expiry-selection-v1";
 const S25_SELECTION: &str = "cec-wallet-gui-s25-installed-recovery-selection-v1";
@@ -626,8 +629,9 @@ fn main() {
         let qualification = &selected["qualification"];
         let short_action = qualification.get("initial_action_seconds");
         if kind == Fixture::GuiS25 {
-            assert_eq!(short_action.and_then(Value::as_u64), Some(1_800));
-            assert_eq!(qualification["payer_action_seconds"], 3_600);
+            let profile = validate_s25_selection_qualification(qualification)
+                .expect("sealed S25 action profile");
+            assert!(GUI_S25_INITIAL_ACTION_PROFILE.set(profile).is_ok());
         } else if let Some(seconds) = short_action {
             assert_eq!(kind, Fixture::GuiS18);
             assert_eq!(seconds.as_u64(), Some(S20_SHORT_INITIAL_ACTION_SECONDS));

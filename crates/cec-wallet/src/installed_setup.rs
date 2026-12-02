@@ -25,7 +25,10 @@ use cec_abci::{
     genesis::ApplicationGenesis,
     observer::VerifiedReplay,
 };
-use cec_core::{Id, pndr_dpos_s06_binding as managed, pndr_wallet_w06_s10_binding as route};
+use cec_core::{
+    Id, pndr_dpos_s06_binding as managed, pndr_wallet_gui_s25_binding as s25,
+    pndr_wallet_w06_s10_binding as route,
+};
 use cec_wallet_catalog::BackendReference;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::Deserialize;
@@ -95,22 +98,35 @@ where
 }
 
 impl Selection {
-    fn managed_selection(&self, is_managed: bool, run: &Path) -> Result<Option<ManagedSelection>> {
+    fn managed_selection(
+        &self,
+        is_managed: bool,
+        run: &Path,
+        s25_profile: Option<s25::InitialActionProfile>,
+    ) -> Result<Option<ManagedSelection>> {
         let schema = self.schema.as_str();
-        if cec_core::pndr_wallet_gui_s25_binding::is_fixture_root(run)
-            && (schema != MANAGED_INITIAL_RECEIVER_SCHEMA
-                || self.initial_action_seconds != Some(S20_INITIAL_ACTION_SECONDS))
-        {
-            return Err(WalletError::Artifact);
-        }
-        let term_seconds = match (is_managed, schema, self.initial_action_seconds) {
-            (false, SCHEMA, None) if self.funded_until.is_none() => return Ok(None),
-            (true, MANAGED_SCHEMA, None) => None,
-            (true, MANAGED_INITIAL_RECEIVER_SCHEMA, None) => Some(MANAGED_ORIGINAL_TERM_SECONDS),
-            (true, MANAGED_INITIAL_RECEIVER_SCHEMA, Some(S20_INITIAL_ACTION_SECONDS)) => {
-                Some(S20_INITIAL_ACTION_SECONDS)
+        let term_seconds = if s25::is_fixture_root(run) {
+            let seconds = s25_profile.ok_or(WalletError::Artifact)?.seconds();
+            if !is_managed
+                || schema != MANAGED_INITIAL_RECEIVER_SCHEMA
+                || self.initial_action_seconds != Some(seconds)
+            {
+                return Err(WalletError::Artifact);
             }
-            _ => return Err(WalletError::Artifact),
+            Some(seconds)
+        } else {
+            if s25_profile.is_some() {
+                return Err(WalletError::Artifact);
+            }
+            match (is_managed, schema, self.initial_action_seconds) {
+                (false, SCHEMA, None) if self.funded_until.is_none() => return Ok(None),
+                (true, MANAGED_SCHEMA, None) => None,
+                (true, MANAGED_INITIAL_RECEIVER_SCHEMA, None) => Some(MANAGED_ORIGINAL_TERM_SECONDS),
+                (true, MANAGED_INITIAL_RECEIVER_SCHEMA, Some(S20_INITIAL_ACTION_SECONDS)) => {
+                    Some(S20_INITIAL_ACTION_SECONDS)
+                }
+                _ => return Err(WalletError::Artifact),
+            }
         };
         let funded_until = self
             .funded_until
@@ -125,7 +141,7 @@ impl Selection {
             live_history: run.join("history"),
             funded_until,
             require_initial_receiver_discovery: schema == MANAGED_INITIAL_RECEIVER_SCHEMA,
-            require_reviewed_change: self.initial_action_seconds == Some(S20_INITIAL_ACTION_SECONDS),
+            require_reviewed_change: self.initial_action_seconds.is_some(),
         }))
     }
 }
@@ -459,7 +475,6 @@ impl InstalledSetup {
         }
         let selected: Selection =
             serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
-        let managed_selection = selected.managed_selection(is_managed, &run)?;
         let signer = VerifyingKey::from_bytes(&id(&selected.admission_public_key)?)
             .map_err(|_| WalletError::Artifact)?;
         let authorization = setup::read(&public.join("pndr-local-authorization.json"), MAX_PUBLIC)?;
@@ -468,6 +483,11 @@ impl InstalledSetup {
         }
         let permit =
             cec_core::cj::parse(&authorization, MAX_PUBLIC).map_err(|_| WalletError::Artifact)?;
+        let s25_profile = s25::is_fixture_root(&run)
+            .then(|| s25::initial_action_profile(&permit))
+            .transpose()
+            .map_err(|_| WalletError::Network)?;
+        let managed_selection = selected.managed_selection(is_managed, &run, s25_profile)?;
         let (schema, binding, index, role, owner_root) = if is_managed {
             (
                 if cec_core::pndr_wallet_gui_s25_binding::is_fixture_root(&run) {
@@ -515,10 +535,8 @@ impl InstalledSetup {
             .map_err(|_| WalletError::Artifact)?;
         let history_helper = id(&selected.history_helper.sha256_hex)?;
         let helper = selected.history_helper.path;
-        if cec_core::pndr_wallet_gui_s25_binding::is_fixture_root(&run) {
-            let checked = cec_core::pndr_wallet_gui_s25_binding::verify_manifest(&permit)
-                .map_err(|_| WalletError::Network)?;
-            let expected = &checked.workers["history_helper"];
+        if s25_profile.is_some() {
+            let expected = &binding.workers["history_helper"];
             if helper != expected.path || history_helper != expected.sha256 {
                 return Err(WalletError::Artifact);
             }
@@ -2154,7 +2172,7 @@ fn initial_managed_term_requires_exact_scoped_deadline() {
     let select = |value: Value, is_managed| {
         serde_json::from_value::<Selection>(value)
             .map_err(|_| WalletError::Artifact)?
-            .managed_selection(is_managed, Path::new(managed::GUI_S18_R1_ROOT))
+            .managed_selection(is_managed, Path::new(managed::GUI_S18_R1_ROOT), None)
     };
     let ordinary = initial_managed_term_selection();
     let historical = select(ordinary.clone(), true).unwrap().unwrap();
@@ -2202,24 +2220,38 @@ fn initial_managed_term_requires_exact_scoped_deadline() {
 #[cfg(test)]
 #[test]
 fn installed_recovery_keeps_the_exact_initial_managed_term() {
-    use cec_core::pndr_wallet_gui_s25_binding as s25;
+    use s25::InitialActionProfile::{Compatible, RecoveryEvaluation2400};
     use serde_json::json;
 
-    let select = |value: Value| {
+    let select = |value: Value, run, profile| {
         serde_json::from_value::<Selection>(value)
             .map_err(|_| WalletError::Artifact)?
-            .managed_selection(true, Path::new(s25::RUN_ROOT))
+            .managed_selection(true, Path::new(run), profile)
     };
-    let historical = initial_managed_term_selection();
-    assert!(matches!(select(historical.clone()), Err(WalletError::Artifact)));
-    let mut scoped = historical;
-    scoped["initial_action_seconds"] = json!(1800);
-    scoped["funded_until"] = json!(11_800);
-    let selected = select(scoped.clone()).unwrap().unwrap();
-    assert_eq!(selected.funded_until, 11_800);
-    assert!(selected.require_initial_receiver_discovery);
-    scoped["funded_until"] = json!(11_801);
-    assert!(matches!(select(scoped), Err(WalletError::Artifact)));
+    let mut compatible = initial_managed_term_selection();
+    assert!(select(compatible.clone(), s25::RUN_ROOT, Some(Compatible)).is_err());
+    compatible["initial_action_seconds"] = json!(1800);
+    compatible["funded_until"] = json!(11_800);
+    let mut evaluation = compatible.clone();
+    evaluation["initial_action_seconds"] = json!(2400);
+    evaluation["funded_until"] = json!(12_400);
+    for (descriptor, profile, wrong_profile, deadline) in [
+        (compatible, Compatible, RecoveryEvaluation2400, 11_800),
+        (evaluation, RecoveryEvaluation2400, Compatible, 12_400),
+    ] {
+        let selected = select(descriptor.clone(), s25::RUN_ROOT, Some(profile))
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.funded_until, deadline);
+        assert!(selected.require_initial_receiver_discovery);
+        assert!(selected.require_reviewed_change);
+        assert!(select(descriptor.clone(), s25::RUN_ROOT, None).is_err());
+        assert!(select(descriptor.clone(), s25::RUN_ROOT, Some(wrong_profile)).is_err());
+        assert!(select(descriptor.clone(), managed::GUI_S18_R1_ROOT, Some(profile)).is_err());
+        let mut changed = descriptor;
+        changed["funded_until"] = json!(deadline + 1);
+        assert!(select(changed, s25::RUN_ROOT, Some(profile)).is_err());
+    }
 }
 
 #[cfg(test)]

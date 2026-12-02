@@ -348,8 +348,12 @@ fn installed_receipts_at_cut(
     let path = root().join("public-retained/installation.json");
     let installation_digest = sha(&path);
     let install = InstalledSetup::load(&path, installation_digest).unwrap();
-    let (_, valid_until) = install.initial_managed_interval().unwrap();
+    let interval = install.initial_managed_interval().unwrap();
+    let (_, valid_until) = interval;
     if matches!(schema, S23_SELECTION | S25_SELECTION) {
+        if schema == S25_SELECTION {
+            assert_eq!(interval, original_action_interval());
+        }
         if schema == S23_SELECTION {
             assert!(now() < valid_until);
         }

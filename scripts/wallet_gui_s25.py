@@ -28,6 +28,8 @@ REATTACH = re.compile(r"s25-setup-reattach-(?:0[1-9]|[1-9][0-9]+)")
 PRIVATE_DIRECTORY_MOUNTS = ("recovery-inputs", "trust", "protected-worker", "ipc")
 RETAINED_ROLE_SELECTION = "e30df8d7ed394abb9c852f8e73c02e2a8a9b3ed5255facdb96eafafa5a0bb303"
 INITIAL_SECONDS = 1800
+EVALUATION_PROFILE = "wallet-gui-s25-installed-recovery-2400s-v1"
+EVALUATION_SECONDS = 2400
 SERVICE_SECONDS = 3600
 TIMING = {"block_seconds": 12, "epoch_blocks": 5, "trust_seconds": 500, "terminal_height": 255}
 NATIVE_ARTIFACTS = {
@@ -73,13 +75,17 @@ def activate(owner):
 
 def initial_action_seconds(owner, selected):
     purpose = selected["qualification"]
+    scope = purpose.get("evaluation_profile")
+    need("evaluation_profile" not in purpose or scope == EVALUATION_PROFILE,
+         "S25_EXACT_EVALUATION_PROFILE")
+    seconds = EVALUATION_SECONDS if scope == EVALUATION_PROFILE else INITIAL_SECONDS
     need(is_selected(selected) and purpose["timing"] == TIMING
-         and purpose["initial_action_seconds"] == INITIAL_SECONDS
+         and type(purpose["initial_action_seconds"]) is int and purpose["initial_action_seconds"] == seconds
          and purpose["payer_action_seconds"] == SERVICE_SECONDS
          and selected["installation_schema"] == owner.INITIAL_INSTALLATION_SCHEMA
          and selected["funded_seconds"] == owner.WINDOW == SERVICE_SECONDS,
          "S25_EXACT_INSTALLED_AND_RECOVERY_SERVICE_TERMS")
-    return INITIAL_SECONDS
+    return seconds
 
 
 def initial_installation(owner, selected, path):
@@ -94,6 +100,11 @@ def initial_installation(owner, selected, path):
 
 
 def bind_recovery(binding, selected):
+    purpose = selected["qualification"]
+    need("evaluation_profile" not in binding, "S25_FRESH_EVALUATION_SCOPE")
+    if "evaluation_profile" in purpose:
+        need(purpose["evaluation_profile"] == EVALUATION_PROFILE, "S25_EXACT_EVALUATION_PROFILE")
+        binding["evaluation_profile"] = EVALUATION_PROFILE
     binding["restored_owner_root"] = str(ROOT / "desktop/destination/recovered")
     binding["workers"]["current_discovery"] = {
         **selected["initial_receiver_worker"], "abi": "pndr-current-discovery-request-file-v1",
@@ -229,6 +240,8 @@ def seal(owner, args):
         "guard_candidate_sha256": owner.digest(owner.GUARD), "resource_policy_sha256": owner.digest(owner.RESOURCE),
     })
     binding = args.ordinary_app.with_name("artifact-binding.json")
+    evaluation = {"evaluation_profile": EVALUATION_PROFILE} if args.evaluation_profile else {}
+    seconds = EVALUATION_SECONDS if evaluation else INITIAL_SECONDS
     selected = {
         "schema": owner.SCHEMA, "fixture": str(ROOT), "funded_seconds": SERVICE_SECONDS,
         "source": source, "script_sha256": owner.digest(Path(owner.__file__)),
@@ -238,7 +251,8 @@ def seal(owner, args):
         "installation_schema": owner.INITIAL_INSTALLATION_SCHEMA, "initial_receiver_worker": pin("initial_receiver"),
         "qualification": {
             "schema": SELECTION, "backing": str(args.backing), "timing": TIMING,
-            "initial_action_seconds": INITIAL_SECONDS, "payer_action_seconds": SERVICE_SECONDS,
+            "initial_action_seconds": seconds, "payer_action_seconds": SERVICE_SECONDS,
+            **evaluation,
             "retained_role_selection_sha256": RETAINED_ROLE_SELECTION,
             "controller_sha256": owner.digest(Path(__file__)), "receiver_archive_opener": pin("receiver_archive_opener"),
             "recovery_tools": {name: owner.file_pin(store.verify(digest)) for name, digest in RECOVERY_TOOLS.items()},
@@ -536,14 +550,18 @@ def publish_operational(owner, selected, peer, setup, pin, phase):
     })
 
 
-def sign_payer_horizon(owner, history, expected, installation, issuer, setup, retained):
+def sign_payer_horizon(owner, history, selected, expected, installation, issuer, setup, retained):
     staged = read_json(ROOT / "s22-initial-funding-mandate.json")
     plan = staged["mandate"]
     body = owner.owner_file(ROOT / "s22-initial-funding-mandate.body", 32768)
     permit = read_json(ROOT / "admission/live-authorization.json")
     p, q, _ = permit["pndr_binding"]["owners"]
-    selected_install = read_json(installation)
-    origin = selected_install["clock_seconds"]
+    origin, initial_until = initial_installation(owner, selected, installation)
+    purpose = selected["qualification"]
+    binding = permit["pndr_binding"]
+    need(("evaluation_profile" in binding) == ("evaluation_profile" in purpose)
+         and binding.get("evaluation_profile") == purpose.get("evaluation_profile"),
+         "S25_SIGNED_FUNDING_PROFILE_MATCH")
     share = owner.digest(ROOT / "exchange/receiving-share.bin")
     need(staged["schema"] == "cec-wallet-gui-s22-staged-funding-v1"
          and staged["body_sha256"] == owner.digest(ROOT / "s22-initial-funding-mandate.body")
@@ -558,7 +576,7 @@ def sign_payer_horizon(owner, history, expected, installation, issuer, setup, re
          and bytes(plan["q_package"]).hex() == share
          and [bytes(value).hex() for value in plan["context"]] == [permit[name] for name in
              ("network_id_hex", "config_hash_hex", "proof_profile_id_hex", "genesis_hash_hex")]
-         and plan["origin"] == origin and plan["required_until"] == origin + INITIAL_SECONDS
+         and plan["origin"] == origin and plan["required_until"] == initial_until
          and plan["payer_until"] == origin + SERVICE_SECONDS
          and origin <= time.time() < plan["required_until"] < plan["payer_until"]
          and (plan["principal"], plan["fee"]) == (50, 1)
@@ -638,7 +656,7 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
     if not reused_stage:
         join("stage-retained-funding" if retained_payer else "stage-original-funding")
     check_writer(ROOT / "custody/p/account")
-    sign_payer_horizon(owner, history, expected, installation, issuer, setup, retained_payer)
+    sign_payer_horizon(owner, history, selected, expected, installation, issuer, setup, retained_payer)
     record_headroom(owner, history, handover, "s25-retained-funding-headroom.json" if retained_payer else "s25-funding-headroom.json",
                     initial_until, FUNDING_SECONDS, 2 * FUNDING_SECONDS + CLOSURE_SECONDS)
     join("resume-fund-source" if retained_payer else "fund-source")
@@ -850,6 +868,7 @@ def add_commands(commands):
     sealing = commands.add_parser("seal-s25")
     for name in ("retained-selection", "role-builds", "ordinary-app", "backing", "output"):
         sealing.add_argument("--" + name, type=Path, required=True)
+    sealing.add_argument("--evaluation-profile", choices=(EVALUATION_PROFILE,))
     reattach = commands.add_parser("reattach-s25")
     reattach.add_argument("backing", type=Path)
     reattach.add_argument("name")

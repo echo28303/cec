@@ -7,6 +7,7 @@ use crate::{
         pndr_workflow_store::{WorkflowIntent, WorkflowOperation},
     },
 };
+use cec_core::pndr_wallet_gui_s25_binding::InitialActionProfile;
 use cec_crypto::pndr_contacts::RequestContext;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -29,20 +30,28 @@ pub fn validate_selection_qualification(qualification: &serde_json::Value) -> Re
     ) {
         return Err(WalletError::RecoveryGuarded);
     }
-    validate_selection_terms(qualification)
+    validate_selection_terms(qualification, INITIAL_ACTION_SECONDS)
 }
 
-pub(crate) fn validate_s25_selection_qualification(
+/// Read the exact S25 profile from the sealed fixture selection. The caller
+/// must also match it to the authenticated native permit before any effect.
+pub fn validate_s25_selection_qualification(
     qualification: &serde_json::Value,
-) -> Result<()> {
+) -> Result<InitialActionProfile> {
     if qualification["schema"] != S25_SELECTION_SCHEMA {
         return Err(WalletError::RecoveryGuarded);
     }
-    validate_selection_terms(qualification)
+    let profile = InitialActionProfile::from_marker(qualification.get("evaluation_profile"))
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+    validate_selection_terms(qualification, profile.seconds())?;
+    Ok(profile)
 }
 
-fn validate_selection_terms(qualification: &serde_json::Value) -> Result<()> {
-    if qualification["initial_action_seconds"].as_u64() != Some(INITIAL_ACTION_SECONDS)
+fn validate_selection_terms(
+    qualification: &serde_json::Value,
+    initial_action_seconds: u64,
+) -> Result<()> {
+    if qualification["initial_action_seconds"].as_u64() != Some(initial_action_seconds)
         || qualification["payer_action_seconds"].as_u64() != Some(PAYER_ACTION_SECONDS)
     {
         return Err(WalletError::RecoveryGuarded);
@@ -125,7 +134,8 @@ impl CheckedInitialFunding {
         owner: Id,
         original: &[u8; 160],
         context: &RequestContext,
-        required_until: u64,
+        payer_until: u64,
+        initial_action_seconds: u64,
     ) -> Result<Self> {
         let key = VerifyingKey::from_bytes(&signer).map_err(|_| WalletError::Artifact)?;
         let signature = Signature::from_slice(signature).map_err(|_| WalletError::Artifact)?;
@@ -144,8 +154,8 @@ impl CheckedInitialFunding {
                     context.profile,
                     context.genesis,
                 ]
-            || mandate.payer_until != required_until
-            || mandate.origin.checked_add(INITIAL_ACTION_SECONDS) != Some(mandate.required_until)
+            || mandate.payer_until != payer_until
+            || mandate.origin.checked_add(initial_action_seconds) != Some(mandate.required_until)
             || mandate.origin.checked_add(PAYER_ACTION_SECONDS) != Some(mandate.payer_until)
             || (mandate.principal, mandate.fee) != (50, 1)
             || mandate.original == [0; 16]
@@ -307,6 +317,15 @@ mod tests {
     }
 
     fn verify(body: &[u8], signature: &[u8], signer: Id) -> Result<CheckedInitialFunding> {
+        verify_for_initial_term(body, signature, signer, INITIAL_ACTION_SECONDS)
+    }
+
+    fn verify_for_initial_term(
+        body: &[u8],
+        signature: &[u8],
+        signer: Id,
+        initial_action_seconds: u64,
+    ) -> Result<CheckedInitialFunding> {
         let expected = mandate();
         CheckedInitialFunding::verify(
             body,
@@ -318,6 +337,7 @@ mod tests {
             &ORIGINAL,
             &CONTEXT,
             expected.payer_until,
+            initial_action_seconds,
         )
     }
 
@@ -369,6 +389,7 @@ mod tests {
 
     #[test]
     fn s25_selection_cannot_borrow_a_historical_purpose_or_change_terms() {
+        use cec_core::pndr_wallet_gui_s25_binding::EVALUATION_PROFILE_2400;
         use serde_json::json;
 
         let qualification = json!({
@@ -376,19 +397,78 @@ mod tests {
             "initial_action_seconds": INITIAL_ACTION_SECONDS,
             "payer_action_seconds": PAYER_ACTION_SECONDS,
         });
-        assert!(validate_s25_selection_qualification(&qualification).is_ok());
+        assert_eq!(
+            validate_s25_selection_qualification(&qualification)
+                .unwrap()
+                .seconds(),
+            INITIAL_ACTION_SECONDS,
+        );
         assert!(validate_selection_qualification(&qualification).is_err());
         for (field, value) in [
             ("schema", json!(S22_SELECTION_SCHEMA)),
             ("schema", json!(S23_SELECTION_SCHEMA)),
             ("initial_action_seconds", json!(3600)),
+            ("initial_action_seconds", json!(2400)),
             ("initial_action_seconds", json!(1800.0)),
             ("payer_action_seconds", json!(3599)),
             ("payer_action_seconds", json!(null)),
+            ("evaluation_profile", json!(EVALUATION_PROFILE_2400)),
+            ("evaluation_profile", json!(null)),
+            ("evaluation_profile", json!(2400)),
+            (
+                "evaluation_profile",
+                json!("wallet-gui-s25-installed-recovery-2400s-v2"),
+            ),
         ] {
             let mut changed = qualification.clone();
             changed[field] = value;
             assert!(validate_s25_selection_qualification(&changed).is_err());
+        }
+        let mut extended = qualification;
+        extended["evaluation_profile"] = json!(EVALUATION_PROFILE_2400);
+        extended["initial_action_seconds"] = json!(2400);
+        assert_eq!(
+            validate_s25_selection_qualification(&extended)
+                .unwrap()
+                .seconds(),
+            2400,
+        );
+        assert!(validate_selection_qualification(&extended).is_err());
+        extended["initial_action_seconds"] = json!(2400.0);
+        assert!(validate_s25_selection_qualification(&extended).is_err());
+    }
+
+    #[test]
+    fn signed_s25_initial_funding_refuses_crossed_evaluation_terms() {
+        let original = mandate();
+        let mut extended = original.clone();
+        extended.required_until = extended.origin + 2400;
+        for (mandate, matching, crossed) in [
+            (original, INITIAL_ACTION_SECONDS, 2400),
+            (extended, 2400, INITIAL_ACTION_SECONDS),
+        ] {
+            let (body, signature, signer) = sign(&mandate);
+            let checked = verify_for_initial_term(&body, &signature, signer, matching).unwrap();
+            assert_eq!(
+                checked.terms().payer_until,
+                mandate.origin + PAYER_ACTION_SECONDS,
+            );
+            assert!(
+                checked
+                    .check_horizon(mandate.required_until - 1, mandate.payer_until + 1)
+                    .is_ok()
+            );
+            assert!(
+                checked
+                    .check_horizon(mandate.required_until, mandate.payer_until + 1)
+                    .is_err()
+            );
+            assert!(
+                checked
+                    .check_horizon(mandate.required_until - 1, mandate.payer_until)
+                    .is_err()
+            );
+            assert!(verify_for_initial_term(&body, &signature, signer, crossed).is_err());
         }
     }
 
