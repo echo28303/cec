@@ -478,6 +478,7 @@ fn stopped_original(
     require(scanned.iter().all(|(locked, _)| *locked == input))?;
     let outbox = store.pndr_outbox(&command)?;
     let release = store.pndr_submission_acknowledgment(&command, outbox.as_ref())?;
+    eprintln!("S25_STOPPED_ORIGINAL exact owning inventory authenticated");
     let replay = VerifiedReplay::replay_until(
         &env.genesis, env.history_helper, env.engine_genesis, env.history_blocks,
         checked.signed_height, deadline,
@@ -538,6 +539,12 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
     } else {
         selection.schema == "cec-wallet-gui-s25-recovered-audit-selection-v1"
     })?;
+    let mark = |stage| {
+        if original_only {
+            eprintln!("S25_STOPPED_ORIGINAL stage={stage}");
+        }
+    };
+    mark("selection");
     let operational = object(
         &trust.join(if original_only { "operational-original-audit.json" } else { "operational-cold.json" }),
         &selection.operational_sha256,
@@ -596,6 +603,7 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
     };
     let staged = opening.open_password(slot, &password, &checker, &helpers)?;
     require(staged.source_identity()?.ciphertext_digest == id(&selection.saved_package_sha256)?)?;
+    mark("staged");
     let (directory, vault, parent, origin) = staged.promotion_material(&credential())?;
     let master = ProtectedMasterRecovery::open_v3_with_parent(
         &directory,
@@ -628,6 +636,7 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
             && old.original_sha256 == hex::encode(hash(&expected.trust.original)),
     )?;
     let current = challenged_catalog(root, &master, &catalog_source)?;
+    mark("catalog");
     let account = master.select_covered_account(
         expected.allocation.path,
         intended,
@@ -657,6 +666,7 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
             && cut.native.head == prior.native.head
             && pndr_owner_restore::epoch(&fence)?.0 == writer_generation,
     )?;
+    mark("fence");
     let keyring = destination.join("reconstruction/restored/keyring");
     let indexed = destination.join("reconstruction/restored/data");
     let identity = pndr_owner_restore::read_shared_archive_opening(
@@ -691,6 +701,7 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
     .map_err(refused)?;
     let mut store = WalletStore::open_joint(&indexed, head)?;
     account.check_store(&mut store)?;
+    mark("local_store");
     let head = store.joint_head()?;
     let private = head.selection_hash().map_err(refused)?;
     let deadline = Instant::now() + Duration::from_secs(180);
@@ -706,11 +717,13 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
         Arc::clone(&verifier),
     )?;
     require(obsolete.verified_current_head() == Err(native_publication::Error::Stale))?;
+    mark("obsolete");
     let current_writer = observer(&pair, &fence, reader, verifier)?;
     current_writer
         .check_retained_epoch(&keyring)
         .map_err(refused)?;
     current_writer.verify_existing(private).map_err(refused)?;
+    mark("current_writer");
     let view = VerifiedIncremental::restore(&env.genesis, head, &destination.join("public-pages"))
         .map_err(refused)?;
     let recipient = field(&operational, "recipient_root_hex")?;
