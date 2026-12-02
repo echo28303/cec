@@ -826,6 +826,66 @@ impl InstalledSetup {
         wallet.fixture_guarded_gui_s02_accounting(session, &environment, original)
     }
 
+    /// Authenticate the exact stopped S25 original for historical accounting.
+    /// Returns the signed history environment and original receiving package
+    /// digest without exposing a runtime configuration or requesting a service.
+    #[doc(hidden)]
+    pub fn fixture_guarded_s25_stopped_admission(
+        &self,
+        wallet: &NativeWallet,
+        session: &Session,
+    ) -> Result<(SetupEnvironment<'_>, Id)> {
+        use cec_crypto::pndr_nd1::{Context, Purpose};
+        use crate::pndr_send_contact::CheckedReceivingPolicy;
+
+        if !self.supports_financial_recovery() || !wallet.runtime_is_finished() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let selected = self.selected(wallet, session)?;
+        let live = self.managed.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        let socket = selected.directory().join("actor.sock");
+        let check_stopped = || match fs::symlink_metadata(&socket) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(WalletError::Io),
+            Ok(_) => Err(WalletError::Busy),
+        };
+        check_stopped()?;
+        let admission = self.owner_admission(selected)?;
+        let environment = SetupEnvironment {
+            history_blocks: &live.live_history,
+            ..self.environment_for(admission.genesis)
+        };
+        let ledger = environment.genesis.ledger();
+        let native = ledger.context();
+        let delivery = Context::new(
+            native.network,
+            native.config,
+            native.profile,
+            ledger.genesis_hash(),
+            Purpose::Delivery,
+            1,
+            1,
+        )
+        .map_err(|_| WalletError::Network)?;
+        let issued = selected.receiving_observation()?;
+        let bundle = issued.bundle.as_deref().ok_or(WalletError::RecoveryGuarded)?;
+        let policy = CheckedReceivingPolicy::verify_archival_original(bundle, issued.root, &delivery)?;
+        if issued.setup_state != setup::SetupState::ReadyToReceive
+            || issued.managed_successor.is_some()
+            || policy.generation() != 1
+            || policy.parent() != [0; 32]
+            || policy.destination() != issued.destination
+            || policy.valid_until() != live.funded_until
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let package = crate::native_share::encode_complete_receiving(bundle)
+            .map_err(|_| WalletError::Artifact)?;
+        check_stopped()?;
+        self.selected(wallet, session)?;
+        Ok((environment, digest(&package)))
+    }
+
     /// Inspect the exact installed q's stopped outbox and signed context.
     /// This fixture reader has no live service or chain publication handle.
     #[doc(hidden)]

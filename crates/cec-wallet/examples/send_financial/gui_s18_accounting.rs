@@ -190,6 +190,11 @@ fn open_installed_audit_owner(
         installation_digest,
     )
     .unwrap();
+    if fixture() == Fixture::GuiS25 {
+        let progress = setup.progress().unwrap();
+        assert!(progress.initial_allocated && !progress.paused && !progress.pending_original);
+        assert_eq!(progress.stage, Stage::Receiving);
+    }
     let opening = setup.begin_created_wallet_opening().unwrap();
     drop(setup.open_created_root(credential()).unwrap());
     let (create_command, backend) = setup.created_route_ids().unwrap();
@@ -410,16 +415,32 @@ fn installed_receipts_at_cut(
     let session = &created.session;
     let network = &created.network;
     let account = &created.account;
-    let s25_owner_environment = (schema == S25_SELECTION).then(|| {
-        let protection = install.existing_protection(wallet, session).unwrap();
-        SetupEnvironment { history_blocks: env.history_blocks, ..protection.environment }
+    let s25_admission = (schema == S25_SELECTION).then(|| {
+        let (admitted, issuance) = install
+            .fixture_guarded_s25_stopped_admission(wallet, session)
+            .unwrap();
+        assert_eq!(admitted.history_blocks, env.history_blocks);
+        let approved: Value = load("peer-incoming-original.json");
+        assert_eq!(hex::encode(issuance), approved["recipient_package_sha256"]);
+        assert_eq!(issuance, sha(&root().join("exchange/receiving-share.bin")));
+        (admitted, issuance)
     });
     let actor = request.directory.join("actor.sock");
     assert!(!actor.exists());
     let state = request.directory.join("runtime-client");
+    if schema == S25_SELECTION {
+        assert!(
+            fs::symlink_metadata(state.join("context.json"))
+                .unwrap()
+                .is_file()
+        );
+    }
     let client = Arc::new(wallet.runtime_client(session, &actor, &state).unwrap());
+    let authenticated_genesis = s25_admission
+        .as_ref()
+        .map_or(env.genesis.as_ref(), |(admitted, _)| admitted.genesis.as_ref());
     let reader = wallet
-        .open_retained_activity_owner(session, &env.genesis)
+        .open_retained_activity_owner(session, authenticated_genesis)
         .unwrap();
     let mut assets = network.asset_cache(wallet, session, account, None).unwrap();
     assets
@@ -449,7 +470,7 @@ fn installed_receipts_at_cut(
     assert_eq!(snapshot.balances.coverage.spent_notes, 0);
     let cut = snapshot.owner_checkpoint.unwrap();
     assert!(last_payment_height < cut.height && cut.height < signed_height);
-    let source_note = if let Some(owner_env) = &s25_owner_environment {
+    let source_note = if let Some((owner_env, issuance)) = &s25_admission {
         let commitment = cec_api::id(funding["recipient_commitment"].as_str().unwrap()).unwrap();
         let note = wallet
             .fixture_gui_s25_source_note(session, owner_env, cec_api::id(candidate).unwrap(), commitment)
@@ -457,7 +478,7 @@ fn installed_receipts_at_cut(
         assert_eq!(note.atoms, INCOMING);
         assert_eq!(note.height, cut.height);
         assert_eq!(note.commitment, commitment);
-        Some(note)
+        Some((note, issuance))
     } else {
         None
     };
@@ -595,9 +616,18 @@ fn installed_receipts_at_cut(
         "independent_signed_hash": signed_hash, "retained_payment_approvals": approvals,
         "auditor_dispatch_counts": [0, 0], "service_actor_started": false,
     });
-    if let Some(note) = source_note {
+    if let Some((note, issuance)) = source_note {
         evidence["funding_output_nullifier"] = json!(hex::encode(note.nullifier));
-        save_s25_recovery_inputs(s25_owner_environment.as_ref().unwrap(), &install, wallet, session);
+        evidence["original_receiving_package_sha256"] = json!(hex::encode(issuance));
+        evidence["original_action_valid_until"] = json!(valid_until);
+        evidence["current_spendability_checked"] = json!(false);
+        if now() < valid_until {
+            let (admitted, _) = s25_admission.as_ref().unwrap();
+            save_s25_recovery_inputs(admitted, &install, wallet, session);
+            evidence["recovery_adjuncts"] = json!("retained");
+        } else {
+            evidence["recovery_adjuncts"] = json!("skipped_expired_original_term");
+        }
     }
     drop(client);
     if renewed {
