@@ -58,7 +58,8 @@ pub(crate) use owner::CatalogStartGuard;
 pub use owner::{
     MasterOwnerRestore, MasterOwnerSelection, MasterStart, ReceiverRestoreTrust,
     RecoveredMasterOwner, RecoveredMasterWallet, RecoveredOperationEffect,
-    RecoveredOperationReview, RecoveredOperationView, RecoveryReadiness,
+    RecoveredOperationReview, RecoveredOperationView, RecoveredStartReadiness,
+    RecoveryReadiness,
 };
 // JSON encodes a ciphertext byte in at most four bytes (three digits and a
 // delimiter). Bound one original enrollment payload plus one pending payload.

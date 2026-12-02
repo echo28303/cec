@@ -373,6 +373,16 @@ pub struct RecoveryReadiness {
     pub obligations_complete_and_empty: bool,
 }
 
+/// Pre-Start observation of a selected recovered writer. Amounts are absent
+/// while the exact acknowledged original still needs signed inclusion accounting.
+pub enum RecoveredStartReadiness {
+    Current(RecoveryReadiness),
+    CheckingOriginal {
+        verified_height: u64,
+        writer_generation: u64,
+    },
+}
+
 impl RecoveredMasterOwner {
     /// Compare a fresh challenged Catalog observation with the selection used
     /// for this original account. Captured or cached views are insufficient.
@@ -439,6 +449,28 @@ impl RecoveredMasterOwner {
         genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
         deadline: Instant,
     ) -> Result<RecoveryReadiness> {
+        match self.read_start_inventory(config, genesis, deadline, false)? {
+            RecoveredStartReadiness::Current(readiness) => Ok(readiness),
+            RecoveredStartReadiness::CheckingOriginal { .. } => Err(WalletError::RecoveryGuarded),
+        }
+    }
+
+    pub fn recovered_start_readiness(
+        &self,
+        config: &OwnerRuntimeConfig,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+        deadline: Instant,
+    ) -> Result<RecoveredStartReadiness> {
+        self.read_start_inventory(config, genesis, deadline, true)
+    }
+
+    fn read_start_inventory(
+        &self,
+        config: &OwnerRuntimeConfig,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+        deadline: Instant,
+        include_acknowledged_original: bool,
+    ) -> Result<RecoveredStartReadiness> {
         self.lifecycle.check_pending()?;
         let mut observed = self.owner.open_current(config, genesis.clone(), deadline)?;
         let result = crate::pndr_owner_backend::recovery_readiness_observation(
@@ -447,25 +479,27 @@ impl RecoveredMasterOwner {
             self.owner.contact_root(),
             self.owner.report().writer_generation,
             deadline,
-        );
+        )
+        .map(RecoveredStartReadiness::Current);
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        let _ = include_acknowledged_original;
         #[cfg(feature = "pndr-local-network-candidate")]
-        let result = if matches!(result, Err(WalletError::RecoveryGuarded))
+        let result = if include_acknowledged_original
+            && matches!(result, Err(WalletError::RecoveryGuarded))
             && cec_core::pndr_wallet_gui_s25_binding::is_restored_owner_root(&self.owner.report().destination)
             && crate::pndr_owner_backend::gui_s25_acknowledged_original(
                 &mut observed.wallet.store,
                 crate::pndr_owner_backend::gui_s25_local_original(self.owner.binding()),
-            )?.is_some()
+            )?
+            .is_some()
         {
             self.owner.check_chain_context(&genesis)?;
             crate::pndr_owner_backend::recovered_observation_checkpoint(
                 &mut observed.wallet.store, &mut observed.view, self.owner.contact_root(),
             )?;
-            Ok(RecoveryReadiness {
+            Ok(RecoveredStartReadiness::CheckingOriginal {
                 verified_height: observed.view.height(),
                 writer_generation: self.owner.report().writer_generation,
-                eligible_native_notes: 0,
-                eligible_native_amount: 0,
-                obligations_complete_and_empty: false,
             })
         } else {
             result
