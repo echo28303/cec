@@ -108,10 +108,10 @@ fn history_observation_deadline(parent: Option<Instant>, now: Instant) -> Result
 
 fn owner_history_deadline_at(
     parent: Option<Instant>,
-    managed_gui_swap: bool,
+    bounded_turn: bool,
     now: Instant,
 ) -> Result<Instant> {
-    if !managed_gui_swap {
+    if !bounded_turn {
         return history_observation_deadline(parent, now);
     }
     let service_end = parent.ok_or(WalletError::RecoveryGuarded)?;
@@ -158,6 +158,37 @@ fn checked_proof_deadline(
         return Err(WalletError::RecoveryGuarded);
     }
     Ok(deadline)
+}
+
+#[cfg(test)]
+#[test]
+fn recovered_s25_proof_and_history_use_the_resident_parent_after_startup() {
+    let start = Instant::now();
+    let startup_end = start + Duration::from_secs(300);
+    let resident_end = start + Duration::from_secs(1700);
+    let now = start + Duration::from_secs(301);
+    let proof_end = now + Duration::from_secs(400);
+    assert!(checked_proof_deadline(proof_end, Some(startup_end), now).is_err());
+    assert_eq!(
+        checked_proof_deadline(proof_end, Some(resident_end), now).unwrap(),
+        proof_end,
+    );
+    let late_proof_end = resident_end + Duration::from_secs(30);
+    assert_eq!(
+        checked_proof_deadline(late_proof_end, Some(resident_end), now).unwrap(),
+        resident_end,
+    );
+    assert_eq!(
+        owner_history_deadline_at(Some(resident_end), true, now).unwrap(),
+        now + Duration::from_secs(120),
+    );
+    assert_eq!(
+        owner_history_deadline_at(Some(resident_end), true, resident_end - Duration::from_secs(5))
+            .unwrap(),
+        resident_end,
+    );
+    assert!(owner_history_deadline_at(Some(resident_end), true, resident_end).is_err());
+    assert!(checked_proof_deadline(late_proof_end, Some(resident_end), resident_end).is_err());
 }
 
 fn seal_part_timeout(
@@ -371,9 +402,10 @@ pub(crate) struct PndrOwnerBackendConfig {
     pub(crate) release: ReleaseTarget,
     /// A replay bound, never an assertion of finality or a supplied receipt.
     pub(crate) history_target: Option<u64>,
-    /// Original caller allowance; history turns must not reset it to 120s.
+    /// The original caller allowance or the checked resident service term.
     pub(crate) observation_deadline: Option<Instant>,
     pub(crate) managed_gui_swap: bool,
+    pub(crate) recovered_s25_payment: bool,
     pub(crate) installed_chain: bool,
     pub(crate) requests: Option<RequestRuntime>,
 }
@@ -3490,9 +3522,12 @@ impl PndrOwnerBackend {
     pub(super) fn owner_history_deadline(&self) -> Result<Instant> {
         owner_history_deadline_at(
             self.config.observation_deadline,
-            self.config.managed_gui_swap,
+            self.bounded_resident_history_turn(),
             Instant::now(),
         )
+    }
+    fn bounded_resident_history_turn(&self) -> bool {
+        self.config.managed_gui_swap || self.config.recovered_s25_payment
     }
     fn queue_discovery(&mut self) {
         if self.discovery_counts.is_none() {
@@ -11504,9 +11539,14 @@ impl Backend for PndrOwnerBackend {
             let ticket = self
                 .ticket(self.policy_id, pool)
                 .map_err(|_| ActorError::Backend)?;
-            let deadline = if self.config.managed_gui_swap {
+            let deadline = if self.bounded_resident_history_turn() {
+                let stage = if self.config.managed_gui_swap {
+                    "gui_swap_discovery_deadline"
+                } else {
+                    "gui_s25_recovered_discovery_deadline"
+                };
                 Some(self.owner_history_deadline().map_err(|error| {
-                    terminal_backend_error("gui_swap_discovery_deadline", &error)
+                    terminal_backend_error(stage, &error)
                 })?)
             } else {
                 self.config.observation_deadline

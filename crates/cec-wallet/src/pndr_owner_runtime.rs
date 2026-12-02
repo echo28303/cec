@@ -3802,13 +3802,21 @@ impl OwnerRuntimeHandle {
                 })?;
         }
         #[cfg(feature = "pndr-local-network-candidate")]
-        let observation_deadline = if managed_gui_swap {
-            let deadline = services
-                .gui_swap_service_deadline()
-                .map_err(|error| {
-                    startup_configuration_diagnostic("GUI_SWAP_SERVICE_DEADLINE", error);
-                    Error::Configuration
-                })?;
+        let observation_deadline = if recovered_s25_payment || managed_gui_swap {
+            // Opening and actor admission still use the startup parent. The
+            // checked resident term binds all later owner work and release.
+            let (stage, resident) = if recovered_s25_payment {
+                (
+                    "GUI_S25_RECOVERED_SERVICE_DEADLINE",
+                    services.gui_s25_recovered_service_deadline(),
+                )
+            } else {
+                ("GUI_SWAP_SERVICE_DEADLINE", services.gui_swap_service_deadline())
+            };
+            let deadline = resident.map_err(|error| {
+                startup_configuration_diagnostic(stage, error);
+                Error::Configuration
+            })?;
             let ReleaseTarget::Local { selection, .. } = &mut release else {
                 return Err(Error::Configuration);
             };
@@ -4039,6 +4047,7 @@ impl OwnerRuntimeHandle {
                 history_target: config.history_target,
                 observation_deadline,
                 managed_gui_swap,
+                recovered_s25_payment,
                 installed_chain,
                 requests,
                 escrow_worker,

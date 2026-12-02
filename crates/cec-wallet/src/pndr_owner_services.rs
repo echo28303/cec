@@ -4060,12 +4060,48 @@ impl PndrOwnerServices {
         }
         let (_, authority) = self.selected_original_service_authority()?;
         let authority = authority.ok_or(WalletError::RecoveryGuarded)?;
+        self.resident_service_deadline(authority)
+    }
+
+    /// Use only the protected receiver projection for the recovered actor.
+    /// Its configured term has already been checked against the original kit.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn gui_s25_recovered_service_deadline(&self) -> Result<Instant> {
+        use cec_core::{
+            pndr_s28_grant::verify_dpos_receiver_endpoint_evidence,
+            pndr_wallet_gui_s25_binding as s25,
+        };
+        if !self.gui_s25_recovered_history()
+            || self.config.archive_codec != ArchiveCodec::DposI5LocalV1
+            || self.config.current_local_plan.is_some()
+            || self.config.replacement_bootstrap.is_some()
+            || self.config.clock.as_os_str() != Path::new(s25::RUN_ROOT).join("clock").as_os_str()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let evidence = self
+            .receiver_evidence
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let authority = verify_dpos_receiver_endpoint_evidence(&evidence.bytes, &evidence.expected)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        if !within_half_open_provider_term(self.config.required_until, authority.max_funded_until) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.resident_service_deadline(authority)
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn resident_service_deadline(
+        &self,
+        authority: cec_core::pndr_s28_grant::AuthoritySummary,
+    ) -> Result<Instant> {
         let now = Instant::now();
         let wall = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| WalletError::RecoveryGuarded)?
             .as_secs();
-        gui_swap_service_deadline_at(
+        resident_service_deadline_at(
             authority,
             self.config.required_until,
             self.trusted_now()?,
@@ -10314,7 +10350,7 @@ fn checked_s28_admission_time(origin: u64, requested: u64, reported: u64, observ
 }
 
 #[cfg(feature = "pndr-local-network-candidate")]
-fn gui_swap_service_deadline_at(
+fn resident_service_deadline_at(
     authority: cec_core::pndr_s28_grant::AuthoritySummary,
     required_until: u64,
     service_now: u64,
@@ -10348,16 +10384,39 @@ fn gui_swap_service_deadline_uses_signed_funding_and_both_clocks() {
         prepaid: [1, 1],
     };
     assert_eq!(
-        gui_swap_service_deadline_at(signed, 5000, 1100, 1200, start).unwrap(),
+        resident_service_deadline_at(signed, 5000, 1100, 1200, start).unwrap(),
         start + Duration::from_secs(2799)
     );
     assert_eq!(
-        gui_swap_service_deadline_at(signed, 2100, 1250, 1200, start).unwrap(),
+        resident_service_deadline_at(signed, 2100, 1250, 1200, start).unwrap(),
         start + Duration::from_secs(849)
     );
-    assert!(gui_swap_service_deadline_at(signed, 2100, 1300, 2100, start).is_err());
-    assert!(gui_swap_service_deadline_at(signed, 5000, 4000, 3000, start).is_err());
-    assert!(gui_swap_service_deadline_at(signed, 5000, 1300, 900, start).is_err());
+    assert!(resident_service_deadline_at(signed, 2100, 1300, 2100, start).is_err());
+    assert!(resident_service_deadline_at(signed, 5000, 4000, 3000, start).is_err());
+    assert!(resident_service_deadline_at(signed, 5000, 1300, 900, start).is_err());
+}
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[test]
+fn gui_s25_recovered_resident_deadline_preserves_the_original_term() {
+    use cec_core::pndr_s28_grant::AuthoritySummary;
+    let start = Instant::now();
+    let signed = AuthoritySummary {
+        origin: 1000,
+        max_funded_until: 1000 + S28Local::FUNDED_SECONDS,
+        prepaid: [1, 2],
+    };
+    let required_until = signed.origin + 1800;
+    let service_now = signed.origin + 100;
+    let wall_now = signed.origin + 120;
+    let startup_end = start + Duration::from_secs(300);
+    let deadline =
+        resident_service_deadline_at(signed, required_until, service_now, wall_now, start).unwrap();
+    assert!(deadline > startup_end);
+    assert_eq!(deadline, start + Duration::from_secs(1679));
+    for (service, wall) in [(required_until, wall_now), (service_now, required_until)] {
+        assert!(resident_service_deadline_at(signed, required_until, service, wall, start).is_err());
+    }
 }
 
 fn check_discovery_deadline(deadline: Option<Instant>) -> Result<()> {
