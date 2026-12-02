@@ -43,7 +43,12 @@ RECOVERY_TOOLS = {
     "scopes": "35a7ad289a46d813b1ac43db55ec7486f9290166f42309f3eec48f25a119fc46",
 }
 CONTROLLER_ONLY = {"scripts/cec-lab", "scripts/wallet-gui-s18-live.py", "scripts/wallet_gui_s25.py"}
-GENESIS_TEST_SOURCE = "crates/cec-wallet/src/dpos_genesis.rs"
+TEST_ONLY_MARKERS = {
+    "crates/cec-wallet/src/dpos_genesis.rs":
+        b"        fn gui_s25_genesis_funds_only_independent_payer_and_never_installed_q() {",
+    "experiments/pndr-private/src/bin/s17-archive-owner.rs":
+        b"    fn w03_s06_offline_route_only_opens_original_factors_within_one_root() {",
+}
 
 
 def is_selected(selection):
@@ -102,19 +107,20 @@ def check_compiled_source(owner, source):
          "S25_EXACT_COMPILED_SOURCE_ANCESTOR")
     changed = set(owner.git("diff", "--name-only", head, "HEAD").splitlines())
     touched = changed - CONTROLLER_ONLY
-    if not touched:
-        return {}
-    need(touched == {GENESIS_TEST_SOURCE}, "S25_ONLY_REVIEWED_CONTROLLER_OR_TEST_SUCCESSORS")
-    old = subprocess.check_output(["git", "show", f"{head}:{GENESIS_TEST_SOURCE}"], cwd=owner.SOURCE)
-    source_bytes = (owner.SOURCE / GENESIS_TEST_SOURCE).read_bytes()
-    marker = b"        fn gui_s25_genesis_funds_only_independent_payer_and_never_installed_q() {"
-    def outside_test(data):
+    need(touched <= TEST_ONLY_MARKERS.keys(), "S25_ONLY_REVIEWED_CONTROLLER_OR_TEST_SUCCESSORS")
+    def outside_test(data, marker):
         prefix, test = data.split(marker, 1)
-        _, after = test.split(b"        #[test]", 1)
+        following = marker[:len(marker) - len(marker.lstrip())] + b"#[test]"
+        _, after = test.split(following, 1)
         return prefix, after
 
-    need(outside_test(old) == outside_test(source_bytes), "S25_ONLY_GENESIS_REGRESSION_TEST_CHANGED")
-    return {GENESIS_TEST_SOURCE: owner.git_file_digest(head, GENESIS_TEST_SOURCE)}
+    for path in touched:
+        old = subprocess.check_output(["git", "show", f"{head}:{path}"], cwd=owner.SOURCE)
+        source_bytes = (owner.SOURCE / path).read_bytes()
+        marker = TEST_ONLY_MARKERS[path]
+        need(outside_test(old, marker) == outside_test(source_bytes, marker),
+             "S25_ONLY_SELECTED_TEST_FUNCTION_CHANGED")
+    return {path: owner.git_file_digest(head, path) for path in touched}
 
 
 def check_selection(owner, selected, build):

@@ -1186,6 +1186,7 @@ mod tests {
                 bytes: &bytes,
                 at: 0,
                 offline_root: selected,
+                s02_workspace: None,
                 paths_read: 2,
             };
             assert_eq!(request.path().is_ok(), allowed);
