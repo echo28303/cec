@@ -370,16 +370,21 @@ def record_headroom(owner, history, handover, name, action_until, action_seconds
 
 def recovered_auditor(owner, selected, selection, peer_image):
     native, trust = ROOT / "native", ROOT / "trust"
+    operational = read_json(trust / "operational-cold.json")
+    live_authorization = ROOT / "admission/live-authorization.json"
+    release = operational["runtime"]["release"]
+    need(release["mode"] == "local" and release["authorization"] == owner.file_pin(live_authorization),
+         "S25_EXACT_PUBLIC_RECOVERED_AUTHORIZATION_FOR_STOPPED_AUDIT")
     files = [
         ROOT / "selection.json", ROOT / "clock", ROOT / "history", ROOT / "funding-origin",
         ROOT / "s25-source-stopped-accounting.json",
-        native / "profile", native / "engine-genesis.json", native / "pndr-local-authorization.json",
+        native / "profile", native / "engine-genesis.json",
         native / "bin/cec-engine-observer",
         trust / "operational-cold.json", trust / "source-financial-writer.json",
         trust / "source-catalog-current.json", trust / "recovered-audit-password", selection,
         *(ROOT / "q" / name for name in ("c.sock", "sa/m.sock", "sb/m.sock")),
     ]
-    permit = read_json(native / "pndr-local-authorization.json")
+    permit = read_json(live_authorization)
     files += [Path(node["engine_config_path"]) for node in permit["nodes"]]
     for path in tuple(files):
         if path.name == "config.toml":
@@ -407,6 +412,9 @@ def recovered_auditor(owner, selected, selection, peer_image):
         command += ["--perms", "0700", "--dir", str(parent)]
     for path in files:
         command += ["--ro-bind", str(path), str(path)]
+    # The auditor gets the pinned public owner context without the source
+    # admission directory, private state or the obsolete writer route.
+    command += ["--ro-bind", str(live_authorization), str(native / "pndr-local-authorization.json")]
     for path in (scratch, output):
         command += ["--bind", str(path), str(path)]
     command += ["--bind", str(ROOT / "recovered-backing/destination"), str(ROOT / "desktop/destination")]
