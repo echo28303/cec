@@ -616,6 +616,7 @@ pub fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         ]
         .into_iter()
         .chain(cec_core::pndr_dpos_s06_binding::financial_fixture_roots())
+        .chain([cec_core::pndr_wallet_installed_binding::RUN_ROOT])
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s05_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s06_binding::ROOTS)
@@ -705,6 +706,10 @@ mod p3 {
     }
     fn s06(root: &Path) -> bool {
         cec_core::pndr_dpos_s06_binding::is_fixture_root(root)
+    }
+    fn managed_wallet_genesis(root: &Path) -> bool {
+        cec_core::pndr_dpos_s06_binding::is_financial_fixture_root(root)
+            || cec_core::pndr_wallet_installed_binding::is_root(root)
     }
     fn installed_gui_source(root: &Path) -> bool {
         root == Path::new(cec_core::pndr_dpos_s06_binding::GUI_S18_R1_ROOT)
@@ -840,8 +845,7 @@ mod p3 {
                 "operator-v003",
             ]
             .contains(&purpose)
-                || (cec_core::pndr_dpos_s06_binding::is_financial_fixture_root(root)
-                    && FINANCIAL_POOLS.contains(&purpose)),
+                || (managed_wallet_genesis(root) && FINANCIAL_POOLS.contains(&purpose)),
             "DPOS_P3_KEY_PURPOSE",
         )?;
         if cec_core::pndr_wallet_s08_binding::is_fixture_root(root) {
@@ -871,7 +875,7 @@ mod p3 {
                         .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S07_ROOTS.iter())
                         .chain(cec_core::pndr_dpos_s06_binding::WALLET_W03_S08_ROOTS.iter())
                         .any(|allowed| root == Path::new(allowed))
-                        || cec_core::pndr_dpos_s06_binding::is_financial_fixture_root(root)
+                        || managed_wallet_genesis(root)
                     {
                         "w/reserve/setup-secrets"
                     } else if swaps_s18(root) {
@@ -908,7 +912,7 @@ mod p3 {
             b"CEC-SWAPS-S04-FRESH-GENESIS-KEY-v1\0".as_slice()
         } else if cec_core::pndr_wallet_gui_s25_binding::is_fixture_root(root) {
             b"CEC-WALLET-GUI-S25-FRESH-GENESIS-KEY-v1\0".as_slice()
-        } else if cec_core::pndr_dpos_s06_binding::is_financial_fixture_root(root) {
+        } else if managed_wallet_genesis(root) {
             b"CEC-W16-W20-S06-FRESH-GENESIS-KEY-v1\0".as_slice()
         } else if s06(root) {
             b"CEC-DPOS-S06-FRESH-GENESIS-KEY-v1\0".as_slice()
@@ -1012,7 +1016,7 @@ mod p3 {
             save(output, &result)?;
             return Ok(result);
         }
-        let managed_owner_keys = if cec_core::pndr_dpos_s06_binding::is_financial_fixture_root(root) {
+        let managed_owner_keys = if managed_wallet_genesis(root) {
             let protected: Value = read(&root.join("protected-owner-keys.json"))?;
             need(
                 protected["schema"] == "cec-wallet-w16-w20-s06-protected-owner-keys-v1",
@@ -1529,7 +1533,7 @@ mod p3 {
                         amount,
                         // The managed fee case uses both of these already
                         // eligible notes in the target owner's account.
-                        owner: if cec_core::pndr_dpos_s06_binding::is_financial_fixture_root(root) {
+                        owner: if managed_wallet_genesis(root) {
                             owners[0]
                         } else {
                             owners[2]
@@ -1979,7 +1983,7 @@ mod p3 {
                 )?;
             }
             pool_owners
-        } else if cec_core::pndr_dpos_s06_binding::is_financial_fixture_root(root) {
+        } else if managed_wallet_genesis(root) {
             let binding = ck(
                 cec_core::pndr_dpos_s06_binding::verify(&plan["dpos_s06_binding"]),
                 "W16_W20_S06_GENESIS_BINDING",
@@ -2399,7 +2403,7 @@ mod p3 {
             let secret = if cec_core::pndr_wallet_s08_binding::is_fixture_root(root) {
                 let seed = selected_s08_genesis_seed(&format!("pool-owner-{i}"))?;
                 ck(crate::nam_spending_secret(&seed), "S08_GENESIS_POOL_SECRET")?
-            } else if cec_core::pndr_dpos_s06_binding::is_financial_fixture_root(root) {
+            } else if managed_wallet_genesis(root) {
                 let seed = Zeroizing::new(authority(root, FINANCIAL_POOLS[i])?.to_bytes());
                 ck(crate::nam_spending_secret(&seed), "W16_W20_S06_POOL_SECRET")?
             } else if derived {
@@ -2495,6 +2499,7 @@ mod p3 {
     pub(super) fn run(stage: &str, input: &Path, output: &Path) -> Check<Value> {
         let root = PathBuf::from(
             if let Some(root) = cec_core::pndr_dpos_s06_binding::financial_fixture_roots()
+                .chain([cec_core::pndr_wallet_installed_binding::RUN_ROOT])
                 .find(|root| input.starts_with(root) || output.starts_with(root))
             {
                 root
