@@ -827,6 +827,8 @@ def isolated_child(argv, name, *, custody=None, record=ROOT, renewal_approval=No
     if custody != "installed":
         command += ["--perms", "0700", "--tmpfs", str(ROOT / "desktop"),
                     "--ro-bind", "/dev/null", str(ROOT / "audit-password")]
+    if ROOT == s25.ROOT:
+        command += ["--perms", "0700", "--tmpfs", str(ROOT / "recovered-backing")]
     if custody not in ("peer", "peer-renewal", "peer-intake"):
         command += ["--tmpfs", str(ROOT / "custody"), "--ro-bind", "/dev/null", str(ROOT / "password")]
     if custody in ("peer-renewal", "peer-intake"):
@@ -1543,6 +1545,8 @@ def run_inside(selection, expected, retained=None, continuation=None):
                     handover.stop()
                 finally:
                     ctl.invoke(lab, [sys.executable, "-B", runner, "stop", "--run", NATIVE], "native-stop", 90)
+            if fresh_s25 and (ROOT / "s25-native-qualified.json").is_file():
+                s25.finish_stopped(primary, ctl, lab, native, history)
         retained_sockets = [str(path.relative_to(ROOT)) for role in ROLES
                             for path in (ROOT / role).rglob("*") if stat.S_ISSOCK(path.lstat().st_mode)]
         write_json(record / "joined.json", {"provider_exit": stopped, "sockets_remaining": retained_sockets,
@@ -1654,6 +1658,7 @@ def launch(args):
     if fresh_s25:
         for name in s25.PRIVATE_DIRECTORY_MOUNTS:
             (memory / name).mkdir(mode=0o700)
+        (memory / "destination-desktop").mkdir(mode=0o700)
     for role in ROLES:
         (memory / "w" / role).mkdir(mode=0o700)
     for role in ("p", "r"):
@@ -2650,6 +2655,7 @@ def launch_namespace(root, main, memory, selected, expected, *, record=None):
     if s25.is_selected(selected):
         for name in s25.PRIVATE_DIRECTORY_MOUNTS:
             cmd += ["--bind", str(memory / name), str(ROOT / name)]
+        cmd += ["--bind", str(memory / "destination-desktop"), str(ROOT / "recovered-backing")]
     # linkat requires a single mount for both socket paths. Keep this common
     # tmpfs view in the controller and mask it in every child actor namespace.
     cmd += ["--bind", str(memory), str(PROJECTION)]

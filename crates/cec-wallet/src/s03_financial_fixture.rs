@@ -27,6 +27,7 @@ use std::{
 
 mod gui_s05_accounting;
 pub use gui_s05_accounting::{GuiS05Accounting, GuiS05Incoming, GuiS05OriginalAccounting};
+pub use crate::protected_master_recovery::wallet_gui_s25_audit::gui_s25_recovered_audit;
 
 pub const ROOT: &str = cec_core::pndr_s28_grant::WALLET_W16_W20_S03_ROOT;
 /// Exact isolated selections that share the ordinary protected setup paths.
@@ -397,6 +398,7 @@ pub struct GuiS25RecoveryInputs {
     pub card: crate::pndr_recovery_kit::KitTrust,
     pub change_bundle: Vec<u8>,
     pub receiver_evidence: zeroize::Zeroizing<Vec<u8>>,
+    pub source_writer_evidence: serde_json::Value,
 }
 
 #[doc(hidden)]
@@ -1547,12 +1549,17 @@ impl NativeWallet {
                 && change.valid_until() == card.required_until,
         )?;
         let receiver_evidence = install.fixture_guarded_s25_receiver_evidence(self, session)?;
+        let source_writer_evidence =
+            crate::protected_master_recovery::wallet_gui_s25_audit::source_writer(
+                env, selected, &card, &receiver_evidence,
+            )?;
         self.selected(session)?;
         Ok(GuiS25RecoveryInputs {
             path,
             card,
             change_bundle: change_bundle.to_vec(),
             receiver_evidence,
+            source_writer_evidence,
         })
     }
 

@@ -202,6 +202,14 @@ pub(super) fn run_s25(
         ("gui-s25-create-recovered-trust", [height, digest]) => {
             create_recovered_trust(env, height.parse().unwrap(), digest);
         }
+        ("gui-s25-recovered-audit", [selection_sha256]) => {
+            let evidence = cec_wallet::s03_financial_fixture::gui_s25_recovered_audit(
+                env,
+                selection_sha256,
+            )
+            .unwrap();
+            save("s25-recovered-stopped-accounting.json", &evidence);
+        }
         ("gui-s25-audit", [incoming, outgoing]) => accounting::audit(env, incoming, outgoing),
         _ => panic!("unsupported S25 peer phase or arguments"),
     }
@@ -933,21 +941,19 @@ fn fund_installed(
         peer["destination"],
         authorization_owner("p", authorization)
     );
-    save(
-        "exchange/funded.json",
-        &json!({
-            "schema": if fixture() == Fixture::GuiS25 {
-                "cec-wallet-gui-s25-funded-v1"
-            } else {
-                "cec-wallet-gui-s18-funded-v1"
-            },
-            "candidate":signed["candidate"], "height":signed["height"], "output_index":0,
-            "principal":INCOMING.to_string(), "fee":FEE.to_string(), "installed_initial_atoms":"0",
-            "onward_principal":ONWARD.to_string(), "onward_fee":FEE.to_string(),
-            "audit_sha256":hex::encode(sha(&root().join("peer-incoming-settlement.json"))),
-            "peer_receiving":peer,
-        }),
-    );
+    if fixture() != Fixture::GuiS25 {
+        save(
+            "exchange/funded.json",
+            &json!({
+                "schema":"cec-wallet-gui-s18-funded-v1",
+                "candidate":signed["candidate"], "height":signed["height"], "output_index":0,
+                "principal":INCOMING.to_string(), "fee":FEE.to_string(), "installed_initial_atoms":"0",
+                "onward_principal":ONWARD.to_string(), "onward_fee":FEE.to_string(),
+                "audit_sha256":hex::encode(sha(&root().join("peer-incoming-settlement.json"))),
+                "peer_receiving":peer,
+            }),
+        );
+    }
     drop(client);
     activity_fixture::lock(
         &mut owner,

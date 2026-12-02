@@ -95,7 +95,7 @@ impl Evidence {
         bytes.extend(self.bytes.as_ref());
         bytes
     }
-    fn decode(raw: &[u8]) -> Result<Self> {
+    pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
         if raw.len() < 268 || &raw[..8] != MAGIC || raw.len() > MAX {
             return Err(WalletError::RecoveryGuarded);
         }

@@ -874,7 +874,7 @@ impl InstalledSetup {
             crate::receiver_endpoint::MAX,
         )?;
         let evidence = crate::receiver_endpoint::Evidence {
-            bytes: bytes.into(),
+            bytes: Arc::from(bytes.as_slice()),
             expected: ReceiverEndpointExpectations {
                 original: selected.original()?.0,
                 original_kit_digest: digest(&setup::read(&endpoint.join("original-recovery-kit"), 16384)?),

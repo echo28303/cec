@@ -1352,12 +1352,21 @@ impl ProtectedMasterRecovery {
     }
     /// Read-only test diagnosis of an already retained owner operation. This
     /// cannot create owner custody, restore, start, or issue provider authority.
-    #[cfg(test)]
+    #[cfg(any(
+        test,
+        all(
+            target_os = "linux",
+            feature = "wallet-accounts-candidate",
+            feature = "pndr-local-network-candidate"
+        )
+    ))]
     pub(crate) fn diagnostic_owner_records(
         &self,
         operation: Id,
         directory: &Path,
     ) -> Result<SelectedRecordKey> {
+        #[cfg(not(test))]
+        require(cec_core::pndr_wallet_gui_s25_binding::is_restored_owner_root(directory))?;
         require(operation != [0; 32])?;
         let data = self.load()?;
         let mut owners = data
@@ -1552,3 +1561,11 @@ pub(crate) mod progress;
 ))]
 #[path = "wallet_gui_s11_audit.rs"]
 mod wallet_gui_s11_audit;
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "wallet_gui_s25_audit.rs"]
+pub(crate) mod wallet_gui_s25_audit;

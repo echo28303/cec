@@ -687,21 +687,23 @@ impl NativeSetup {
         )?;
         Ok(record)
     }
-    fn acquire(&mut self, key: SelectedRecordKey, allow_initial: bool) -> Result<()> {
-        self.life.check()?;
-        let _lease = self.lease(&key, allow_initial)?;
+    fn read_history(
+        &self,
+        key: &SelectedRecordKey,
+        reconcile_references: bool,
+    ) -> Result<Option<Record>> {
         let mut previous: Option<Record> = None;
         let mut ended = false;
         for revision in 0..MAX_REVISIONS {
-            let path = self.record_path(&key, revision);
-            let selected = self.selected_path(&key, revision);
+            let path = self.record_path(key, revision);
+            let selected = self.selected_path(key, revision);
             if !files::exists(&path)? {
                 require(!files::exists(&selected)?)?;
                 ended = true;
                 continue;
             }
             require(!ended)?;
-            let record = self.read_record(&key, revision)?;
+            let record = self.read_record(key, revision)?;
             require(
                 record.parent
                     == previous
@@ -714,10 +716,18 @@ impl NativeSetup {
             if files::exists(&selected)? {
                 require(files::read(&selected, 32)?.as_slice() == digest)?;
             } else {
+                require(reconcile_references)?;
                 files::publish_new(&selected, &digest)?;
             }
             previous = Some(record);
         }
+        Ok(previous)
+    }
+
+    fn acquire(&mut self, key: SelectedRecordKey, allow_initial: bool) -> Result<()> {
+        self.life.check()?;
+        let _lease = self.lease(&key, allow_initial)?;
+        let mut previous = self.read_history(&key, true)?;
         if previous.is_none() {
             require(allow_initial)?;
             let record = Record::initial(self.intent.digest()?);
@@ -843,6 +853,85 @@ impl NativeSetup {
             self.intent.label.unwrap(),
         )?;
         self.acquire_created_root(custody, current)
+    }
+
+    /// Reconcile only an authenticated, already approved local Catalog
+    /// enrollment candidate. The locked host supplies a fresh password and a
+    /// native review. Provider enrollment stays pending for the original.
+    #[cfg(all(feature = "pndr-local-network-candidate", target_os = "linux"))]
+    pub fn resume_created_catalog_custody(
+        &self,
+        installed: &crate::installed_setup::InstalledSetup,
+        current: Credential<'_>,
+        approve: impl FnOnce(crate::native_catalog::SourceEnrollmentCustodyReview) -> Result<()>,
+    ) -> Result<()> {
+        require(
+            installed.supports_financial_recovery()
+                && installed.owner_directory() == self.intent.destination,
+        )?;
+        self.resume_created_catalog_custody_inner(
+            installed.selection_digest(),
+            AccountContext::from_setup(&installed.environment()),
+            current,
+            approve,
+        )
+    }
+
+    #[cfg(all(feature = "pndr-local-network-candidate", target_os = "linux"))]
+    fn resume_created_catalog_custody_inner(
+        &self,
+        installation: Id,
+        context: AccountContext,
+        current: Credential<'_>,
+        approve: impl FnOnce(crate::native_catalog::SourceEnrollmentCustodyReview) -> Result<()>,
+    ) -> Result<()> {
+        self.active()?;
+        require(
+            self.create_attempted()?
+                && self.intent.context == Some(context.into())
+                && self.intent.installation == Some(installation)
+                && self.intent.protection
+                    == ProtectionChoice::Password {
+                        slot: INSTALLED_PASSWORD_SLOT,
+                    }
+                && credential_matches(self.intent.protection, &current),
+        )?;
+        let mut custody = ProtectedSetup::open_catalog_resume(
+            &self.intent.destination,
+            self.intent.vault,
+            borrow(&current),
+        )?;
+        self.exact_custody(&custody)?;
+        custody.check_onboarding_create(
+            self.intent.allocation.unwrap(),
+            self.intent.namespace.unwrap(),
+            self.intent.label.unwrap(),
+        )?;
+        require(custody.onboarding_anchor()? == Some(self.intent.digest()?))?;
+        let key = custody.exchange_record_key()?;
+        let _lease = self.lease(&key, false)?;
+        let record = self
+            .read_history(&key, false)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        require(
+            record.stage == Stage::Receiving
+                && record.context == self.intent.context
+                && record.owner == Some(custody.public_owner()?)
+                && record.allocation.is_some()
+                && !record.pending
+                && !record.paused,
+        )?;
+        crate::native_catalog::NativeCatalog::resume_source_enrollment_candidate(
+            &mut custody,
+            &self.intent.destination,
+            context.network,
+            &current,
+            |review| {
+                self.life.check()?;
+                approve(review)?;
+                self.life.check()
+            },
+        )
     }
     pub fn create_root(
         &mut self,
@@ -2130,6 +2219,198 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(all(feature = "pndr-local-network-candidate", target_os = "linux"))]
+    #[test]
+    fn installed_catalog_candidate_requires_exact_review_and_preserves_original() {
+        use crate::native_catalog::{CatalogProviders, NativeCatalog, SourceEnrollment};
+        use cec_core::pndr_catalog_authority::Provider;
+        use ed25519_dalek::SigningKey;
+        let root = directory();
+        let locator = root.join("setup");
+        let destination = root.join("custody");
+        let context = AccountContext {
+            network: [11; 32],
+            configuration: [12; 32],
+            profile: [13; 32],
+            genesis: [14; 32],
+        };
+        let installation = [16; 32];
+        let password = b"initial";
+        let credential = || installed_password(password);
+        let mut setup = NativeSetup::begin_password_create(
+            &locator,
+            &destination,
+            "Wallet",
+            INSTALLED_PASSWORD_SLOT,
+            context,
+            installation,
+        )
+        .unwrap();
+        let vault = setup.intent.vault;
+        let mut custody = setup
+            .create_root(
+                Protection::Password {
+                    slot: INSTALLED_PASSWORD_SLOT,
+                    password,
+                },
+                credential(),
+            )
+            .unwrap();
+        let owner = setup.public_owner(&custody).unwrap();
+        let allocation = setup.allocate_initial(&mut custody, credential()).unwrap();
+        let base = custody.generation();
+        // This component arranges the completed setup reference without a
+        // financial actor or provider services. The Catalog candidate uses
+        // the real authenticated Vault and ordinary Catalog enrollment.
+        let mut completed = setup.state().unwrap();
+        completed.stage = Stage::Receiving;
+        completed.context = Some(context.into());
+        completed.owner = Some(owner);
+        setup.update(completed).unwrap();
+        let setup_record = setup.state().unwrap();
+        drop(custody);
+        drop(setup);
+
+        let endpoints = [root.join("unused-a"), root.join("unused-b")];
+        let (mut catalog, session) = NativeCatalog::begin_opening()
+            .open_source(&destination, vault, credential(), endpoints.clone())
+            .unwrap();
+        let peer = SigningKey::from_bytes(&[3; 32]).verifying_key().to_bytes();
+        let providers = CatalogProviders {
+            endpoints: endpoints.clone(),
+            identities: [1, 2].map(|index| Provider {
+                service: [index + 20; 32],
+                key: SigningKey::from_bytes(&[index; 32])
+                    .verifying_key()
+                    .to_bytes(),
+            }),
+            network: context.network,
+            capabilities: [Vec::new(), Vec::new()],
+        };
+        let original = catalog
+            .preview_enrollment(&session, providers, peer)
+            .unwrap();
+        let (expected_generation, expected_digest) = original.initial_catalog().unwrap();
+        crate::local_vault::fail_next_selection();
+        assert!(
+            catalog
+                .enroll(&session, original, credential(), false)
+                .is_err()
+        );
+        drop(catalog);
+
+        let current = destination.join("vault-v1/CURRENT");
+        let candidate = destination.join("vault-v1/CANDIDATE");
+        let selected_before = fs::read(&current).unwrap();
+        let retained_candidate = fs::read(&candidate).unwrap();
+        let selected_setup = || {
+            NativeSetup::open_password_create(
+                &locator,
+                &destination,
+                INSTALLED_PASSWORD_SLOT,
+                context,
+                installation,
+            )
+            .unwrap()
+        };
+        assert!(selected_setup().open_created_root(credential()).is_err());
+        let never_review = |_| panic!("must refuse before review");
+        assert!(selected_setup().resume_created_catalog_custody_inner(
+            [17; 32], context, credential(), never_review,
+        ).is_err());
+        assert!(
+            selected_setup()
+                .resume_created_catalog_custody_inner(
+                    installation,
+                    context,
+                    installed_password(b"wrong"),
+                    never_review,
+                )
+                .is_err()
+        );
+        fs::write(&candidate, b"damaged candidate").unwrap();
+        assert!(
+            selected_setup()
+                .resume_created_catalog_custody_inner(
+                    installation,
+                    context,
+                    credential(),
+                    never_review,
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(&current).unwrap(), selected_before);
+        fs::write(&candidate, &retained_candidate).unwrap();
+
+        let cancelled = selected_setup().resume_created_catalog_custody_inner(
+            installation,
+            context,
+            credential(),
+            |review| {
+                assert_eq!(
+                    (review.catalog_generation, review.catalog_digest),
+                    (expected_generation, expected_digest)
+                );
+                Err(WalletError::RecoveryGuarded)
+            },
+        );
+        assert!(cancelled.is_err());
+        assert_eq!(fs::read(&current).unwrap(), selected_before);
+        assert_eq!(fs::read(&candidate).unwrap(), retained_candidate);
+        let revoked = selected_setup();
+        let life = revoked.lifecycle_handle();
+        assert!(
+            revoked
+                .resume_created_catalog_custody_inner(installation, context, credential(), |_| {
+                    life.lock();
+                    Ok(())
+                },)
+                .is_err()
+        );
+        assert_eq!(fs::read(&current).unwrap(), selected_before);
+        assert_eq!(fs::read(&candidate).unwrap(), retained_candidate);
+
+        selected_setup()
+            .resume_created_catalog_custody_inner(installation, context, credential(), |review| {
+                assert_eq!(
+                    (review.catalog_generation, review.catalog_digest),
+                    (expected_generation, expected_digest)
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert!(!candidate.exists());
+        assert_eq!(fs::read(&current).unwrap(), retained_candidate);
+        assert!(
+            selected_setup()
+                .resume_created_catalog_custody_inner(
+                    installation,
+                    context,
+                    credential(),
+                    never_review,
+                )
+                .is_err()
+        );
+        let mut reopened = selected_setup();
+        let custody = reopened.open_created_root(credential()).unwrap();
+        assert_eq!(custody.generation(), base + 1);
+        assert!(reopened.state().unwrap() == setup_record);
+        assert_eq!(reopened.public_owner(&custody).unwrap(), owner);
+        let catalog = custody.continuity_catalog().unwrap();
+        let accounts = catalog.accounts().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert!(accounts[0].path == allocation.path);
+        assert!(catalog.recovery_allocation(allocation.path).unwrap() == Some(&allocation));
+        drop(catalog);
+        drop(custody);
+        let (catalog, session) = NativeCatalog::begin_opening()
+            .open_source(&destination, vault, credential(), endpoints)
+            .unwrap();
+        assert!(catalog.source_enrollment(&session).unwrap() == SourceEnrollment::ProvidersPending);
+        drop(catalog);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(feature = "pndr-local-network-candidate")]
     #[test]
     fn installed_password_interruption_preserves_exact_setup_and_fixed_slot() {
@@ -2265,6 +2546,17 @@ mod tests {
         assert!(
             select()
                 .open_created_root(installed_password(replacement))
+                .is_err()
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            select()
+                .resume_created_catalog_custody_inner(
+                    installation,
+                    context,
+                    installed_password(old),
+                    |_| panic!("an unrelated password candidate must refuse before Catalog review"),
+                )
                 .is_err()
         );
         assert!(resume([19; 32], old, replacement).is_err());

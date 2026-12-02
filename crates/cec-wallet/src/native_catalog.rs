@@ -254,6 +254,15 @@ pub enum SourceEnrollment {
     ProvidersPending,
     Enrolled,
 }
+
+/// Private native review of an already admitted local enrollment candidate.
+/// Its provider enrollment is a separate retained original.
+#[cfg(all(feature = "pndr-local-network-candidate", target_os = "linux"))]
+pub struct SourceEnrollmentCustodyReview {
+    pub catalog_generation: u64,
+    pub catalog_digest: Id,
+    pub enrollment: Id,
+}
 pub struct CatalogRecoveryAction {
     approval: ActionPreview,
     binding: Id,
@@ -387,6 +396,116 @@ impl Custody {
         }
     }
 }
+fn read_journal(
+    directory: &Path,
+    key: &SelectedRecordKey,
+    continuity: Option<CatalogContinuity>,
+) -> Result<(Journal, u64)> {
+    let mut journal = if let Some(c) = continuity {
+        Journal {
+            version: 1,
+            secret: c.device_secret,
+            enrollment: c.enrollment.clone(),
+            enrollment_payload: None,
+            recovery: c.recovery_secret,
+            floor: floor_decode(&c.selected)?,
+            pending: None,
+            follow_on: None,
+            follow_on_import: None,
+            recovery_draft: None,
+            custody_save: None,
+        }
+    } else {
+        Journal {
+            version: 1,
+            secret: random()?,
+            enrollment: vec![],
+            enrollment_payload: None,
+            recovery: None,
+            floor: None,
+            pending: None,
+            follow_on: None,
+            follow_on_import: None,
+            recovery_draft: None,
+            custody_save: None,
+        }
+    };
+    let anchored_enrollment = journal.enrollment.clone();
+    let anchored_recovery = journal.recovery;
+    let anchored_floor = journal.floor;
+    let anchored_secret = if !anchored_enrollment.is_empty() {
+        Some(journal.secret)
+    } else {
+        None
+    };
+    let mut sequence = 0u64;
+    loop {
+        let path = directory.join(format!("native-catalog-{sequence:016x}.enc"));
+        if !files::exists(&path)? {
+            break;
+        }
+        let raw = files::read(
+            &path,
+            MAX_JOURNAL_BYTES + crate::protected_records::OVERHEAD,
+        )?;
+        let plain = key
+            .open(
+                &path,
+                RecordPurpose::CatalogContinuity,
+                &raw,
+                MAX_JOURNAL_BYTES,
+            )
+            .map_err(refused)?;
+        let next: Journal = serde_json::from_slice(&plain).map_err(refused)?;
+        next.validate_bounds()?;
+        if next.version != 1 || (sequence > 0 && next.secret != journal.secret) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        journal = next;
+        sequence = sequence.checked_add(1).ok_or(WalletError::Limit)?;
+    }
+    if let Some((index, head)) = anchored_floor {
+        if journal
+            .floor
+            .is_none_or(|(next, next_head)| next < index || (next == index && next_head != head))
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+    }
+    if let Some(secret) = anchored_secret {
+        if journal.secret != secret
+            || (!journal.enrollment.is_empty() && journal.enrollment != anchored_enrollment)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if journal.enrollment.is_empty() {
+            journal.enrollment = anchored_enrollment;
+            journal.recovery = anchored_recovery;
+        }
+    }
+    Ok((journal, sequence))
+}
+
+fn write_journal(
+    directory: &Path,
+    key: &SelectedRecordKey,
+    sequence: u64,
+    journal: &Journal,
+) -> Result<()> {
+    journal.validate_bounds()?;
+    let path = directory.join(format!("native-catalog-{sequence:016x}.enc"));
+    let raw = Zeroizing::new(serde_json::to_vec(journal).map_err(refused)?);
+    let sealed = key
+        .seal(
+            &path,
+            RecordPurpose::CatalogContinuity,
+            &raw,
+            MAX_JOURNAL_BYTES,
+        )
+        .map_err(refused)?;
+    files::publish_new(&path, &sealed)
+}
+
 fn floor_decode(raw: &[u8]) -> Result<Option<(u64, Id)>> {
     if raw.is_empty() {
         return Ok(None);
@@ -449,6 +568,81 @@ pub struct NativeCatalog {
     installed_source: Option<opening::InstalledSource>,
 }
 impl NativeCatalog {
+    #[cfg(all(feature = "pndr-local-network-candidate", target_os = "linux"))]
+    pub(crate) fn resume_source_enrollment_candidate(
+        source: &mut ProtectedSetup,
+        directory: &Path,
+        network: Id,
+        current: &Credential<'_>,
+        approve: impl FnOnce(SourceEnrollmentCustodyReview) -> Result<()>,
+    ) -> Result<()> {
+        let key = source.catalog_record_key()?;
+        if source.catalog_continuity()?.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let (mut journal, sequence) = read_journal(directory, &key, None)?;
+        let (mutation, base) = journal.custody_save.ok_or(WalletError::RecoveryGuarded)?;
+        let recovery = journal.recovery.ok_or(WalletError::RecoveryGuarded)?;
+        if sequence == 0
+            || journal.floor.is_some()
+            || journal.pending.is_some()
+            || journal.follow_on.is_some()
+            || journal.follow_on_import.is_some()
+            || journal.recovery_draft.is_some()
+            || source.generation() != base
+            || source.pending_catalog_mutation()? != Some(mutation)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let enrollment = Enrollment::authenticate(&journal.enrollment).map_err(refused)?;
+        if enrollment.network != network
+            || enrollment.writer
+                != SigningKey::from_bytes(&journal.secret)
+                    .verifying_key()
+                    .to_bytes()
+            || enrollment.recovery != SigningKey::from_bytes(&recovery).verifying_key().to_bytes()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        source.check_catalog_enrollment(&enrollment)?;
+        let lineage = enrollment.identity().map_err(refused)?;
+        let payload = journal
+            .enrollment_payload
+            .as_deref()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let mut catalog = source.continuity_catalog()?;
+        if catalog.lineage().map_err(refused)? != Some(lineage) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        // The marker is already selected under this lease. The owning guard
+        // verifies the retained ciphertext and semantic body without writing.
+        catalog
+            .guard_enrollment_payload(&enrollment, payload)
+            .map_err(refused)?;
+        source.resume_catalog_continuity_reviewed(
+            mutation,
+            base,
+            current,
+            CatalogContinuity {
+                version: 1,
+                enrollment: journal.enrollment.clone(),
+                device_secret: journal.secret,
+                recovery_secret: journal.recovery,
+                selected: Vec::new(),
+                pending: None,
+            },
+            || {
+                approve(SourceEnrollmentCustodyReview {
+                    catalog_generation: enrollment.initial.generation,
+                    catalog_digest: enrollment.initial.digest,
+                    enrollment: lineage,
+                })
+            },
+        )?;
+        journal.custody_save = None;
+        write_journal(directory, &key, sequence, &journal)
+    }
+
     pub(crate) fn open_source(
         directory: &Path,
         id: Id,
@@ -967,87 +1161,7 @@ impl NativeCatalog {
         endpoints: [PathBuf; 2],
         continuity: Option<CatalogContinuity>,
     ) -> Result<(Self, Session)> {
-        let mut journal = if let Some(c) = continuity {
-            Journal {
-                version: 1,
-                secret: c.device_secret,
-                enrollment: c.enrollment.clone(),
-                enrollment_payload: None,
-                recovery: c.recovery_secret,
-                floor: floor_decode(&c.selected)?,
-                pending: None,
-                follow_on: None,
-                follow_on_import: None,
-                recovery_draft: None,
-                custody_save: None,
-            }
-        } else {
-            Journal {
-                version: 1,
-                secret: random()?,
-                enrollment: vec![],
-                enrollment_payload: None,
-                recovery: None,
-                floor: None,
-                pending: None,
-                follow_on: None,
-                follow_on_import: None,
-                recovery_draft: None,
-                custody_save: None,
-            }
-        };
-        let anchored_enrollment = journal.enrollment.clone();
-        let anchored_recovery = journal.recovery;
-        let anchored_floor = journal.floor;
-        let anchored_secret = if !anchored_enrollment.is_empty() {
-            Some(journal.secret)
-        } else {
-            None
-        };
-        let mut sequence = 0u64;
-        loop {
-            let path = directory.join(format!("native-catalog-{sequence:016x}.enc"));
-            if !files::exists(&path)? {
-                break;
-            }
-            let raw = files::read(
-                &path,
-                MAX_JOURNAL_BYTES + crate::protected_records::OVERHEAD,
-            )?;
-            let plain = key
-                .open(
-                    &path,
-                    RecordPurpose::CatalogContinuity,
-                    &raw,
-                    MAX_JOURNAL_BYTES,
-                )
-                .map_err(refused)?;
-            let next: Journal = serde_json::from_slice(&plain).map_err(refused)?;
-            next.validate_bounds()?;
-            if next.version != 1 || (sequence > 0 && next.secret != journal.secret) {
-                return Err(WalletError::RecoveryGuarded);
-            }
-            journal = next;
-            sequence = sequence.checked_add(1).ok_or(WalletError::Limit)?;
-        }
-        if let Some((index, head)) = anchored_floor {
-            if journal.floor.is_none_or(|(next, next_head)| {
-                next < index || (next == index && next_head != head)
-            }) {
-                return Err(WalletError::RecoveryGuarded);
-            }
-        }
-        if let Some(secret) = anchored_secret {
-            if journal.secret != secret
-                || (!journal.enrollment.is_empty() && journal.enrollment != anchored_enrollment)
-            {
-                return Err(WalletError::RecoveryGuarded);
-            }
-            if journal.enrollment.is_empty() {
-                journal.enrollment = anchored_enrollment;
-                journal.recovery = anchored_recovery;
-            }
-        }
+        let (journal, sequence) = read_journal(directory, &key, continuity)?;
         if !journal.enrollment.is_empty() {
             custody.check(&Enrollment::authenticate(&journal.enrollment).map_err(refused)?)?;
         }
@@ -1088,21 +1202,7 @@ impl NativeCatalog {
             return Err(WalletError::RecoveryGuarded);
         }
         self.poisoned = true;
-        self.journal.validate_bounds()?;
-        let path = self
-            .directory
-            .join(format!("native-catalog-{:016x}.enc", self.sequence));
-        let raw = Zeroizing::new(serde_json::to_vec(&self.journal).map_err(refused)?);
-        let sealed = self
-            .key
-            .seal(
-                &path,
-                RecordPurpose::CatalogContinuity,
-                &raw,
-                MAX_JOURNAL_BYTES,
-            )
-            .map_err(refused)?;
-        files::publish_new(&path, &sealed)?;
+        write_journal(&self.directory, &self.key, self.sequence, &self.journal)?;
         self.sequence = self.sequence.checked_add(1).ok_or(WalletError::Limit)?;
         self.poisoned = false;
         Ok(())

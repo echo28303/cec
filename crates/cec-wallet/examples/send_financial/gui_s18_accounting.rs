@@ -304,6 +304,7 @@ fn save_s25_recovery_inputs(
     let trust = root().join("trust");
     put(&trust.join("change-bundle"), &inputs.change_bundle);
     put(&trust.join("receiver-endpoint-evidence"), &inputs.receiver_evidence);
+    save("trust/source-financial-writer.json", &inputs.source_writer_evidence);
     save(
         "trust/source-recovery-public-projection.json",
         &json!({

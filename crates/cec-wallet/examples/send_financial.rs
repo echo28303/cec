@@ -692,7 +692,7 @@ fn main() {
                 phase.get(1).map(String::as_str),
                 Some(
                     "gui-s25-audit" | "gui-s25-source-audit" | "gui-s25-source-catalog"
-                        | "gui-s25-create-recovered-trust"
+                        | "gui-s25-create-recovered-trust" | "gui-s25-recovered-audit"
                 )
             ));
         if uses_peer_password {

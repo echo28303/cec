@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import fcntl
+import os
 import re
 import secrets
+import subprocess
 import time
 from pathlib import Path
 
@@ -33,6 +35,10 @@ NATIVE_ARTIFACTS = {
     "coordinator": "s17-coordinator",
     "initial_receiver": "s17-coordinator",
     "receiver_archive_opener": "s17-archive-owner",
+}
+RECOVERY_TOOLS = {
+    "crypto": "f848116a02e26c2f2862e3a3e9b95d25f1e75b5d9d9c289724c385234d8698c9",
+    "scopes": "35a7ad289a46d813b1ac43db55ec7486f9290166f42309f3eec48f25a119fc46",
 }
 
 
@@ -112,6 +118,9 @@ def check_selection(owner, selected, build):
                   ("archive", "verifier", "receiver_archive_opener", "coordinator", "initial_receiver")}) == 5,
          "S25_DISTINCT_ARCHIVE_AND_REDUCED_RECEIVER_EXECUTION")
     store = Store(selected["artifact_export"], create=False)
+    for name, digest in RECOVERY_TOOLS.items():
+        need(selected["qualification"]["recovery_tools"][name] ==
+             {"path": str(store.verify(digest)), "sha256_hex": digest}, "S25_EXACT_RECOVERY_TOOL")
     need(store.verify(purpose["receiver_archive_opener"]["sha256_hex"])
          == Path(purpose["receiver_archive_opener"]["path"]), "S25_RECEIVER_ARCHIVE_OBJECT")
     app = purpose["ordinary_app"]
@@ -178,6 +187,7 @@ def seal(owner, args):
             "initial_action_seconds": INITIAL_SECONDS, "payer_action_seconds": SERVICE_SECONDS,
             "retained_role_selection_sha256": RETAINED_ROLE_SELECTION,
             "controller_sha256": owner.digest(Path(__file__)), "receiver_archive_opener": pin("receiver_archive_opener"),
+            "recovery_tools": {name: owner.file_pin(store.verify(digest)) for name, digest in RECOVERY_TOOLS.items()},
             "ordinary_app": {"executable": owner.file_pin(args.ordinary_app), "binding_path": str(binding),
                              "binding_sha256": owner.digest(binding)},
         },
@@ -194,7 +204,49 @@ def check_writer(account):
         need(not (account / "actor.sock").exists(), "S25_NATIVE_WRITER_JOINED")
 
 
-def publish_operational(owner, selected, history, peer, setup, pin, *, cold=False):
+def recovered_auditor(owner, selected, selection):
+    native, trust = ROOT / "native", ROOT / "trust"
+    files = [
+        ROOT / "selection.json", ROOT / "clock", ROOT / "history", ROOT / "funding-origin",
+        ROOT / "s25-source-stopped-accounting.json",
+        native / "profile", native / "engine-genesis.json", native / "pndr-local-authorization.json",
+        native / "bin/cec-engine-observer",
+        trust / "operational-cold.json", trust / "source-financial-writer.json",
+        trust / "source-catalog-current.json", trust / "recovered-audit-password", selection,
+        *(ROOT / "q" / name for name in ("c.sock", "sa/m.sock", "sb/m.sock")),
+    ]
+    permit = read_json(native / "pndr-local-authorization.json")
+    files += [Path(node["engine_config_path"]) for node in permit["nodes"]]
+    for path in tuple(files):
+        if path.name == "config.toml":
+            files.append(path.with_name("genesis.json"))
+    scratch = trust / "recovered-audit-scratch"
+    scratch.mkdir(mode=0o700)
+    result = ROOT / "s25-recovered-stopped-accounting.json"
+    output = trust / "recovered-audit-output"
+    output.mkdir(mode=0o700)
+    command = ["/usr/bin/bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--proc", "/proc",
+               "--dev", "/dev", "--tmpfs", str(owner.PROJECTION), "--perms", "0700", "--tmpfs", str(ROOT)]
+    for path in files:
+        command += ["--ro-bind", str(path), str(path)]
+    for path in (scratch, output):
+        command += ["--bind", str(path), str(path)]
+    command += ["--bind", str(ROOT / "recovered-backing/destination"), str(ROOT / "desktop/destination")]
+    # The helper writes its evidence in the isolated root. Bind a fresh output
+    # directory at a separate path and move the one checked record out with a
+    # local shell after the owning read completes.
+    image = selected["executable"]["path"]
+    script = '"$1" "$2" --phase gui-s25-recovered-audit "$3" && /usr/bin/mv -- "$4" "$5"'
+    with (ROOT / "recovered-audit.log").open("xb") as log:
+        child = subprocess.Popen([*command, "--", "/usr/bin/bash", "-ec", script, "s25", image,
+                                  str(ROOT / "selection.json"), owner.digest(selection), str(result),
+                                  str(output / result.name)],
+                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                 start_new_session=True)
+    return child, output / result.name
+
+
+def publish_operational(owner, selected, peer, setup, pin, phase):
     trust = ROOT / "trust"
     live_authorization = ROOT / "admission/live-authorization.json"
     permit = read_json(live_authorization)
@@ -236,7 +288,7 @@ def publish_operational(owner, selected, history, peer, setup, pin, *, cold=Fals
     })
     chain_trust = {"pin": owner.file_pin(pin), "guard": str(trust / "recovered-q-guard"),
                    "history": str(ROOT / "history")}
-    if cold:
+    if phase in ("resume", "cold"):
         manifest = read_json(trust / "operational-restore.json")
         manifest.update({"companion_opener": None, "receiver_endpoint_evidence": None,
                          "receiver_archive_opener": None, "chain_trust": chain_trust})
@@ -256,13 +308,12 @@ def publish_operational(owner, selected, history, peer, setup, pin, *, cold=Fals
             "recipient_bundle": owner.file_pin(trust / "recipient-bundle"), "change_bundle": change,
             "chain_trust": chain_trust,
         }
-    phase = "cold" if cold else "restore"
     path = trust / f"operational-{phase}.json"
     owner.publish(path, manifest, mode=0o400)
     context = [permit[name] for name in ("network_id_hex", "config_hash_hex", "proof_profile_id_hex", "genesis_hash_hex")]
     owner.publish(ROOT / "exchange" / f"native-{phase}-ready.json", {
         "schema": "cec-wallet-gui-s25-operational-ready-v1", "operational": owner.file_pin(path),
-        "chain_height": history.last, "context": context, "valid_until": account["required_until"],
+        "chain_height": read_json(pin)["header_height"], "context": context, "valid_until": account["required_until"],
         "source_catalog_sha256": owner.digest(trust / "source-catalog-current.json"),
     })
 
@@ -345,21 +396,33 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
     check_writer(ROOT / "desktop/source/account")
     join("source-catalog", custody="installed")
 
-    def latest_independent_pin(after=0):
-        while history.last <= after or not history.fresh_successor(history.last):
+    def independent_pin(height=None):
+        while history.last < (height or 1) or not history.fresh_successor(history.last):
             if stop.exists():
                 return None
             pump()
             time.sleep(0.25)
-        history.save_pin(history.last)
-        return ROOT / "native" / f"independent-pin-{history.last}.json"
+        cutoff = height or history.last
+        history.save_pin(cutoff)
+        return ROOT / "native" / f"independent-pin-{cutoff}.json"
 
-    warm_pin = latest_independent_pin()
-    if warm_pin is None:
+    restore_pin = independent_pin()
+    if restore_pin is None:
         return
-    warm_height = history.last
-    join("create-recovered-trust", warm_height, owner.digest(warm_pin), custody=None)
-    publish_operational(owner, selected, history, peer, setup, warm_pin)
+    publish_operational(owner, selected, peer, setup, restore_pin, "restore")
+    fenced = exchange / "recovered-fence-joined.json"
+    if not wait_for(fenced):
+        return
+    fence = read_json(fenced)
+    need(fence["actor_socket_absent"] is True and fence["writer_lock_released"] is True
+         and type(fence["verified_height"]) is int and fence["verified_height"] >= funding["signed_successor"],
+         "S25_JOINED_ORIGINAL_FENCE_AT_VERIFIED_FUNDING_CUT")
+    resume_height = fence["verified_height"] + 1
+    resume_pin = independent_pin(resume_height)
+    if resume_pin is None:
+        return
+    join("create-recovered-trust", resume_height, owner.digest(resume_pin), custody=None)
+    publish_operational(owner, selected, peer, setup, resume_pin, "resume")
     staged = exchange / "onward-review-staged.json"
     if not wait_for(staged):
         return
@@ -410,15 +473,73 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
         "schema": "cec-wallet-gui-s25-onward-peer-available-v1", "transaction_id": transaction,
         "amount_atoms": "10", "audit_sha256": owner.digest(receipt),
     })
-    if not wait_for(exchange / "recovered-warm-joined.json"):
+    warm = exchange / "recovered-warm-joined.json"
+    if not wait_for(warm):
         return
-    cold_pin = latest_independent_pin(after=max(height, warm_height))
+    stopped = read_json(warm)
+    need(stopped["actor_socket_absent"] is True and stopped["writer_lock_released"] is True
+         and type(stopped["verified_height"]) is int and stopped["verified_height"] >= height,
+         "S25_JOINED_WARM_WRITER_AT_EXACT_SIGNED_ORIGINAL")
+    cold_pin = independent_pin(stopped["verified_height"] + 1)
     if cold_pin is None:
         return
-    publish_operational(owner, selected, history, peer, setup, cold_pin, cold=True)
+    publish_operational(owner, selected, peer, setup, cold_pin, "cold")
+    cold_joined = exchange / "recovered-cold-joined.json"
+    if not wait_for(cold_joined):
+        return
+    cold = read_json(cold_joined)
+    need(cold["actor_socket_absent"] is True and cold["writer_lock_released"] is True
+         and cold["restore_operation"] == stopped["restore_operation"]
+         and cold["writer_generation"] == stopped["writer_generation"]
+         and cold["payment"]["original_id"] == original["original_id"]
+         and cold["payment"]["transaction_id"] == transaction
+         and history.monetary_counts() == owner.s07.expected_counters(2),
+         "S25_EXACT_SETTLED_ORIGINAL_AFTER_DESTINATION_ONLY_COLD_JOIN")
+    trust = ROOT / "trust"
+    audit_selection = trust / "recovered-audit-selection.json"
+    owner.publish(audit_selection, {
+        "schema": "cec-wallet-gui-s25-recovered-audit-selection-v1",
+        "operational_sha256": owner.digest(trust / "operational-cold.json"),
+        "saved_package_sha256": backup["saved_package"],
+        "source_audit_sha256": owner.digest(source_audit),
+        "source_writer_sha256": owner.digest(trust / "source-financial-writer.json"),
+        "source_catalog_sha256": owner.digest(trust / "source-catalog-current.json"),
+        "original": original["original_id"], "candidate": transaction,
+        **selected["qualification"]["recovery_tools"],
+    })
+    auditor, audited = recovered_auditor(owner, selected, audit_selection)
+    try:
+        owner.wait_join(auditor, "recovered-audit", pump)
+    finally:
+        if auditor.poll() is None:
+            auditor.terminate()
+            auditor.wait()
+    recovered_audit = ROOT / "s25-recovered-stopped-accounting.json"
+    owner.publish(recovered_audit, owner.owner_file(audited, 1 << 20))
+    owner.publish(ROOT / "s25-native-qualified.json", {
+        "schema": "cec-wallet-gui-s25-native-qualification-v1",
+        "selection_sha256": expected, "funding_original": funding["candidate"], "settled_original": original["original_id"],
+        "settled_candidate": transaction, "settlement_height": height, "signed_accounting_sha256": owner.digest(signed),
+        "native_recovered_audit_sha256": owner.digest(recovered_audit), "peer_available_sha256": owner.digest(receipt),
+        "cold_join_sha256": owner.digest(cold_joined),
+    })
     while not stop.exists():
         pump()
         time.sleep(0.25)
+
+
+def finish_stopped(owner, ctl, lab, native, history):
+    cut = history.last - 1
+    path = ctl.invoke(lab, [native.binary("generator"), "__replay", owner.NATIVE, owner.HISTORY, cut],
+                      "s25-final-stopped-replay", 300)
+    report = read_json(path)
+    qualification = read_json(ROOT / "s25-native-qualified.json")
+    need(report["height"] == cut and report["native_tip_hex"] == history.checkpoint_hash(cut)
+         and report["state_hash_hex"] == history.checkpoint_state(cut)
+         and report["operation_count"] == 2 and report["monetary_records_complete"]
+         and [row["transaction"] for row in report["monetary_records"]]
+         == [qualification["funding_original"], qualification["settled_candidate"]],
+         "S25_FINAL_STOPPED_INDEPENDENT_SIGNED_REPLAY")
 
 
 COMMANDS = {"seal-s25": seal}

@@ -34,6 +34,21 @@ impl ProtectedSetup {
         current: &Credential<'_>,
         continuity: CatalogContinuity,
     ) -> Result<()> {
+        self.resume_catalog_continuity_reviewed(mutation, base, current, continuity, || Ok(()))
+    }
+
+    pub(crate) fn pending_catalog_mutation(&self) -> Result<Option<Id>> {
+        self.vault.pending_payload_mutation().map_err(vault_error)
+    }
+
+    pub(crate) fn resume_catalog_continuity_reviewed(
+        &mut self,
+        mutation: Id,
+        base: u64,
+        current: &Credential<'_>,
+        continuity: CatalogContinuity,
+        admit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         continuity.validate_bounds()?;
         let enrollment = Enrollment::authenticate(&continuity.enrollment)
             .map_err(|_| WalletError::RecoveryGuarded)?;
@@ -53,7 +68,7 @@ impl ProtectedSetup {
                 if old_bytes.as_slice() != new_bytes.as_slice() {
                     return Err(vault::Error::Invalid);
                 }
-                Ok(())
+                admit().map_err(|_| vault::Error::Authentication)
             })
             .map_err(vault_error)
     }
