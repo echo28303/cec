@@ -2647,6 +2647,9 @@ def launch_namespace(root, main, memory, selected, expected, *, record=None):
     if s25.is_selected(selected):
         opener = selected["qualification"]["receiver_archive_opener"]["path"]
         cmd += ["--ro-bind", opener, opener]
+        for pin in selected["qualification"]["recovery_tools"].values():
+            exact = pin["path"]
+            cmd += ["--ro-bind", exact, exact]
         if record is not None and s25.is_reattach(record.name):
             helper = read_json(record / "selection.json")["peer_executable"]["path"]
             cmd += ["--ro-bind", helper, helper]

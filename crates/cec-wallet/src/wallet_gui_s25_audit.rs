@@ -210,6 +210,8 @@ struct AuditSelection {
     scopes: PinnedFile,
     #[serde(default)]
     stopped_original: Option<StoppedOriginal>,
+    #[serde(default)]
+    retained_terminal: Option<RetainedTerminal>,
 }
 
 #[derive(Deserialize)]
@@ -220,6 +222,54 @@ struct StoppedOriginal {
     signed_hash: String,
     #[serde(default)]
     prior_owning_audit_sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetainedTerminal {
+    prior_owning_audit_sha256: String,
+    publication_sha256: Vec<String>,
+}
+
+/// Authenticate the exact retained publication succession under the same
+/// FENCE successor. This read never establishes live provider authority.
+fn check_retained_terminal_publications(
+    trust: &Path,
+    selected: &RetainedTerminal,
+    previous: &Value,
+    pair: &Pair,
+    fence: &Committed,
+    head: &OpenedJointHead,
+) -> Result<()> {
+    require(!selected.publication_sha256.is_empty())?;
+    let (generation, session) = pndr_owner_restore::epoch(fence)?;
+    let mut previous_head = id(field(previous, "private_head")?)?;
+    let mut leaves = std::collections::BTreeSet::new();
+    let mut last = None;
+    for (position, digest) in selected.publication_sha256.iter().enumerate() {
+        let path = trust.join(format!("retained-terminal-publication-{position}"));
+        let raw = pinned(&path, digest)?;
+        let certificate = pndr_owner_restore::committed(&raw, pair)?;
+        let statement = certificate.statement();
+        require(
+            statement.kind == publication::PUBLISH
+                && (statement.generation, statement.session) == (generation, session)
+                && leaves.insert(statement.native.head),
+        )?;
+        if position == 0 {
+            require(statement.native.head == previous_head)?;
+        } else {
+            require(statement.native.parent == previous_head)?;
+        }
+        previous_head = statement.native.head;
+        last = Some(statement.native.clone());
+    }
+    let terminal = last.ok_or(WalletError::RecoveryGuarded)?;
+    require(
+        terminal.head == head.selection_hash().map_err(refused)?
+            && terminal.private_manifest == head.private_manifest_hash().map_err(refused)?
+            && terminal.public_record == head.public_record_hash().map_err(refused)?,
+    )
 }
 
 fn require_source_denial(root: &Path) -> Result<()> {
@@ -547,20 +597,27 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
     )?)
     .map_err(refused)?;
     let original_only = selection.stopped_original.is_some();
-    require(if original_only {
-        selection.schema == "cec-wallet-gui-s25-stopped-original-audit-selection-v1"
-            && selection.candidate.is_empty()
-    } else {
-        selection.schema == "cec-wallet-gui-s25-recovered-audit-selection-v1"
+    require(match (original_only, selection.retained_terminal.is_some()) {
+        (true, false) => {
+            selection.schema == "cec-wallet-gui-s25-stopped-original-audit-selection-v1"
+                && selection.candidate.is_empty()
+        }
+        (false, true) => {
+            selection.schema == "cec-wallet-gui-s25-retained-terminal-audit-selection-v1"
+        }
+        (false, false) => selection.schema == "cec-wallet-gui-s25-recovered-audit-selection-v1",
+        (true, true) => false,
     })?;
     let mark = |stage| {
-        if original_only {
+        if original_only || selection.retained_terminal.is_some() {
             eprintln!("S25_STOPPED_ORIGINAL stage={stage}");
         }
     };
     mark("selection");
-    let historical = selection.stopped_original.as_ref()
+    let prior_audit = selection.stopped_original.as_ref()
         .and_then(|value| value.prior_owning_audit_sha256.as_deref())
+        .or_else(|| selection.retained_terminal.as_ref().map(|value| value.prior_owning_audit_sha256.as_str()));
+    let historical = prior_audit
         .map(|digest| object(&trust.join("prior-stopped-original-accounting.json"), digest))
         .transpose()?;
     if let Some(prior) = &historical {
@@ -578,6 +635,17 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
                     .all(|path| matches!(std::fs::symlink_metadata(path), Err(error)
                         if error.kind() == std::io::ErrorKind::NotFound)),
         )?;
+        if selection.retained_terminal.is_some() {
+            let payment = &prior["payment"];
+            require(
+                prior["provider_challenged_in_this_audit"] == true
+                    && payment["candidate"] == selection.candidate
+                    && payment["proof_dispatched"] == true
+                    && payment["initial_protection_established"] == true
+                    && payment["submission_acknowledgement_retained"] == true
+                    && payment["source_input_locks"].as_u64() == Some(0),
+            )?;
+        }
     }
     let operational = object(
         &trust.join(if original_only { "operational-original-audit.json" } else { "operational-cold.json" }),
@@ -759,20 +827,28 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
     let deadline = Instant::now() + Duration::from_secs(180);
     let _scope = cec_abci::pndr_transport::request_deadline_scope(deadline);
     if let Some(previous) = &historical {
-        let checked = selection.stopped_original.as_ref().ok_or(WalletError::RecoveryGuarded)?;
         let prior_height = previous["payment"]["independent_signed_height"]
             .as_u64()
             .filter(|height| *height > 0)
             .ok_or(WalletError::RecoveryGuarded)?;
         require(
-            previous["private_head"] == hex::encode(private)
-                && previous["restore_operation"] == hex::encode(restore)
+            previous["restore_operation"] == hex::encode(restore)
                 && previous["fence_sha256"] == hex::encode(hash(&fence_bytes))
                 && previous["writer_generation"] == writer_generation
                 && previous["saved_package_sha256"] == selection.saved_package_sha256
-                && previous["source_writer_sha256"] == selection.source_writer_sha256
-                && prior_height <= checked.signed_height,
+                && previous["source_writer_sha256"] == selection.source_writer_sha256,
         )?;
+        if let Some(retained) = &selection.retained_terminal {
+            require(prior_height <= head.replay_height().map_err(refused)?)?;
+            check_retained_terminal_publications(&trust, retained, previous, &pair, &fence, head)?;
+            mark("retained_publications_verified");
+        } else {
+            let checked = selection.stopped_original.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+            require(
+                previous["private_head"] == hex::encode(private)
+                    && prior_height <= checked.signed_height,
+            )?;
+        }
     } else {
         let reader = reader(env, &evidence, &pair)?;
         let worker = &binding.workers["verifier"];
@@ -791,6 +867,14 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
     } else {
         recovered_payment(store, view, env, &source, &selection, recipient, expected.trust.receive_root, deadline)?
     };
+    if selection.retained_terminal.is_some() {
+        let prior = &historical.as_ref().ok_or(WalletError::RecoveryGuarded)?["payment"];
+        require(
+            payment["candidate"] == prior["candidate"]
+                && payment["request_sha256"] == prior["request_sha256"]
+                && payment["inclusion_height"] == prior["signed_inclusion_height"],
+        )?;
+    }
     let mut report = json!({
         "schema": if original_only { "cec-wallet-gui-s25-stopped-original-accounting-v1" }
                   else { "cec-wallet-gui-s25-recovered-stopped-accounting-v1" },
@@ -802,10 +886,11 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
         "payment": payment, "financial_dispatches": 0, "new_proofs": 0, "actor_started": false,
         "auditor_pid": std::process::id(),
     });
-    if let Some(digest) = selection.stopped_original.as_ref()
-        .and_then(|checked| checked.prior_owning_audit_sha256.as_deref())
-    {
+    if let Some(digest) = prior_audit {
         report["prior_owning_audit_sha256"] = json!(digest);
+    }
+    if let Some(retained) = &selection.retained_terminal {
+        report["retained_terminal_publications"] = json!(retained.publication_sha256);
     }
     report.as_object_mut().ok_or(WalletError::Artifact)?
         .extend(catalog_facts.as_object().ok_or(WalletError::Artifact)?.clone());
