@@ -218,6 +218,8 @@ struct StoppedOriginal {
     quote_id: String,
     signed_height: u64,
     signed_hash: String,
+    #[serde(default)]
+    prior_owning_audit_sha256: Option<String>,
 }
 
 fn require_source_denial(root: &Path) -> Result<()> {
@@ -478,6 +480,17 @@ fn stopped_original(
     require(scanned.iter().all(|(locked, _)| *locked == input))?;
     let outbox = store.pndr_outbox(&command)?;
     let release = store.pndr_submission_acknowledgment(&command, outbox.as_ref())?;
+    let mut retained_delivery_frames = 0;
+    if let Some(outbox) = &outbox {
+        for position in 0..outbox.outputs.len() {
+            if store
+                .pndr_frame(&command, position, cec_crypto::pndr_nd1::Purpose::Delivery)?
+                .is_some()
+            {
+                retained_delivery_frames += 1;
+            }
+        }
+    }
     eprintln!("S25_STOPPED_ORIGINAL exact owning inventory authenticated");
     let replay = VerifiedReplay::replay_until(
         &env.genesis, env.history_helper, env.engine_genesis, env.history_blocks,
@@ -510,6 +523,7 @@ fn stopped_original(
         "proof_dispatched": store.pndr_workflow_proof_dispatched(&command)?,
         "initial_protection_established": store.pndr_workflow_initial_protection(&command)?,
         "submission_acknowledgement_retained": release.is_some(),
+        "retained_delivery_frames": retained_delivery_frames,
         "source_input_locks": scanned.len(), "signed_inclusion_height": inclusion,
         "independent_signed_height": checked.signed_height,
         "signed_successor_height": successor.height, "authenticated_native_inventory_sha256": hex::encode(census.digest),
@@ -545,6 +559,26 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
         }
     };
     mark("selection");
+    let historical = selection.stopped_original.as_ref()
+        .and_then(|value| value.prior_owning_audit_sha256.as_deref())
+        .map(|digest| object(&trust.join("prior-stopped-original-accounting.json"), digest))
+        .transpose()?;
+    if let Some(prior) = &historical {
+        require(
+            prior["schema"] == "cec-wallet-gui-s25-stopped-original-accounting-v1"
+                && prior["payment"]["original"] == selection.original
+                && prior["source_denied"] == true
+                && matches!(prior.get("provider_challenged_in_this_audit"), None | Some(Value::Bool(true)))
+                && prior["old_writer_guard"] == "stale"
+                && prior["actor_started"] == false
+                && prior["financial_dispatches"] == 0
+                && prior["new_proofs"] == 0
+                && [root.join("q/c.sock"), root.join("q/sa/m.sock"), root.join("q/sb/m.sock")]
+                    .iter()
+                    .all(|path| matches!(std::fs::symlink_metadata(path), Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound)),
+        )?;
+    }
     let operational = object(
         &trust.join(if original_only { "operational-original-audit.json" } else { "operational-cold.json" }),
         &selection.operational_sha256,
@@ -643,16 +677,7 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
             && expected.expected.owner == binding.owners[1].owner_key
             && old.original_sha256 == hex::encode(hash(&expected.trust.original)),
     )?;
-    let current = challenged_catalog(root, &master, &catalog_source)?;
-    mark("catalog");
-    let account = master.select_covered_account(
-        expected.allocation.path,
-        intended,
-        &checker,
-        Some(&helpers),
-        &current,
-    )?;
-    master.check_recovery_selection(&account, &current)?;
+    let current = historical.is_none().then(|| challenged_catalog(root, &master, &catalog_source)).transpose()?;
     let evidence =
         crate::receiver_endpoint::reopen_custody(&records, hash(&expected.trust.original))?;
     let (pair, _, _) =
@@ -708,30 +733,52 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
     )
     .map_err(refused)?;
     let mut store = WalletStore::open_joint(&indexed, head)?;
-    account.check_store(&mut store)?;
+    let catalog_facts = if let Some(current) = &current {
+        let account = master.select_covered_account(
+            expected.allocation.path, intended, &checker, Some(&helpers), current,
+        )?;
+        master.check_recovery_selection(&account, current)?;
+        account.check_store(&mut store)?;
+        let decision = current.decision();
+        json!({
+            "catalog_head": hex::encode(decision.head()), "catalog_epoch": decision.epoch(),
+            "catalog_generation": decision.state().generation, "catalog_index": decision.floor().index,
+            "catalog_lineage": hex::encode(decision.enrollment().identity().map_err(refused)?),
+        })
+    } else {
+        let previous = historical.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        json!({
+            "catalog_head": previous["catalog_head"], "catalog_epoch": previous["catalog_epoch"],
+            "catalog_generation": previous["catalog_generation"], "catalog_index": previous["catalog_index"],
+            "catalog_lineage": previous["catalog_lineage"],
+        })
+    };
     mark("local_store");
     let head = store.joint_head()?;
     let private = head.selection_hash().map_err(refused)?;
     let deadline = Instant::now() + Duration::from_secs(180);
     let _scope = cec_abci::pndr_transport::request_deadline_scope(deadline);
-    let reader = reader(env, &evidence, &pair)?;
-    let worker = &binding.workers["verifier"];
-    let verifier =
-        Arc::new(Verifier::pin(&worker.path, worker.sha256, &scratch, 30).map_err(refused)?);
-    let obsolete = observer(
-        &pair,
-        &old_certificate,
-        Arc::clone(&reader),
-        Arc::clone(&verifier),
-    )?;
-    require(obsolete.verified_current_head() == Err(native_publication::Error::Stale))?;
-    mark("obsolete");
-    let current_writer = observer(&pair, &fence, reader, verifier)?;
-    current_writer
-        .check_retained_epoch(&keyring)
-        .map_err(refused)?;
-    current_writer.verify_existing(private).map_err(refused)?;
-    mark("current_writer");
+    if let Some(previous) = &historical {
+        require(
+            previous["private_head"] == hex::encode(private)
+                && previous["restore_operation"] == hex::encode(restore)
+                && previous["fence_sha256"] == hex::encode(hash(&fence_bytes))
+                && previous["writer_generation"] == writer_generation
+                && previous["saved_package_sha256"] == selection.saved_package_sha256
+                && previous["source_writer_sha256"] == selection.source_writer_sha256
+                && previous["payment"]["independent_signed_height"].as_u64()
+                    <= selection.stopped_original.as_ref().map(|checked| checked.signed_height),
+        )?;
+    } else {
+        let reader = reader(env, &evidence, &pair)?;
+        let worker = &binding.workers["verifier"];
+        let verifier = Arc::new(Verifier::pin(&worker.path, worker.sha256, &scratch, 30).map_err(refused)?);
+        let obsolete = observer(&pair, &old_certificate, Arc::clone(&reader), Arc::clone(&verifier))?;
+        require(obsolete.verified_current_head() == Err(native_publication::Error::Stale))?;
+        let current_writer = observer(&pair, &fence, reader, verifier)?;
+        current_writer.check_retained_epoch(&keyring).map_err(refused)?;
+        current_writer.verify_existing(private).map_err(refused)?;
+    }
     let view = VerifiedIncremental::restore(&env.genesis, head, &destination.join("public-pages"))
         .map_err(refused)?;
     let recipient = field(&operational, "recipient_root_hex")?;
@@ -740,20 +787,20 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
     } else {
         recovered_payment(store, view, env, &source, &selection, recipient, expected.trust.receive_root, deadline)?
     };
-    let decision = current.decision();
-    Ok(json!({
+    let mut report = json!({
         "schema": if original_only { "cec-wallet-gui-s25-stopped-original-accounting-v1" }
                   else { "cec-wallet-gui-s25-recovered-stopped-accounting-v1" },
         "restore_operation": hex::encode(restore), "saved_package_sha256": selection.saved_package_sha256,
         "source_writer_sha256": selection.source_writer_sha256, "source_denied": true,
         "old_writer_guard": "stale", "old_generation": prior.generation, "writer_generation": writer_generation,
         "fence_sha256": hex::encode(hash(&fence_bytes)), "private_head": hex::encode(private),
-        "catalog_head": hex::encode(decision.head()), "catalog_epoch": decision.epoch(),
-        "catalog_generation": decision.state().generation, "catalog_index": decision.floor().index,
-        "catalog_lineage": hex::encode(decision.enrollment().identity().map_err(refused)?),
+        "provider_challenged_in_this_audit": historical.is_none(),
         "payment": payment, "financial_dispatches": 0, "new_proofs": 0, "actor_started": false,
         "auditor_pid": std::process::id(),
-    }))
+    });
+    report.as_object_mut().ok_or(WalletError::Artifact)?
+        .extend(catalog_facts.as_object().ok_or(WalletError::Artifact)?.clone());
+    Ok(report)
 }
 
 fn authenticate_source_writer(pair: &Pair, old: &SourceWriter) -> Result<Committed> {
