@@ -2530,7 +2530,7 @@ impl SelectedOwner {
             let bytes = if source.path.starts_with(&self.directory) {
                 self.read(&source.path, 65536)?
             } else if crate::receiver_endpoint::operational_owner(&self.directory)
-                && source.role == KitFileRole::ServiceRecovery
+                && source.role == crate::pndr_recovery_kit::KitFileRole::ServiceRecovery
             {
                 let proof = crate::receiver_endpoint::reopen_custody(
                     self.records(), Sha256::digest(self.original.0).into(),
