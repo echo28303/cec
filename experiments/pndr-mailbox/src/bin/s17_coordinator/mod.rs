@@ -3387,7 +3387,16 @@ impl Driver {
         }
         // P6 is ordinary original-owner operation, never a takeover, FENCE,
         // renewal/replacement, or restored-device continuation.
-        if !current_local::original_operation_allowed(&self.sender.work, op) {
+        let original_operation = current_local::original_operation_allowed(&self.sender.work, op);
+        // `with_route` chooses both the recipient and the exact command before
+        // calling this handler. Bare uploads remain outside the installed ABI.
+        let routed_installed_upload = op == 34
+            && current_local::installed_recipient_upload_allowed(
+                &self.sender.work,
+                &self.recipient.work,
+                self.active_route.zip(self.delivery_command),
+            );
+        if !original_operation && !routed_installed_upload {
             return Err(Error::Denied);
         }
         if matches!(op, 33 | 36) && self.sender.pair.capacity == w::Capacity::DposI5LocalV1 {

@@ -181,6 +181,26 @@ pub(super) fn original_operation_allowed(work: &Path, operation: u8) -> bool {
             || l::is_dpos_original_operator_root(&root)
     }) || !matches!(operation, 33 | 36 | 40..=43)
 }
+
+pub(super) fn installed_recipient_upload_allowed(
+    sender: &Path,
+    recipient: &Path,
+    selected: Option<(p::Id, p::Id)>,
+) -> bool {
+    let Some((route, command)) = selected else {
+        return false;
+    };
+    let root = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_INSTALLED_ROOT);
+    route != [0; 32]
+        && command != [0; 32]
+        && ["p", "q"].into_iter().any(|role| {
+            let owner = root.join(role);
+            sender.as_os_str() == owner.join("send").as_os_str()
+                && recipient.as_os_str()
+                    == owner.join("routes").join(hex_id(&route)).join("recv").as_os_str()
+        })
+}
+
 pub(super) fn stream_limit(_work: &Path) -> u32 {
     w::S28Local::SEALED_ARCHIVE_BYTES as u32
 }
@@ -3667,6 +3687,37 @@ fn run_at_selected(raw: &[u8], swaps_s18: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_recipient_upload_requires_the_selected_command_and_route() {
+        let root = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_INSTALLED_ROOT);
+        let route = [7; 32];
+        let command = [8; 32];
+        for role in ["p", "q"] {
+            let owner = root.join(role);
+            let sender = owner.join("send");
+            let recipient = owner.join("routes").join(hex_id(&route)).join("recv");
+            let allowed = |selected| installed_recipient_upload_allowed(&sender, &recipient, selected);
+            assert!(!original_operation_allowed(&sender, 34));
+            assert!(original_operation_allowed(&sender, 45));
+            assert!(original_operation_allowed(&sender, 46));
+            assert!(!allowed(None));
+            assert!(!allowed(Some(([0; 32], command))));
+            assert!(!allowed(Some((route, [0; 32]))));
+            assert!(!allowed(Some(([9; 32], command))));
+            assert!(allowed(Some((route, command))));
+            assert!(upload_only(&sender, &recipient));
+            assert!(!installed_recipient_upload_allowed(
+                &sender, &owner.join("recv"), Some((route, command)),
+            ));
+        }
+        let receiver = root.join("r");
+        assert!(!installed_recipient_upload_allowed(
+            &receiver.join("send"),
+            &receiver.join("routes").join(hex_id(&route)).join("recv"),
+            Some((route, command)),
+        ));
+    }
 
     #[test]
     fn gui_s25_takeover_is_admitted_only_for_the_exact_installed_q() {
