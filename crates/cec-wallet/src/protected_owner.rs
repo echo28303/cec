@@ -2523,16 +2523,25 @@ impl SelectedOwner {
         if completed {
             // If a prior check committed, validate the retained files. Never
             // recreate an absent original from a completed selection.
-            return self.with_checked_saved_recovery(|_, inputs| Ok(inputs.report));
+            return self.check_saved_recovery_report();
         }
         let mut files = Vec::new();
         for source in &enrollment.files {
             let bytes = if source.path.starts_with(&self.directory) {
                 self.read(&source.path, 65536)?
-            } else {
-                crate::protected_worker::require_tmpfs(
-                    source.path.parent().ok_or(WalletError::Permissions)?,
+            } else if crate::receiver_endpoint::operational_owner(&self.directory)
+                && source.role == KitFileRole::ServiceRecovery
+            {
+                let proof = crate::receiver_endpoint::reopen_custody(
+                    self.records(), Sha256::digest(self.original.0).into(),
                 )?;
+                Zeroizing::new(proof.original_service_kit()?.to_vec())
+            } else {
+                if !crate::pndr_owner_services::installed_provider_projection(&self.directory, &source.path) {
+                    crate::protected_worker::require_tmpfs(
+                        source.path.parent().ok_or(WalletError::Permissions)?,
+                    )?;
+                }
                 Zeroizing::new(crate::secret_store::read_private(
                     &source.path,
                     4 * 1024 * 1024,
@@ -2977,24 +2986,28 @@ impl SelectedOwner {
         })
     }
     fn check_saved_recovery(&self) -> Result<()> {
-        self.with_checked_saved_recovery(|_, _| Ok(()))
+        self.check_saved_recovery_report().map(|_| ())
+    }
+
+    fn check_saved_recovery_report(&self) -> Result<crate::pndr_recovery_kit::BoundKitCheckReport> {
+        let (selection, trust) = self.saved_recovery_inputs()?;
+        self.with_kit_custody(&trust, |custody| {
+            crate::pndr_recovery_kit::SoftwareRecoveryKitV1::check_protected(
+                custody,
+                &crate::pndr_recovery_kit::ArchiveWorkerPin {
+                    path: selection.worker.clone(), sha256: selection.worker_sha,
+                },
+                &selection.kit,
+                &selection.card,
+            )
+        })
     }
 
     fn with_checked_saved_recovery<T>(
         &self,
         checked: impl FnOnce(&SavedSelection, crate::pndr_recovery_kit::ProtectedKitInputs) -> Result<T>,
     ) -> Result<T> {
-        let selection: SavedSelection = serde_json::from_slice(
-            &self.read(&self.directory.join("saved-recovery-selection"), 8192)?,
-        )
-        .map_err(|_| WalletError::Artifact)?;
-        let trust = crate::pndr_recovery_kit::KitTrust {
-            original: self.original.0,
-            receive_root: self.secrets[128..160].try_into().unwrap(),
-            change_root: self.secrets[192..224].try_into().unwrap(),
-            required_until: selection.until,
-            transport: crate::pndr_recovery_kit::TransportMode::Off,
-        };
+        let (selection, trust) = self.saved_recovery_inputs()?;
         let inputs = self.with_kit_custody(&trust, |custody| {
             crate::pndr_recovery_kit::SoftwareRecoveryKitV1::materialize_protected(
                 custody,
@@ -3006,6 +3019,21 @@ impl SelectedOwner {
                 &selection.card,
             )
         })?;
+        checked(&selection, inputs)
+    }
+
+    fn saved_recovery_inputs(&self) -> Result<(SavedSelection, crate::pndr_recovery_kit::KitTrust)> {
+        let selection: SavedSelection = serde_json::from_slice(
+            &self.read(&self.directory.join("saved-recovery-selection"), 8192)?,
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        let trust = crate::pndr_recovery_kit::KitTrust {
+            original: self.original.0,
+            receive_root: self.secrets[128..160].try_into().unwrap(),
+            change_root: self.secrets[192..224].try_into().unwrap(),
+            required_until: selection.until,
+            transport: crate::pndr_recovery_kit::TransportMode::Off,
+        };
         for name in [
             "protection-context",
             "saved-kit-exported",
@@ -3022,7 +3050,7 @@ impl SelectedOwner {
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        checked(&selection, inputs)
+        Ok((selection, trust))
     }
     /// Derive the original owner's request payer root from selected custody.
     /// This needs no financial-store lease and opens no signer or service.
@@ -3494,9 +3522,11 @@ impl SelectedOwner {
         let bytes = if pin.path.starts_with(&self.directory) {
             self.read(&pin.path, max)?
         } else {
-            crate::protected_worker::require_tmpfs(
-                pin.path.parent().ok_or(WalletError::Permissions)?,
-            )?;
+            if !crate::pndr_owner_services::installed_provider_projection(&self.directory, &pin.path) {
+                crate::protected_worker::require_tmpfs(
+                    pin.path.parent().ok_or(WalletError::Permissions)?,
+                )?;
+            }
             Zeroizing::new(setup::read(&pin.path, max)?.to_vec())
         };
         if hex::encode(Sha256::digest(&*bytes)) != pin.sha256_hex {
@@ -3533,6 +3563,8 @@ impl SelectedOwner {
     ) -> crate::pndr_owner_runtime::Result<crate::pndr_owner_runtime::OwnerRuntimeHandle> {
         let assurance = if self.restored.is_some() {
             self.restored_check_ready().map(|()| None)
+        } else if crate::receiver_endpoint::operational_owner(&self.directory) {
+            self.check_saved_recovery().map(|()| None)
         } else {
             self.with_checked_saved_recovery(|selection, inputs| {
                 use crate::pndr_recovery_kit::KitFileRole;
@@ -3808,7 +3840,8 @@ impl crate::pndr_owner_runtime::ProtectedRuntimeCustody for SelectedOwner {
             .into_iter()
             .any(|root| custody == Some(Path::new(root).join("custody").as_path()))
             || ["p", "q", "r"].into_iter().any(|role| {
-                [GUI_S18_R1_ROOT, cec_core::pndr_wallet_gui_s25_binding::RUN_ROOT]
+                [GUI_S18_R1_ROOT, cec_core::pndr_wallet_gui_s25_binding::RUN_ROOT,
+                    cec_core::pndr_wallet_installed_binding::RUN_ROOT]
                     .into_iter()
                     .any(|root| self.directory.as_os_str()
                         == financial_owner_root(Path::new(root), role).as_os_str())

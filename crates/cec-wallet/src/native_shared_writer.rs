@@ -704,7 +704,7 @@ impl Coordinator {
                 &self.socket,
                 self.pair.capacity,
                 cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1,
-                evidence.bytes,
+                Arc::from(evidence.bytes.as_slice()),
                 evidence.expected,
             )
         } else {

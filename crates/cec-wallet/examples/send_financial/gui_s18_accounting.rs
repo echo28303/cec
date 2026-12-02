@@ -11,13 +11,23 @@ use cec_wallet::{
 use zeroize::Zeroizing;
 
 pub(super) fn audit(env: &SetupEnvironment<'_>, incoming_tx_hex: &str, outgoing_tx_hex: &str) {
+    let expected = [incoming_tx_hex, outgoing_tx_hex];
+    assert_ne!(expected[0], expected[1]);
+    audit_selected(env, &expected);
+}
+
+pub(super) fn audit_empty_installation(env: &SetupEnvironment<'_>) {
+    assert_eq!(fixture(), Fixture::InstalledWallet);
+    audit_selected(env, &[]);
+}
+
+fn audit_selected(env: &SetupEnvironment<'_>, selected: &[&str]) {
     let started = Instant::now();
-    let expected = [incoming_tx_hex, outgoing_tx_hex].map(|text| {
+    let expected = selected.iter().map(|&text| {
         let id = cec_api::id(text).expect("canonical payment identity");
         assert_eq!(hex::encode(id), text);
         id
-    });
-    assert_ne!(expected[0], expected[1]);
+    }).collect::<Vec<_>>();
     let latest = fs::read_dir(env.history_blocks)
         .unwrap()
         .filter_map(|entry| {
@@ -60,18 +70,18 @@ pub(super) fn audit(env: &SetupEnvironment<'_>, incoming_tx_hex: &str, outgoing_
     let staking = ledger.staking().expect("selected DPoS accounting");
     let mut total_fee = 0_u128;
     let mut joined = Vec::new();
-    for (committed, expected_id) in payments.iter().zip(expected) {
+    for (committed, expected_id) in payments.iter().zip(&expected) {
         let payment = committed.payment();
-        assert_eq!(*payment.tx_id(), expected_id);
-        assert_eq!(ledger.applied()[&expected_id].0, committed.height());
+        assert_eq!(payment.tx_id(), expected_id);
+        assert_eq!(ledger.applied()[expected_id].0, committed.height());
         assert_eq!(payment.nullifiers().len(), 1);
         assert_eq!(
             ledger.spends().get(&payment.nullifiers()[0]),
-            Some(&expected_id)
+            Some(expected_id)
         );
         assert_eq!(payment.commitments().len(), 2);
         let candidate = Candidate::decode(payment.bytes()).expect("canonical signed candidate");
-        assert_eq!(candidate.identity().unwrap(), expected_id);
+        assert_eq!(candidate.identity().unwrap(), *expected_id);
         assert!(matches!(candidate.body.kind, Kind::Transfer));
         assert!(matches!(
             candidate.body.admission,
@@ -111,14 +121,16 @@ pub(super) fn audit(env: &SetupEnvironment<'_>, incoming_tx_hex: &str, outgoing_
             "block_subsidy_atoms": funded.reward_atoms,
         }));
     }
-    assert!(payments[0].height() < payments[1].height());
-    assert_eq!(ledger.spends().len(), 2);
+    if expected.len() == 2 {
+        assert!(payments[0].height() < payments[1].height());
+    }
+    assert_eq!(ledger.spends().len(), expected.len());
     assert_eq!(staking.funded_fee_atoms(), total_fee);
     assert_eq!(ledger.collected_fees(), 0);
     let (output, schema) = if fixture() == Fixture::GuiS25 {
         let source: Value = load("s25-source-stopped-accounting.json");
         assert_eq!(source["schema"], "cec-wallet-gui-s25-source-stopped-accounting-v1");
-        assert_eq!(source["funding_candidate"], incoming_tx_hex);
+        assert_eq!(source["funding_candidate"], selected[0]);
         assert!(
             source["funding_output_commitment"]
                 == hex::encode(payments[0].payment().commitments()[0])
@@ -134,6 +146,11 @@ pub(super) fn audit(env: &SetupEnvironment<'_>, incoming_tx_hex: &str, outgoing_
         (
             "s25-signed-accounting.json",
             "cec-wallet-gui-s25-signed-accounting-v1",
+        )
+    } else if fixture() == Fixture::InstalledWallet && expected.is_empty() {
+        (
+            "installed-empty-signed-accounting.json",
+            "cec-wallet-installed-empty-signed-accounting-v1",
         )
     } else {
         (
@@ -173,14 +190,23 @@ fn open_installed_audit_owner(
     install: &InstalledSetup,
     installation_digest: Id,
 ) -> (NativeSetup, CreatedWallet, CreateWallet) {
+    let password = Zeroizing::new(fs::read(root().join("audit-password")).unwrap());
+    open_installed_owner(env, install, installation_digest, &password)
+}
+
+fn open_installed_owner(
+    env: &SetupEnvironment<'_>,
+    install: &InstalledSetup,
+    installation_digest: Id,
+    password: &[u8],
+) -> (NativeSetup, CreatedWallet, CreateWallet) {
     assert!(install.supports_managed());
     let context = AccountContext::from_setup(env);
     assert!(AccountContext::from_setup(&install.environment()) == context);
     let source = install.owner_directory();
-    let password = Zeroizing::new(fs::read(root().join("audit-password")).unwrap());
     let credential = || Credential::Password {
         slot: INSTALLED_PASSWORD_SLOT,
-        password: &password,
+        password,
     };
     let mut setup = NativeSetup::open_password_create(
         &install.installation_directory().join("onboarding-intent"),
@@ -221,6 +247,72 @@ fn open_installed_audit_owner(
     }
     assert!(created.wallet.runtime_is_finished());
     (setup, created, request)
+}
+
+fn load_operational(installation: &str, issuer: &str, instance: &str) -> (InstalledSetup, Id) {
+    assert_eq!(fixture(), Fixture::InstalledWallet);
+    let digest = |value: &str| {
+        let value_bytes = cec_api::id(value).unwrap();
+        assert!(value_bytes != [0; 32] && hex::encode(value_bytes) == value, "expected a canonical launch identity");
+        value_bytes
+    };
+    let selection = digest(installation);
+    let path = root().join("public-retained/installation.json");
+    (
+        InstalledSetup::load_operational(&path, selection, digest(issuer), digest(instance)).unwrap(),
+        selection,
+    )
+}
+
+pub(super) fn reproject_owner(env: &SetupEnvironment<'_>, installation: &str, issuer: &str, instance: &str) {
+    let (install, selection) = load_operational(installation, issuer, instance);
+    let password = installed_password_from_stdin();
+    let (_, mut created, _) = open_installed_owner(env, &install, selection, &password);
+    drop(password);
+    assert!(!root().join("runtime/account/actor.sock").exists());
+    install.reproject_provider_bootstrap(&created.wallet, &created.session).unwrap();
+    assert!(created.wallet.close().unwrap().is_none());
+}
+
+pub(super) fn audit_empty_installed_owner(
+    env: &SetupEnvironment<'_>, installation: &str, issuer: &str, instance: &str,
+) {
+    let (install, selection) = load_operational(installation, issuer, instance);
+    let password = installed_password_from_stdin();
+    let (_, mut created, request) = open_installed_owner(env, &install, selection, &password);
+    drop(password);
+    let actor = root().join("runtime/account/actor.sock");
+    assert!(!actor.exists());
+    let state = request.directory.join("runtime-client");
+    let client = created.wallet.runtime_client(&created.session, &actor, &state).unwrap();
+    let mut checked = 0;
+    for entry in fs::read_dir(&state).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.file_name().and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".request.json"))
+        {
+            continue;
+        }
+        let retained = client.load_retained_file(&path).unwrap();
+        assert!(!matches!(retained.command(), TypedRuntimeCommand::ContactPayment {
+            operation: ContactCommand::Confirm { .. }
+                | ContactCommand::Reserve { .. }
+                | ContactCommand::Contribute { .. }
+                | ContactCommand::Supply { .. }
+                | ContactCommand::Continue { .. },
+        }), "unexpected retained financial request in the new installation");
+        checked += 1;
+    }
+    assert_eq!(client.financial_dispatch_counts(), (0, 0));
+    drop(client);
+    assert!(created.wallet.close().unwrap().is_none());
+    save("installed-empty-owner-accounting.json", &json!({
+        "schema": "cec-wallet-installed-empty-owner-accounting-v1",
+        "installation_sha256": installation,
+        "authenticated_retained_requests": checked,
+        "retained_financial_requests": 0,
+        "auditor_financial_dispatches": 0,
+    }));
 }
 
 pub(super) fn installed_expiry_audit(
@@ -813,9 +905,30 @@ pub(super) fn installed_retained_attempt(
 }
 
 pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, request_sha256: &str) {
+    let path = root().join("public-retained/installation.json");
+    let digest = sha(&path);
+    let install = InstalledSetup::load(&path, digest).unwrap();
+    let password = Zeroizing::new(fs::read(root().join("audit-password")).unwrap());
+    installed_payment_audit(env, install, digest, &password, original, request_sha256);
+}
+
+pub(super) fn operational_installed_audit(
+    env: &SetupEnvironment<'_>, installation: &str, issuer: &str, instance: &str,
+    original: &str, request_sha256: &str,
+) {
+    let (install, digest) = load_operational(installation, issuer, instance);
+    let password = installed_password_from_stdin();
+    installed_payment_audit(env, install, digest, &password, original, request_sha256);
+}
+
+fn installed_payment_audit(
+    env: &SetupEnvironment<'_>, install: InstalledSetup, installation_digest: Id, password: &[u8],
+    original: &str, request_sha256: &str,
+) {
     let started = Instant::now();
     let selection: Value = load("selection.json");
     let s20 = selection["qualification"]["schema"] == "cec-wallet-gui-s20-renewal-selection-v1";
+    let operational = fixture() == Fixture::InstalledWallet;
     let detached = std::env::var_os("CEC_GUI_S20_DETACHED_AUDIT").is_some();
     assert!(!detached || s20);
     let original_bytes: [u8; 16] = hex::decode(original).unwrap().try_into().unwrap();
@@ -824,11 +937,8 @@ pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, reques
         hex::encode(cec_api::id(request_sha256).unwrap()),
         request_sha256
     );
-    let path = root().join("public-retained/installation.json");
-    let installation_digest = sha(&path);
-    let install = InstalledSetup::load(&path, installation_digest).unwrap();
     let (mut setup, mut created, request) =
-        open_installed_audit_owner(env, &install, installation_digest);
+        open_installed_owner(env, &install, installation_digest, password);
     let (create_command, backend) = setup.created_route_ids().unwrap();
     let progress = setup.progress().unwrap();
     setup
@@ -836,12 +946,18 @@ pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, reques
         .unwrap();
     assert!(created.wallet.runtime_is_finished());
     let state = request.directory.join("runtime-client");
+    let actor = if operational {
+        root().join("runtime/account/actor.sock")
+    } else {
+        request.directory.join("actor.sock")
+    };
+    assert!(!actor.exists());
     let client = Arc::new(
         created
             .wallet
             .runtime_client(
                 &created.session,
-                &request.directory.join("actor.sock"),
+                &actor,
                 &state,
             )
             .unwrap(),
@@ -874,7 +990,7 @@ pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, reques
         panic!("expected one approved CEC payment leg");
     };
     let enrolled_peer: Value = load("peer-receiving.json");
-    let peer: Value = if root().join("admission/managed-successor-01.json").is_file() {
+    let peer: Value = if !operational && root().join("admission/managed-successor-01.json").is_file() {
         let renewed: Value = load("peer-receiving-successor.json");
         assert_eq!(renewed["contact_root"], enrolled_peer["contact_root"]);
         assert_eq!(renewed["destination"], enrolled_peer["destination"]);
@@ -936,7 +1052,7 @@ pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, reques
     };
     assert!(!recipient_output.change && change.change);
     assert_eq!(recipient_output.atoms, recipient.payment.amount);
-    assert!(!s20 || quote.reviewed_changes.is_some());
+    assert!(!(s20 || operational) || quote.reviewed_changes.is_some());
     if let Some(changes) = &quote.reviewed_changes {
         let [reviewed] = changes.as_slice() else {
             panic!("expected one reviewed CEC change row");
@@ -998,7 +1114,8 @@ pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, reques
     assert_eq!(admitted, [original]);
     assert_eq!(client.financial_dispatch_counts(), (0, 0));
     let mut evidence = json!({
-        "schema": "cec-wallet-gui-s18-installed-accounting-v1",
+        "schema": if operational { "cec-wallet-installed-owner-accounting-v1" }
+            else { "cec-wallet-gui-s18-installed-accounting-v1" },
         "installation_sha256": hex::encode(installation_digest),
         "setup_command": hex::encode(create_command),
         "setup_backend": hex::encode(backend),
@@ -1036,12 +1153,14 @@ pub(super) fn installed_audit(env: &SetupEnvironment<'_>, original: &str, reques
     }
     drop(route);
     drop(client);
-    if !s20 {
+    if !s20 && !operational {
         verify_installed_tor_refusal(&install, &setup, &mut created);
     }
     assert!(created.wallet.close().unwrap().is_none());
     if detached {
         serde_json::to_writer(std::io::stdout().lock(), &evidence).unwrap();
+    } else if operational {
+        save("installed-owner-accounting.json", &evidence);
     } else {
         save("s18-installed-accounting.json", &evidence);
     }

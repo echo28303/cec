@@ -16,8 +16,18 @@ pub(crate) const MAX: usize = 128 * 1024;
 const MAGIC: &[u8; 8] = b"CECRXE01";
 #[derive(Clone)]
 pub(crate) struct Evidence {
-    pub(crate) bytes: Arc<[u8]>,
+    pub(crate) bytes: Arc<Zeroizing<Vec<u8>>>,
     pub(crate) expected: grant::ReceiverEndpointExpectations,
+}
+
+pub(crate) fn operational_owner(path: &Path) -> bool {
+    let run = Path::new(cec_core::pndr_wallet_installed_binding::RUN_ROOT);
+    path.as_os_str() == run.join("desktop/source/account").as_os_str()
+}
+
+pub(crate) fn operational_endpoint(path: &Path) -> bool {
+    let run = Path::new(cec_core::pndr_wallet_installed_binding::RUN_ROOT);
+    path.as_os_str() == run.join("q/c.sock").as_os_str()
 }
 pub(crate) fn selected(path: &Path) -> bool {
     installed_recovery_endpoint(path).is_some()
@@ -47,11 +57,18 @@ impl Evidence {
         codec: ArchiveCodec,
         genesis: Option<&ApplicationGenesis>,
     ) -> publication::Result<UnixTransport> {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if operational_endpoint(endpoint) {
+            let genesis = genesis.ok_or(publication::Error::Guarded)?;
+            return UnixTransport::new_operational_receiver_endpoint(
+                endpoint, capacity, codec, &self.bytes, self.expected,
+            )?.with_operational_receiver_deadline(genesis);
+        }
         let transport = UnixTransport::new_for_capacity_with_receiver_evidence(
             endpoint,
             capacity,
             codec,
-            self.bytes.clone(),
+            Arc::from(self.bytes.as_slice()),
             self.expected,
         )?;
         #[cfg(feature = "pndr-local-network-candidate")]
@@ -81,6 +98,13 @@ impl Evidence {
             .map_err(|_| WalletError::RecoveryGuarded)?
             .enrollment)
     }
+
+    pub(crate) fn original_service_kit(&self) -> Result<&[u8]> {
+        self.verify()?;
+        Ok(grant::parse_dpos_receiver_endpoint_evidence(&self.bytes)
+            .map_err(|_| WalletError::RecoveryGuarded)?
+            .original_kit)
+    }
     pub(crate) fn expectations_bytes(&self) -> Vec<u8> {
         let mut bytes = self.expected.original.to_vec();
         bytes.extend(self.expected.original_kit_digest);
@@ -92,7 +116,7 @@ impl Evidence {
         let mut bytes = Zeroizing::new(MAGIC.to_vec());
         bytes.extend(self.expectations_bytes());
         bytes.extend((self.bytes.len() as u32).to_be_bytes());
-        bytes.extend(self.bytes.as_ref());
+        bytes.extend(self.bytes.as_slice());
         bytes
     }
     pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
@@ -119,7 +143,7 @@ impl Evidence {
             return Err(WalletError::RecoveryGuarded);
         }
         let evidence = Self {
-            bytes: Arc::from(&raw[268..]),
+            bytes: Arc::new(Zeroizing::new(raw[268..].to_vec())),
             expected,
         };
         evidence.verify()?;
@@ -206,7 +230,7 @@ fn project_original(original: &[u8; 160], kit: &[u8], endpoint: &Path) -> Result
             enrollment_digest: Sha256::digest(&*enrollment).into(),
             evidence_digest: Sha256::digest(&raw).into(),
         },
-        bytes: Arc::from(raw),
+        bytes: Arc::new(Zeroizing::new(raw)),
     };
     evidence.verify()?;
     Ok(evidence)

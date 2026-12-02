@@ -75,6 +75,9 @@ const PASSWORD: &[u8] = b"S03 disposable local monetary test custody";
 static GUI_PAYMENT_PASSWORD: OnceLock<Vec<u8>> = OnceLock::new();
 static GUI_S18_INITIAL_ACTION_SECONDS: OnceLock<u64> = OnceLock::new();
 static GUI_S25_INITIAL_ACTION_PROFILE: OnceLock<InitialActionProfile> = OnceLock::new();
+static INSTALLED_PAYER_ACTION_SECONDS: OnceLock<u64> = OnceLock::new();
+static INSTALLED_PEER_PASSWORD: OnceLock<zeroize::Zeroizing<Vec<u8>>> = OnceLock::new();
+static INSTALLED_PEER_SELECTION: OnceLock<Id> = OnceLock::new();
 const S20_SHORT_INITIAL_ACTION_SECONDS: u64 = 1_800;
 const S21_SELECTION: &str = "cec-wallet-gui-s21-open-expiry-selection-v1";
 const S25_SELECTION: &str = "cec-wallet-gui-s25-installed-recovery-selection-v1";
@@ -88,7 +91,22 @@ fn credential() -> Credential<'static> {
     }
 }
 fn fixture_password() -> &'static [u8] {
+    if let Some(password) = INSTALLED_PEER_PASSWORD.get() {
+        return password.as_slice();
+    }
     GUI_PAYMENT_PASSWORD.get().map(Vec::as_slice).unwrap_or(PASSWORD)
+}
+
+fn installed_password_from_stdin() -> zeroize::Zeroizing<Vec<u8>> {
+    use std::io::Read;
+
+    let mut password = zeroize::Zeroizing::new(Vec::new());
+    std::io::stdin().lock().take(1026).read_until(b'\n', &mut password).unwrap();
+    if password.last() == Some(&b'\n') {
+        password.pop();
+    }
+    assert!((1..=1024).contains(&password.len()), "expected one private password input line");
+    password
 }
 fn now() -> u64 {
     SystemTime::now()
@@ -533,15 +551,13 @@ fn configuration(context: AccountContext) -> NetworkConfiguration {
     )
     .unwrap()
 }
-fn gui_s20_provider_horizon() {
+fn installed_provider_horizon(root: &Path) {
     use cec_core::{
         pndr_publication::Capacity,
-        pndr_s28_grant::{WALLET_GUI_S18_R1_ROOT, verify_local_endpoint_files},
+        pndr_s28_grant::verify_local_endpoint_files,
     };
 
-    // The S20 controller mounts its owned backing at this exact logical root.
-    // The verifier authenticates retained funding without opening live services.
-    let root = Path::new(WALLET_GUI_S18_R1_ROOT);
+    // Authenticate retained funding without opening live services.
     let capacity = Capacity::DposI5LocalV1.identity();
     let p = verify_local_endpoint_files(&root.join("p/c.sock"), capacity)
         .expect("authenticate p provider funding");
@@ -569,10 +585,11 @@ fn main() {
     let first = args.next().expect("private selected worker JSON");
     if first == "--gui-s20-provider-horizon" {
         assert!(args.next().is_none(), "unexpected provider horizon argument");
-        return gui_s20_provider_horizon();
+        return installed_provider_horizon(Fixture::GuiS18.root());
     }
     let config = PathBuf::from(first);
-    let selected: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    let selected_bytes = fs::read(&config).unwrap();
+    let selected: Value = serde_json::from_slice(&selected_bytes).unwrap();
     let kind = [
         Fixture::S05Atomic,
         Fixture::S05Split,
@@ -606,6 +623,7 @@ fn main() {
         Fixture::GuiS07R3,
         Fixture::GuiS18,
         Fixture::GuiS25,
+        Fixture::InstalledWallet,
         Fixture::W21ProtectionRepair,
     ]
     .into_iter()
@@ -615,6 +633,11 @@ fn main() {
         selected["qualification"]["schema"] == S25_SELECTION,
         kind == Fixture::GuiS25,
         "S25 requires its exact fixture root and purpose"
+    );
+    assert_eq!(
+        selected["schema"].as_str() == Fixture::InstalledWallet.gui_payment_selection_schema(),
+        kind == Fixture::InstalledWallet,
+        "installed wallet requires its exact logical root and selection schema"
     );
     FIXTURE.set(kind).unwrap();
     let workers: Workers = serde_json::from_value(selected["workers"].clone()).unwrap();
@@ -628,7 +651,21 @@ fn main() {
         assert_eq!(funded_seconds, kind.gui_payment_funded_seconds().unwrap());
         let qualification = &selected["qualification"];
         let short_action = qualification.get("initial_action_seconds");
-        if kind == Fixture::GuiS25 {
+        if kind == Fixture::InstalledWallet {
+            let initial_seconds = selected["initial_action_seconds"].as_u64().unwrap();
+            let successor_seconds = selected["successor_seconds"].as_u64().unwrap();
+            assert!(initial_seconds > 0 && successor_seconds > 0);
+            assert_eq!(selected["amounts"], json!({
+                "funding_atoms": 50,
+                "funding_fee_atoms": 1,
+                "onward_atoms": 10,
+                "onward_fee_atoms": 1,
+                "onward_change_atoms": 39,
+            }));
+            GUI_S18_INITIAL_ACTION_SECONDS.set(initial_seconds).unwrap();
+            INSTALLED_PAYER_ACTION_SECONDS.set(funded_seconds).unwrap();
+            INSTALLED_PEER_SELECTION.set(Sha256::digest(&selected_bytes).into()).unwrap();
+        } else if kind == Fixture::GuiS25 {
             let profile = validate_s25_selection_qualification(qualification)
                 .expect("sealed S25 action profile");
             assert!(GUI_S25_INITIAL_ACTION_PROFILE.set(profile).is_ok());
@@ -684,7 +721,12 @@ fn main() {
                 .set(short_action.map_or(funded_seconds, |_| S20_SHORT_INITIAL_ACTION_SECONDS))
                 .unwrap();
         }
-        let uses_peer_password = !(kind == Fixture::GuiS18
+        let installation_read_only = kind == Fixture::InstalledWallet && matches!(
+            phase.get(1).map(String::as_str),
+            Some("installed-reproject-owner" | "installed-accounting" | "gui-s18-audit"
+                | "installed-audit-empty" | "installed-audit-empty-owner" | "installed-provider-horizon")
+        );
+        let uses_peer_password = !installation_read_only && !(kind == Fixture::GuiS18
             && matches!(
                 phase.get(1).map(String::as_str),
                 Some("gui-s18-audit" | "gui-s18-installed-audit"
@@ -699,7 +741,9 @@ fn main() {
                         | "gui-s25-create-recovered-trust" | "gui-s25-recovered-audit" | "gui-s25-preflight-recovery"
                 )
             ));
-        if uses_peer_password {
+        if uses_peer_password && kind == Fixture::InstalledWallet {
+            assert!(INSTALLED_PEER_PASSWORD.set(installed_password_from_stdin()).is_ok());
+        } else if uses_peer_password {
             let path = root().join("password");
             if phase == ["--phase", "identity"] {
                 put(&path, hex::encode(random()).as_bytes());
@@ -1152,6 +1196,7 @@ fn runtime_config_with_settings(
         || matches!(
             fixture(),
             Fixture::GuiS03R1 | Fixture::GuiS04R1 | Fixture::GuiS18 | Fixture::GuiS25
+                | Fixture::InstalledWallet
         )
     {
         let permit = env

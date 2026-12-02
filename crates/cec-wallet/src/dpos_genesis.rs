@@ -709,6 +709,7 @@ mod p3 {
     fn installed_gui_source(root: &Path) -> bool {
         root == Path::new(cec_core::pndr_dpos_s06_binding::GUI_S18_R1_ROOT)
             || cec_core::pndr_wallet_gui_s25_binding::is_fixture_root(root)
+            || cec_core::pndr_wallet_installed_binding::is_root(root)
     }
     fn s12(root: &Path) -> bool {
         cec_core::pndr_nam_s12_binding::is_fixture_root(root)

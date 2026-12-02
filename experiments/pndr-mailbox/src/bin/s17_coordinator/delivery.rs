@@ -980,7 +980,10 @@ fn receiver_discovery_route(kit: &Path) -> Option<(PathBuf, bool)> {
         return None;
     }
     use pndr_mailbox::pndr_s28_grant as grant;
-    for run in [grant::WALLET_GUI_S18_R1_ROOT, grant::WALLET_GUI_S25_ROOT] {
+    for run in [
+        grant::WALLET_GUI_S18_R1_ROOT,
+        grant::WALLET_GUI_S25_ROOT,
+    ] {
         let q = Path::new(run).join("q");
         if kit.as_os_str() == q.join("own-receive-original").as_os_str() {
             return Some((q, true));
@@ -1041,7 +1044,8 @@ pub(super) fn project_gui_receiver(run: &Path, output: &Path) -> Result<()> {
     let root = run.join("q");
     l::need(
         run.as_os_str() == Path::new(grant::WALLET_GUI_S18_R1_ROOT).as_os_str()
-            || l::is_wallet_gui_s25_root(run),
+            || l::is_wallet_gui_s25_root(run)
+            || l::is_wallet_installed_root(run),
     )?;
     l::need(output.as_os_str() == root.join("receiver-endpoint-evidence-v1").as_os_str())?;
     let read = |leaf| l::read(&root.join(leaf), 16384);
@@ -1054,7 +1058,7 @@ pub(super) fn project_gui_receiver(run: &Path, output: &Path) -> Result<()> {
     let own = read("own-receive-enrollment")?;
     let ra = read("ra/config")?;
     let rb = read("rb/config")?;
-    let evidence = grant::project_dpos_receiver_endpoint_evidence(
+    let evidence = Zeroizing::new(grant::project_dpos_receiver_endpoint_evidence(
         original,
         &enrollment,
         &kit,
@@ -1062,12 +1066,54 @@ pub(super) fn project_gui_receiver(run: &Path, output: &Path) -> Result<()> {
         &own,
         [&ra, &rb],
     )
-    .map_err(|_| Error::Denied)?;
+    .map_err(|_| Error::Denied)?);
     if output.try_exists().map_err(|_| Error::StorageUnavailable)? {
-        l::need(l::read(output, 128 * 1024)?.as_slice() == evidence)
+        l::need(l::read(output, 128 * 1024)?.as_slice() == evidence.as_slice())
     } else {
         l::write(output, &evidence)
     }
+}
+
+/// Only the independently authenticated numeric funding facts and digests
+/// leave the provider. The private projection remains in provider custody.
+pub(super) fn project_installed_receiver(output: &Path, mut result: impl std::io::Write) -> Result<()> {
+    use pndr_mailbox::pndr_s28_grant as grant;
+    let run = Path::new(grant::WALLET_INSTALLED_ROOT);
+    project_gui_receiver(run, output)?;
+    let root = run.join("q");
+    let original = l::read(&root.join("original"), 160)?;
+    let evidence = l::read(output, 128 * 1024)?;
+    let projection = grant::parse_dpos_receiver_endpoint_evidence(&evidence)
+        .map_err(|_| Error::Denied)?;
+    let metrics = Metrics::default();
+    let expected = grant::ReceiverEndpointExpectations {
+        original: original.as_slice().try_into().map_err(|_| Error::Denied)?,
+        original_kit_digest: p::hash(projection.original_kit, &metrics),
+        enrollment_digest: p::hash(projection.enrollment, &metrics),
+        evidence_digest: p::hash(&evidence, &metrics),
+    };
+    let funding = grant::verify_dpos_receiver_endpoint_evidence(&evidence, &expected)
+        .map_err(|_| Error::Denied)?;
+    let [first, second] = funding.prepaid;
+    // This only interpolates fixed-length lowercase hex and unsigned integers.
+    writeln!(
+        result,
+        concat!(
+            "{{\"schema\":\"cec-wallet-installed-provider-funding-v1\",",
+            "\"original_sha256\":\"{}\",\"enrollment_sha256\":\"{}\",",
+            "\"service_kit_sha256\":\"{}\",\"receiver_evidence_sha256\":\"{}\",",
+            "\"origin\":{},\"funded_until\":{},\"prepaid\":[{},{}]}}"
+        ),
+        hex_id(&p::hash(&original, &metrics)),
+        hex_id(&expected.enrollment_digest),
+        hex_id(&expected.original_kit_digest),
+        hex_id(&expected.evidence_digest),
+        funding.origin,
+        funding.max_funded_until,
+        first,
+        second,
+    )
+    .map_err(|_| Error::StorageUnavailable)
 }
 
 fn current_original_request(
@@ -1118,18 +1164,21 @@ fn current_original_request(
 }
 
 fn authenticate_receiver_original(
-    kit: &Path,
+    kit: Option<&Path>,
     scopes: &[OriginalReadScope],
     receiver: &ReceiverDiscoveryEvidence<'_>,
 ) -> Result<()> {
     use pndr_mailbox::pndr_s28_grant as grant;
-    let (root, receive) = receiver_discovery_route(kit).ok_or(Error::Denied)?;
+    let (root, receive) = match kit {
+        Some(kit) => receiver_discovery_route(kit).ok_or(Error::Denied)?,
+        None => (Path::new(grant::WALLET_INSTALLED_ROOT).join("q"), true),
+    };
     grant::verify_dpos_receiver_endpoint_evidence(receiver.evidence, &receiver.expected)
         .map_err(|_| Error::Denied)?;
     let evidence = grant::parse_dpos_receiver_endpoint_evidence(receiver.evidence)
         .map_err(|_| Error::Denied)?;
     l::need(receiver.own_enrollment == evidence.own_receive_enrollment && scopes.len() == 2)?;
-    if kit.as_os_str() == root.join("own-receive-original").as_os_str() {
+    if kit.is_some_and(|kit| kit.as_os_str() == root.join("own-receive-original").as_os_str()) {
         for (name, expected) in [
             ("enrollment", evidence.enrollment),
             ("original-recovery-kit", evidence.original_kit),
@@ -1260,10 +1309,9 @@ pub(super) fn retrieve_current_original(raw: &[u8]) -> Result<()> {
     retrieve_original(current_original_request(raw)?)
 }
 
-pub(super) fn retrieve_gui_s25_receiver(request: &Path, raw: &[u8]) -> Result<()> {
+pub(super) fn retrieve_gui_receiver(run: &Path, request: &Path, raw: &[u8]) -> Result<()> {
     let selected = current_original_request(raw)?;
     let (kit, output, receiver) = &selected;
-    let run = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_GUI_S25_ROOT);
     let scope = receiver_discovery_route(kit).ok_or(Error::Denied)?.0;
     l::need(
         receiver.is_some()
@@ -1273,6 +1321,37 @@ pub(super) fn retrieve_gui_s25_receiver(request: &Path, raw: &[u8]) -> Result<()
             }),
     )?;
     retrieve_original(selected)
+}
+
+/// This dedicated process accepts capabilities only over its inherited input
+/// pipe. The installation derives one q read scope and has no path arguments.
+pub(super) fn retrieve_installed_receiver(raw: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    use pndr_mailbox::pndr_s28_grant as grant;
+    let mut request = l::Cursor::new(raw);
+    request.tag(b"PNDRWIDR\x01")?;
+    let expected = grant::ReceiverEndpointExpectations {
+        original: request.array()?,
+        original_kit_digest: request.array()?,
+        enrollment_digest: request.array()?,
+        evidence_digest: request.array()?,
+    };
+    let evidence = request.blob(128 * 1024)?;
+    let discovery = request.blob(4096)?;
+    request.end()?;
+    let projected = grant::parse_dpos_receiver_endpoint_evidence(evidence)
+        .map_err(|_| Error::Denied)?;
+    let receiver = ReceiverDiscoveryEvidence {
+        expected,
+        evidence,
+        own_enrollment: projected.own_receive_enrollment,
+        discovery,
+    };
+    let (capacity, scopes) = parse_original_scopes(discovery)?;
+    l::need(capacity == w::Capacity::DposI5LocalV1)?;
+    authenticate_receiver_original(None, &scopes, &receiver)?;
+    let out = read_original_objects(capacity, &scopes)?;
+    authenticate_receiver_original(None, &scopes, &receiver)?;
+    Ok(out)
 }
 
 fn retrieve_original(
@@ -1288,12 +1367,20 @@ fn retrieve_original(
     let (capacity, scopes) = parse_original_scopes(discovery)?;
     if let Some(receiver) = &receiver {
         l::need(capacity == w::Capacity::DposI5LocalV1)?;
-        authenticate_receiver_original(&kit, &scopes, receiver)?;
+        authenticate_receiver_original(Some(&kit), &scopes, receiver)?;
     } else {
         authenticate_current_delivery_original(&kit, &scopes)?;
     }
+    let out = read_original_objects(capacity, &scopes)?;
+    if let Some(receiver) = &receiver {
+        authenticate_receiver_original(Some(&kit), &scopes, receiver)?;
+    }
+    l::write(&output, &out)
+}
+
+fn read_original_objects(capacity: w::Capacity, scopes: &[OriginalReadScope]) -> Result<Zeroizing<Vec<u8>>> {
     let mut out = Zeroizing::new(original_response_tag(capacity).to_vec());
-    for scope in &scopes {
+    for scope in scopes {
         let domain = retrieve_current_original_domain(scope)?;
         l::need(
             out.len()
@@ -1302,15 +1389,27 @@ fn retrieve_original(
         )?;
         out.extend_from_slice(&domain);
     }
-    if let Some(receiver) = &receiver {
-        authenticate_receiver_original(&kit, &scopes, receiver)?;
-    }
-    l::write(&output, &out)
+    Ok(out)
 }
 
 #[cfg(test)]
 mod original_scope_tests {
     use super::*;
+
+    #[test]
+    fn installed_reader_accepts_only_its_bounded_anonymous_request_format() -> Result<()> {
+        let root = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_INSTALLED_ROOT);
+        assert!(receiver_discovery_route(&root.join("q/own-receive-original")).is_none());
+        let mut request = b"PNDRWIDR\x01".to_vec();
+        request.extend([0; 256]);
+        l::blob(&mut request, &[0; 8])?;
+        l::blob(&mut request, &[0; 8])?;
+        assert!(retrieve_installed_receiver(&request).is_err());
+        request.push(0);
+        assert!(retrieve_installed_receiver(&request).is_err());
+        assert!(retrieve_installed_receiver(b"PNDRS17D\x01\x03").is_err());
+        Ok(())
+    }
 
     #[test]
     fn gui_s18_receiver_requires_evidence_for_exact_q_receive_scope() -> Result<()> {

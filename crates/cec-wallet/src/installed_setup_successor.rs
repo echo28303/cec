@@ -8,6 +8,16 @@ pub(super) const PIN_TAG: &[u8] = b"CEC-ISOLATED-MANAGED-SUCCESSOR-HEADER-PIN\x0
 const PROPOSAL_FILE: &str = "managed-successor-01.json";
 const SIGNATURE_FILE: &str = "managed-successor-01.sig";
 
+/// Signed admission and provider facts for the first operational term.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManagedInitialView {
+    pub proposal_sha256: Id,
+    pub not_before: u64,
+    pub valid_until: u64,
+    pub provider_funded_until: u64,
+    pub provider_prepaid: [u64; 2],
+}
+
 /// Terms displayed by the native Start dialog. These values do not confer
 /// authority and carry no path, key or provider capability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +27,8 @@ pub struct ManagedSuccessorView {
     pub valid_until: u64,
     pub settled_candidate: Id,
     pub settled_height: u64,
+    pub provider_funded_until: Option<u64>,
+    pub provider_prepaid: Option<[u64; 2]>,
     pub(crate) require_reviewed_change: bool,
 }
 
@@ -28,9 +40,15 @@ pub struct ManagedStartReview {
     pub(super) route_revision: u64,
     pub(super) term: Option<TermSuccessor>,
     pub(super) initial_receiver: Option<InitialReceiverBinding>,
+    pub(super) operational_initial: Option<ManagedInitialView>,
+    pub(super) operational_admission: Option<AdmissionFiles>,
 }
 
 impl ManagedStartReview {
+    pub fn operational_initial(&self) -> Option<&ManagedInitialView> {
+        self.operational_initial.as_ref()
+    }
+
     pub fn successor(&self) -> Option<&ManagedSuccessorView> {
         self.term.as_ref().map(|term| &term.view)
     }
@@ -82,6 +100,7 @@ pub(super) struct TermSuccessor {
     pub(super) view: ManagedSuccessorView,
     pub(super) signature_sha256: Id,
     pub(super) receiver_discovery_sha256: Id,
+    receiver_evidence_sha256: Option<Id>,
     pub(super) predecessor_admission_sha256: Id,
     pub(super) owner_q: Id,
     pub(super) original_q_sha256: Id,
@@ -102,7 +121,7 @@ impl TermSuccessor {
     ) -> Result<Self> {
         let term = Self::read(install)?;
         term.check_bound_owner(
-            admission.admission_sha256,
+            admission.authority_sha256,
             || selected.public_owner(),
             || Ok(digest(&selected.original()?.0)),
         )?;
@@ -154,14 +173,23 @@ impl TermSuccessor {
         // Authenticate the original provider policies before applying a new
         // action term. This reads their established public proof only. The
         // actual service connection still checks current authority and writer.
-        let funding = cec_core::pndr_s28_grant::verify_local_endpoint_files(
-            &install.run.join("q/c.sock"),
-            install.binding.capacity,
-        )
-        .map_err(|_| WalletError::RecoveryGuarded)?;
+        let funding = install.provider_funding()?;
         proposal.check_term(install.clock_seconds, funding)?;
         let mut term = Self::from_proposal(proposal, proposal_sha256, signature_sha256)?;
         term.view.require_reviewed_change = predecessor.require_reviewed_change;
+        if install.is_operational() {
+            term.view.provider_funded_until = Some(funding.max_funded_until);
+            term.view.provider_prepaid = Some(funding.prepaid);
+            let admission = install.run.join("admission");
+            let raw = setup::read(&admission.join(RECEIVER_DISCOVERY_FILE), 8192)?;
+            if digest(&raw) != term.receiver_discovery_sha256 {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let selected: ReceiverDiscovery =
+                serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
+            term.receiver_evidence_sha256 = Some(id(&selected.evidence_sha256)?);
+            term.check_discovery_record(&admission)?;
+        }
         Ok(term)
     }
 
@@ -195,10 +223,13 @@ impl TermSuccessor {
                 valid_until: proposal.valid_until,
                 settled_candidate: id(&proposal.settled_candidate)?,
                 settled_height: proposal.settled_height,
+                provider_funded_until: None,
+                provider_prepaid: None,
                 require_reviewed_change: false,
             },
             signature_sha256,
             receiver_discovery_sha256: id(&proposal.receiver_discovery_sha256)?,
+            receiver_evidence_sha256: None,
             predecessor_admission_sha256: id(&proposal.predecessor_admission_sha256)?,
             owner_q: id(&proposal.owner_q)?,
             original_q_sha256: id(&proposal.original_q_sha256)?,
@@ -216,7 +247,17 @@ impl TermSuccessor {
     }
 
     pub(super) fn check_current(&self, install: &InstalledSetup) -> Result<()> {
-        self.check_current_record(&install.run.join("admission"))
+        self.check_current_record(&install.run.join("admission"))?;
+        if install.is_operational() {
+            let funding = install.provider_funding()?;
+            if funding.origin != install.clock_seconds
+                || Some(funding.max_funded_until) != self.view.provider_funded_until
+                || Some(funding.prepaid) != self.view.provider_prepaid
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        Ok(())
     }
 
     fn check_current_record(&self, admission: &Path) -> Result<()> {
@@ -238,6 +279,12 @@ impl TermSuccessor {
         let raw = setup::read(&admission.join(RECEIVER_DISCOVERY_FILE), 8192)?;
         if digest(&raw) != self.receiver_discovery_sha256 {
             return Err(WalletError::RecoveryGuarded);
+        }
+        if let Some(expected) = self.receiver_evidence_sha256 {
+            let evidence = setup::read(&admission.join(RECEIVER_EVIDENCE_FILE), MAX_PUBLIC)?;
+            if digest(&evidence) != expected {
+                return Err(WalletError::RecoveryGuarded);
+            }
         }
         Ok(())
     }

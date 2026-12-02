@@ -9143,6 +9143,10 @@ impl CurrentHistorySourceV2 {
             };
             if permit["pndr_binding"]["schema_version"] == GUI_S18_R1_BINDING_SCHEMA {
                 GUI_S18_AUTHORIZATION_SCHEMA
+            } else if permit["pndr_binding"]["schema_version"]
+                == cec_core::pndr_wallet_installed_binding::BINDING_SCHEMA
+            {
+                cec_core::pndr_wallet_installed_binding::AUTHORIZATION_SCHEMA
             } else {
                 "cec-dpos-s06-local-network-authorization-v3"
             }

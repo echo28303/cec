@@ -1559,9 +1559,9 @@ impl<'a> S18OwnedContact<'a> {
             .filter(|permit| {
                 descriptor.dpos_s06_local()
                     && descriptor.network_admission_allowed()
-                    && permit.manifest()["schema_version"] == route::GUI_S18_AUTHORIZATION_SCHEMA
-                    && permit.manifest()["pndr_binding"]["schema_version"]
-                        == route::GUI_S18_R1_BINDING_SCHEMA
+                    && (permit.manifest()["schema_version"] == route::GUI_S18_AUTHORIZATION_SCHEMA
+                        && permit.manifest()["pndr_binding"]["schema_version"] == route::GUI_S18_R1_BINDING_SCHEMA
+                        || cec_core::pndr_wallet_installed_binding::verify_manifest(permit.manifest()).is_ok())
             })
             .ok_or(WalletError::Network)?;
         let binding =
@@ -1966,9 +1966,11 @@ impl ProtectionCustody<'_> {
                 if path.starts_with(root) {
                     selected.read(path, maximum)
                 } else {
-                    crate::protected_worker::require_tmpfs(
-                        path.parent().ok_or(WalletError::Permissions)?,
-                    )?;
+                    if !crate::pndr_owner_services::installed_provider_projection(root, path) {
+                        crate::protected_worker::require_tmpfs(
+                            path.parent().ok_or(WalletError::Permissions)?,
+                        )?;
+                    }
                     read(path, maximum)
                 }
             }
@@ -2467,7 +2469,20 @@ fn protect_wallet_with_custody(
     if pair.original != original.0 || pair.capacity != expected_capacity {
         return Err(WalletError::Network);
     }
-    {
+    let operational_evidence = match &custody {
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        ProtectionCustody::Selected(selected) if crate::receiver_endpoint::operational_owner(root) => {
+            let evidence = crate::receiver_endpoint::reopen_custody(
+                selected.records(), Sha256::digest(original.0).into(),
+            )?;
+            if evidence.enrollment()? != enrollment.as_slice() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            Some(evidence)
+        }
+        _ => None,
+    };
+    if operational_evidence.is_none() {
         pndr_recovery::verify_s28_endpoint_authority(&settings.endpoint_root.join("c.sock"))?;
     }
     let receive = custody.read(root, &root.join("receive-key.cipher"), 65536)?;
@@ -2555,13 +2570,15 @@ fn protect_wallet_with_custody(
         .trusted_now()
         .inspect_err(|error| eprintln!("PNDR_SETUP_PROTECT stage=CLOCK class={error}"))?;
     mapped(
-        protection::check_enrollment_protection(
+        protection::check_enrollment_protection_with_endpoint_evidence(
             &endpoint.join("c.sock"),
             &enrollment,
             now,
             required_until,
             &outgoing_receive,
             &change,
+            21,
+            operational_evidence.as_ref(),
         )
         .inspect_err(|error| {
             // Closed fieldless verifier enum only; never log challenged evidence,
@@ -2571,7 +2588,7 @@ fn protect_wallet_with_custody(
     )
     .inspect_err(|error| eprintln!("PNDR_SETUP_PROTECT stage=OUTGOING_PROTECTION class={error}"))?;
     mapped(
-        protection::check_enrollment_protection_at(
+        protection::check_enrollment_protection_with_endpoint_evidence(
             &endpoint.join("c.sock"),
             &receive_enrollment,
             services.trusted_now()?,
@@ -2579,6 +2596,7 @@ fn protect_wallet_with_custody(
             &receive,
             &change,
             44,
+            operational_evidence.as_ref(),
         )
         .inspect_err(|error| {
             eprintln!("PNDR_SETUP_PROTECTION_CHECK scope=OWN_RECEIVE class={error:?}");
@@ -2746,15 +2764,17 @@ fn protect_wallet_with_custody(
     }
     drop((wallet, view));
     // A second challenge verifies real key/receipt retention after publication.
-    mapped(protection::check_enrollment_protection(
+    mapped(protection::check_enrollment_protection_with_endpoint_evidence(
         &endpoint.join("c.sock"),
         &enrollment,
         services.trusted_now()?,
         required_until,
         &outgoing_receive,
         &change,
+        21,
+        operational_evidence.as_ref(),
     ))?;
-    mapped(protection::check_enrollment_protection_at(
+    mapped(protection::check_enrollment_protection_with_endpoint_evidence(
         &endpoint.join("c.sock"),
         &receive_enrollment,
         services.trusted_now()?,
@@ -2762,6 +2782,7 @@ fn protect_wallet_with_custody(
         &receive,
         &change,
         44,
+        operational_evidence.as_ref(),
     ))?;
     custody.retain(
         root,

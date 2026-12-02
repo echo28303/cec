@@ -3613,8 +3613,31 @@ impl Drop for Driver {
     }
 }
 
-fn run() -> Result<()> {
-    let args: Vec<_> = std::env::args_os().collect();
+fn installed_reader(args: &[std::ffi::OsString]) -> Result<()> {
+    use std::io::{Read, Write};
+
+    if args.len() == 3 && args[1] == "--project-installed-receiver" {
+        return delivery::project_installed_receiver(Path::new(&args[2]), std::io::stdout().lock());
+    }
+    l::need(args.len() == 2 && args[1] == "--read-installed-receiver")?;
+    l::need(std::fs::read_link("/proc/self/fd/0").is_ok_and(|path| {
+        path.as_os_str().as_encoded_bytes().starts_with(b"pipe:[")
+    }))?;
+    const REQUEST_MAX: usize = 192 * 1024;
+    let mut request = Zeroizing::new(Vec::new());
+    std::io::stdin()
+        .lock()
+        .take((REQUEST_MAX + 1) as u64)
+        .read_to_end(&mut request)
+        .map_err(|_| Error::StorageUnavailable)?;
+    l::need(request.len() <= REQUEST_MAX)?;
+    let objects = delivery::retrieve_installed_receiver(&request)?;
+    let mut output = std::io::stdout().lock();
+    output.write_all(&objects).map_err(|_| Error::StorageUnavailable)?;
+    output.flush().map_err(|_| Error::StorageUnavailable)
+}
+
+fn run(args: &[std::ffi::OsString]) -> Result<()> {
     if cfg!(feature = "gui-s25-receiver-reader") {
         let run = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_GUI_S25_ROOT);
         if args.len() == 3 && args[1] == "--project-gui-s25-receiver" {
@@ -3626,7 +3649,7 @@ fn run() -> Result<()> {
             l::current_local_root(request).as_deref() == Some(run)
                 && request.file_name().is_some_and(|name| name == "request"),
         )?;
-        return delivery::retrieve_gui_s25_receiver(request, &l::read(request, 192 * 1024)?);
+        return delivery::retrieve_gui_receiver(run, request, &l::read(request, 192 * 1024)?);
     }
     if args.len() == 3
         && matches!(
@@ -3671,8 +3694,12 @@ fn run() -> Result<()> {
     Err(Error::Denied)
 }
 pub(super) fn main() {
-    match run() {
-        Ok(()) => println!("S17_MAILBOX_DRIVER PASS"),
+    let args: Vec<_> = std::env::args_os().collect();
+    let installed = cfg!(feature = "installed-receiver-reader");
+    let result = if installed { installed_reader(&args) } else { run(&args) };
+    match result {
+        Ok(()) if !installed => println!("S17_MAILBOX_DRIVER PASS"),
+        Ok(()) => (),
         Err(e) => {
             eprintln!("S17_MAILBOX_DRIVER FAIL {}", e as u8);
             std::process::exit(1)

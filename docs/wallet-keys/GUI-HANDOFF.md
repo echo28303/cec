@@ -1648,12 +1648,15 @@ cold opening reads its exact saved original without rerunning protection.
 
 ### Managed payments from the installed Derived wallet
 
-For the exact isolated S18 managed installation, keep the `NativeSetup`,
+For an admitted isolated managed installation, keep the `NativeSetup`,
 `NativeWallet`, `Session`, `NativeNetwork` and `AccountRoute` returned by the
 ordinary setup and opening path. Continue to authenticate installed setup
 through its independent installer digest and signed checkpoint history.
-The separate [managed installation contract](GUI-S18-MANAGED-INSTALLATION.md)
-binds the actual created owner and its current managed provider route.
+The [operational installation contract](GUI-S27-OPERATIONAL-INSTALLATION.md)
+requires the distinct `InstalledSetup::load_operational` entry with an
+independently selected instance and issuer. The older
+[managed installation contract](GUI-S18-MANAGED-INSTALLATION.md) retains its
+recorded purpose and placement.
 
 For a V2 installation, call `InstalledSetup::review_managed_start` with
 the installed setup and current wallet, session, network and account route.
@@ -1664,6 +1667,13 @@ revocation check. Native admission rechecks completed setup, current
 custody, Direct policy and the reviewed receiver evidence or service term
 before enabling the managed client. A failed post-Start currentness check
 revokes the wallet and joins the runtime.
+
+In an operational installation, show the reviewed initial or successor term,
+the provider funding facts and the authorization fingerprint. The native
+application authenticates the current signed cut and its ancestry at Start.
+Independently joined cold services reproject only the needed temporary worker
+inputs. Keep the durable `runtime-client` command and receipt records with the
+original protected owner.
 
 Start grants access to the ordinary scoped acquisition path. Use the managed
 client with native Sync, receiving discovery, balance, review and Activity

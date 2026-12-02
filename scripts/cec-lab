@@ -89,6 +89,10 @@ GUI_S25_BINDING = "cec-wallet-gui-s25-installed-recovery-binding-v1"
 GUI_S25_AUTHORIZATION = "cec-wallet-gui-s25-installed-recovery-local-network-authorization-v1"
 GUI_S25_NAMESPACE = (ROOT == GUI_S03_NATIVE.parents[3]
                      and os.environ.get("CEC_LAB_GUI_S25_NATIVE") == str(GUI_S25_NATIVE))
+WALLET_INSTALLED_ROOT = Path("/run/cec-wallet-installed")
+WALLET_INSTALLED_NATIVE = WALLET_INSTALLED_ROOT / "native"
+WALLET_INSTALLED_BINDING = "cec-wallet-installed-configuration-v1"
+WALLET_INSTALLED_AUTHORIZATION = "cec-wallet-installed-local-network-authorization-v1"
 
 W21_SWAP_NATIVE = Path("/media/echo/WD4TB1/privacy_coin/cec/.local/w21-swap/s09-v1/native")
 W21_SWAP_TOPIC = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/w21-w27-foundation/cec")
@@ -104,9 +108,24 @@ def gui_s25_native_run(path: Path) -> bool:
                  if ":" in line] == ["lo"])
 
 
+def wallet_installed_native_run(path: Path) -> bool:
+    if (path != WALLET_INSTALLED_NATIVE
+            or os.environ.get("CEC_LAB_WALLET_INSTALLED_NATIVE") != str(WALLET_INSTALLED_NATIVE)
+            or Path(__file__).resolve() not in (
+                ROOT / "scripts/cec-lab", WALLET_INSTALLED_NATIVE / "bin/cec-lab-driver.py")
+            or Path("/home").exists()):
+        return False
+    mounts = [row.split(" ") for row in Path("/proc/self/mountinfo").read_text().splitlines()]
+    return (any(row[4] == "/" and row[row.index("-") + 1] == "tmpfs" for row in mounts)
+            and any(row[4] == str(WALLET_INSTALLED_ROOT) for row in mounts)
+            and [line.split(":", 1)[0].strip() for line in Path("/proc/net/dev").read_text().splitlines()
+                 if ":" in line] == ["lo"])
+
+
 def support_directory() -> Path:
     if (GUI_S03_NAMESPACE or GUI_S04_NAMESPACE or GUI_S05_NAMESPACE or GUI_S07_NAMESPACE
-            or GUI_S18_NAMESPACE or GUI_S25_NAMESPACE):
+            or GUI_S18_NAMESPACE or GUI_S25_NAMESPACE
+            or wallet_installed_native_run(WALLET_INSTALLED_NATIVE)):
         # The isolated GUI launch binds the selected public policy file and
         # records the source checkout before entering the namespace.
         return ROOT.parent / "cec-support"
@@ -1479,7 +1498,8 @@ class Run:
         self._nam_supply_controller = None
         self.path = path.resolve(strict=True)
         require(self.path.is_relative_to((ROOT / ".local").resolve())
-                or w21_swap_worktree_run(self.path) or gui_s25_native_run(self.path),
+                or w21_swap_worktree_run(self.path) or gui_s25_native_run(self.path)
+                or wallet_installed_native_run(self.path),
                 "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
         private(self.path, True)
         self.sentinel = read_json(self.path / "RUN-SENTINEL.json")
@@ -4079,7 +4099,7 @@ def dpos_s06_run_path(path):
     wallet_w03_s08 = wallet_w03.parent / "w03-s08"
     financial = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/w16-w20/cec/.local/w16-w20/s06")
     repeat = Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/w21-w27-foundation/cec/.local/s13-r1/native")
-    return wallet_s08_run_path(path) or Path(path) in (financial / "r1/native", financial / "r2/native",
+    return wallet_s08_run_path(path) or wallet_installed_native_run(Path(path)) or Path(path) in (financial / "r1/native", financial / "r2/native",
                           financial / "r3/native", financial / "r4/native", financial / "r5/native",
                           financial.parent / "s07/r1/native", financial.parent / "s07/r2/native",
                           financial.parent / "s07/r3/native",
@@ -4239,6 +4259,13 @@ def require_gui_plan(run: Path, plan: dict) -> None:
                 and binding.get("runtime_roles") == GUI_S03_RUNTIME_ROLES
                 and binding.get("restored_owner_root") == str(GUI_S25_ROOT / "desktop/destination/recovered"),
                 "GUI_S25_EXACT_PLAN_AND_NAMESPACE")
+    if run == WALLET_INSTALLED_NATIVE or (
+            isinstance(binding, dict) and binding.get("schema_version") == WALLET_INSTALLED_BINDING):
+        require(wallet_installed_native_run(run) and type(plan.get("dpos_s06")) is dict
+                and type(binding) is dict and binding.get("schema_version") == WALLET_INSTALLED_BINDING
+                and binding.get("runtime_roles") == GUI_S03_RUNTIME_ROLES
+                and "restored_owner_root" not in binding,
+                "WALLET_INSTALLED_EXACT_PLAN_AND_NAMESPACE")
 
 
 def _finish_initialization_tail(run, plan, generated, native_roster, nodes, binaries, commands,
@@ -4301,6 +4328,8 @@ def _finish_initialization_tail(run, plan, generated, native_roster, nodes, bina
             authorization["schema_version"] = GUI_S18_AUTHORIZATION
         elif run == GUI_S25_NATIVE:
             authorization["schema_version"] = GUI_S25_AUTHORIZATION
+        elif run == WALLET_INSTALLED_NATIVE:
+            authorization["schema_version"] = WALLET_INSTALLED_AUTHORIZATION
         if dpos_p3 or dpos_p5 or dpos_p6 or dpos_p7 or dpos_p9 or dpos_p10 or dpos_p11 or nam_s10 or nam_s12 or dpos_s06 or swaps_s04 or swaps_s05 or swaps_s06 or swaps_s08 or swaps_s18 or swaps_s09 or swaps_s07:
             bind_p3_pool_authorization(authorization_nodes, generated.get("native_genesis_pools"))
             authorization["local_profile_hex"] = plan["swaps_s08" if swaps_s08 else "swaps_s18" if swaps_s18 else "swaps_s09" if swaps_s09 else "swaps_s07" if swaps_s07 else "swaps_s06" if swaps_s06 else "swaps_s05" if swaps_s05 else "swaps_s04" if swaps_s04 else "dpos_s06" if dpos_s06 else "nam_s12" if nam_s12 else "nam_s10" if nam_s10 else "dpos_p11" if dpos_p11 else "dpos_p10" if dpos_p10 else "dpos_p9" if dpos_p9 else "dpos_p7" if dpos_p7 else "dpos_p6" if dpos_p6 else "dpos_p5" if dpos_p5 else "dpos_p3"]["local_profile_hex"]
@@ -4354,7 +4383,8 @@ def _finish_initialization_tail(run, plan, generated, native_roster, nodes, bina
     if ((GUI_S03_NAMESPACE and run == GUI_S03_NATIVE) or (GUI_S04_NAMESPACE and run == GUI_S04_NATIVE)
             or run == GUI_S05_NAMESPACE or run == GUI_S07_NAMESPACE
             or (GUI_S18_NAMESPACE and run == GUI_S18_NATIVE)
-            or (GUI_S25_NAMESPACE and run == GUI_S25_NATIVE)):
+            or (GUI_S25_NAMESPACE and run == GUI_S25_NATIVE)
+            or wallet_installed_native_run(run)):
         # The supervisor commits and seals source provenance on the host.
         # The fixture namespace has no access to the source repository's Git DB.
         binding = read_json(run / "artifact-build.json")
@@ -5072,7 +5102,9 @@ def initialize(args) -> dict:
     require(canonical_destination.is_relative_to((ROOT / ".local").resolve())
             or (swaps_s09 and destination == canonical_destination
                 and w21_swap_worktree_run(canonical_destination))
-            or (destination == canonical_destination and gui_s25_native_run(canonical_destination)),
+            or (destination == canonical_destination
+                and (gui_s25_native_run(canonical_destination)
+                     or wallet_installed_native_run(canonical_destination))),
             "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
     binding = plan.get("dpos_s06_binding")
     if canonical_destination == GUI_S25_NATIVE or isinstance(binding, dict) and binding.get("schema_version") == GUI_S25_BINDING:

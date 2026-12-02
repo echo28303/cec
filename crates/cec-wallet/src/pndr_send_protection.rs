@@ -1663,12 +1663,18 @@ pub(crate) fn coordinator_request_with_receiver_evidence(
     ) {
         return result.map_err(|_| Error::Authority);
     }
-    if let Some(evidence) = evidence {
+    if crate::receiver_endpoint::operational_endpoint(endpoint) {
+        let evidence = evidence.ok_or(Error::Authority)?;
+        cec_abci::pndr_transport::UnixTransport::new_operational_receiver_endpoint(
+            endpoint, capacity, cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1,
+            &evidence.bytes, evidence.expected,
+        ).map_err(|_| Error::Authority)?;
+    } else if let Some(evidence) = evidence {
         cec_abci::pndr_transport::UnixTransport::new_for_capacity_with_receiver_evidence(
             endpoint,
             capacity,
             cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1,
-            evidence.bytes.clone(),
+            std::sync::Arc::from(evidence.bytes.as_slice()),
             evidence.expected,
         )
         .map_err(|_| Error::Authority)?;
@@ -2251,6 +2257,21 @@ pub(crate) fn check_enrollment_protection_at(
     change_key: &[u8],
     op: u8,
 ) -> Result<()> {
+    check_enrollment_protection_with_endpoint_evidence(
+        endpoint, enrollment, now, until, receive_key, change_key, op, None,
+    )
+}
+
+pub(crate) fn check_enrollment_protection_with_endpoint_evidence(
+    endpoint: &std::path::Path,
+    enrollment: &[u8],
+    now: u64,
+    until: u64,
+    receive_key: &[u8],
+    change_key: &[u8],
+    op: u8,
+    evidence: Option<&crate::receiver_endpoint::Evidence>,
+) -> Result<()> {
     if !matches!(op, 21 | 44) {
         return Err(Error::Authority);
     }
@@ -2277,7 +2298,9 @@ pub(crate) fn check_enrollment_protection_at(
             .try_fill_bytes(challenge)
             .map_err(|_| Error::Authority)?;
     }
-    let raw = coordinator_request_for_capacity(endpoint, op, &challenges.concat(), pair.capacity)?;
+    let raw = coordinator_request_with_receiver_evidence(
+        endpoint, op, &challenges.concat(), pair.capacity, evidence,
+    )?;
     let providers = decode_evidence(&raw, &pair, &contexts, &challenges)?;
     check_scope_domains(&pair, &recipient_pair, &providers)?;
     for provider in &providers {

@@ -365,6 +365,10 @@ fn installed_direct_binding_survives_draft_save_and_rejects_route_changes() {
         binding(),
         Err(WalletError::ServiceTransportRequired)
     ));
+    assert!(matches!(
+        revision(),
+        Err(WalletError::ServiceTransportRequired)
+    ));
     change(&mut network, ServiceTransport::Direct, [21; 32]);
     assert_ne!(binding().unwrap(), Some(direct));
 }

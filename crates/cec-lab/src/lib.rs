@@ -545,6 +545,7 @@ impl Plan {
             let installed_setup_issuer = self.dpos_s06_binding.as_ref().is_some_and(|value| {
                 value["schema_version"] == cec_core::pndr_dpos_s06_binding::GUI_S18_R1_BINDING_SCHEMA
                     || value["schema_version"] == cec_core::pndr_wallet_gui_s25_binding::SCHEMA
+                    || value["schema_version"] == cec_core::pndr_wallet_installed_binding::BINDING_SCHEMA
             });
             if self.validator_count != 4
                 || self.pndr_local_authorization != Some(true)

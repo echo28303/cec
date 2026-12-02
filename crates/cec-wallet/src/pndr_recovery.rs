@@ -4623,8 +4623,14 @@ impl PinnedArchiveWorker {
         }
         let mut selected_paths = Vec::new();
         let receiver_route = tag == b"PNDRS17A\x07" && self.receiver_evidence.is_some();
+        let operational_receiver = receiver_route && self.authority_root.as_deref().is_some_and(|path| {
+            crate::receiver_endpoint::operational_endpoint(&path.join("c.sock"))
+        });
         let receiver_archive = receiver_route && role == 3;
-        let tag = if receiver_route {
+        let mut input = Stdio::null();
+        let tag = if operational_receiver {
+            b"PNDRS17A\x0B".as_slice()
+        } else if receiver_route {
             b"PNDRS17A\x09".as_slice()
         } else {
             tag
@@ -4635,7 +4641,7 @@ impl PinnedArchiveWorker {
                     .authority_root
                     .as_deref()
                     .is_some_and(|path| crate::receiver_endpoint::installed_recovery_endpoint(path).is_some());
-            if (!matches!(role, 4 | 5) && !selected_archive) || !self.protected {
+            if (!matches!(role, 4 | 5) && !selected_archive && !operational_receiver) || !self.protected {
                 return Err(WalletError::RecoveryGuarded);
             }
             let evidence = self
@@ -4648,15 +4654,20 @@ impl PinnedArchiveWorker {
                 return Err(WalletError::RecoveryGuarded);
             }
             selected_paths.extend_from_slice(&supplied_paths[..2]);
-            let evidence_path = root.join(format!("receiver-evidence-{role}"));
             let expectation_path = root.join(format!("receiver-expectations-{role}"));
-            self.write_private(workspace_root, &evidence_path, &evidence.bytes)?;
+            if operational_receiver {
+                input = sealed_archive_receiver_input(&evidence.bytes)?;
+            } else {
+                let evidence_path = root.join(format!("receiver-evidence-{role}"));
+                self.write_private(workspace_root, &evidence_path, &evidence.bytes)?;
+                selected_paths.push(evidence_path);
+            }
             self.write_private(
                 workspace_root,
                 &expectation_path,
                 &evidence.expectations_bytes(),
             )?;
-            selected_paths.extend([evidence_path, expectation_path]);
+            selected_paths.push(expectation_path);
             selected_paths.extend_from_slice(&supplied_paths[2..]);
         } else if matches!(tag, b"PNDRS17A\x06" | b"PNDRS17A\x07") {
             if !matches!(role, 2..=5) || paths.len() < 2 {
@@ -4727,7 +4738,9 @@ impl PinnedArchiveWorker {
         } else {
             tag.to_vec()
         };
-        let worker_namespace = if self.gui_s25_restore_opener {
+        let worker_namespace = if operational_receiver {
+            Path::new(cec_core::pndr_s28_grant::WALLET_INSTALLED_PROTECTED_ARCHIVE_ROOT)
+        } else if self.gui_s25_restore_opener {
             if !receiver_route || !matches!(role, 3 | 5) {
                 return Err(WalletError::RecoveryGuarded);
             }
@@ -4832,10 +4845,10 @@ impl PinnedArchiveWorker {
         };
         command
             .env_clear()
-            .stdin(Stdio::null())
+            .stdin(input)
             .stdout(stdout)
             .stderr(stderr);
-        let output_limit = if matches!(tag, b"PNDRS17A\x06" | b"PNDRS17A\x07" | b"PNDRS17A\x09") {
+        let output_limit = if matches!(tag, b"PNDRS17A\x06" | b"PNDRS17A\x07" | b"PNDRS17A\x09" | b"PNDRS17A\x0B") {
             cec_core::pndr_publication::S28Local::SEALED_ARCHIVE_BYTES
         } else {
             2 * 1024 * 1024
@@ -5541,12 +5554,15 @@ impl PinnedArchiveWorker {
             && capacity == cec_core::pndr_publication::Capacity::DposI5LocalV1
         {
             use cec_core::pndr_dpos_s06_binding as route;
-            let run = Path::new(route::GUI_S18_R1_ROOT);
-            let endpoint = run.join("q");
-            let owner = route::financial_owner_root(run, "q");
-            if self.authority_root.as_deref().map(Path::as_os_str) == Some(endpoint.as_os_str())
-                && private_root.as_os_str() == owner.as_os_str()
-                && backend.as_os_str() == owner.join("recovery-backend").as_os_str()
+            if [route::GUI_S18_R1_ROOT, cec_core::pndr_wallet_installed_binding::RUN_ROOT]
+                .into_iter().any(|run| {
+                    let run = Path::new(run);
+                    let endpoint = run.join("q");
+                    let owner = route::financial_owner_root(run, "q");
+                    self.authority_root.as_deref().map(Path::as_os_str) == Some(endpoint.as_os_str())
+                        && private_root.as_os_str() == owner.as_os_str()
+                        && backend.as_os_str() == owner.join("recovery-backend").as_os_str()
+                })
             {
                 if selected.wallet != original.0[128..]
                     || selected.context != joint_context_hash(original)?
@@ -6048,6 +6064,9 @@ fn s09_protected_authority_scope(path: &Path) -> bool {
     if w16_w20_protected_scope(path).is_some() {
         return true;
     }
+    if installed_archive_scope(path) {
+        return true;
+    }
     if cec_core::pndr_dpos_s06_binding::financial_fixture_roots().any(|root| {
         let root = Path::new(root);
         ["p", "q", "r"].into_iter().any(|role| {
@@ -6118,6 +6137,45 @@ fn s09_protected_authority_scope(path: &Path) -> bool {
             })
 }
 
+#[cfg(feature = "pndr-send-candidate")]
+fn installed_archive_scope(path: &Path) -> bool {
+    use cec_core::pndr_dpos_s06_binding::financial_owner_root;
+    let root = Path::new(cec_core::pndr_wallet_installed_binding::RUN_ROOT);
+    ["p", "q", "r"].into_iter().any(|role| {
+        path.as_os_str() == root.join(role).as_os_str()
+            || path.as_os_str() == financial_owner_root(root, role).as_os_str()
+    })
+}
+
+#[cfg(all(feature = "pndr-send-candidate", target_os = "linux"))]
+fn sealed_archive_receiver_input(bytes: &[u8]) -> Result<std::process::Stdio> {
+    use std::{
+        fs::File,
+        io::{Seek, Write},
+        os::fd::{AsRawFd, FromRawFd},
+        process::Stdio,
+    };
+    let descriptor = unsafe {
+        libc::memfd_create(c"cec-archive-receiver-input".as_ptr(),
+            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)
+    };
+    if descriptor < 0 {
+        return Err(WalletError::Io);
+    }
+    let mut file = unsafe { File::from_raw_fd(descriptor) };
+    file.write_all(bytes).and_then(|()| file.rewind()).map_err(|_| WalletError::Io)?;
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } != 0 {
+        return Err(WalletError::Permissions);
+    }
+    Ok(Stdio::from(file))
+}
+
+#[cfg(all(feature = "pndr-send-candidate", not(target_os = "linux")))]
+fn sealed_archive_receiver_input(_: &[u8]) -> Result<std::process::Stdio> {
+    Err(WalletError::Permissions)
+}
+
 /// Select only the maintained local contexts. A root selects candidate DATA;
 /// the shared signature/configuration verifier supplies the parser authority.
 #[cfg(feature = "pndr-send-candidate")]
@@ -6130,6 +6188,9 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         })
     {
         return Err(WalletError::Permissions);
+    }
+    if installed_archive_scope(path) {
+        return Ok(cec_core::pndr_wallet_installed_binding::RUN_ROOT.into());
     }
     #[cfg(feature = "pndr-local-network-candidate")]
     if let Some(run) = path

@@ -24,6 +24,7 @@ s12h-coordinator = []
 s13-coordinator = ["s12h-coordinator"]
 s04-disposable-fixture = ["s13-coordinator"]
 gui-s25-receiver-reader = ["s13-coordinator"]
+installed-receiver-reader = ["s13-coordinator"]
 
 [[bin]]
 name = "s17-coordinator"

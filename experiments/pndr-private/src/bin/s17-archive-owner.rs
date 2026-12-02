@@ -6,6 +6,8 @@ use pndr_private::s28_grant::WALLET_GUI_S11_PROTECTED_WORKER_ROOT as GUI_S11_PRO
 use pndr_private::s28_grant::{
     WALLET_GUI_S25_PROTECTED_WORKER_ROOT as GUI_S25_PROTECTED_ROOT,
     WALLET_GUI_S25_ROOT as GUI_S25_ROOT,
+    WALLET_INSTALLED_PROTECTED_ARCHIVE_ROOT as INSTALLED_ARCHIVE_ROOT,
+    WALLET_INSTALLED_ROOT as INSTALLED_ROOT,
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -177,6 +179,7 @@ const DPOS_I5_TAG: &[u8] = b"PNDRS17A\x07";
 const RECEIVER_TAG: &[u8] = b"PNDRS17A\x09";
 const IN_PROCESS_TAG: &[u8] = b"PNDRS17A\x08";
 const PROTECTED_COMPONENT_TAG: &[u8] = b"PNDRS17A\x0A";
+const INSTALLED_PROTECTED_TAG: &[u8] = b"PNDRS17A\x0B";
 static COMPONENT: std::sync::OnceLock<pndr_private::in_process_scope::ComponentScope> =
     std::sync::OnceLock::new();
 // Current enrollment and delivery-key services share no archive/control parser.
@@ -216,6 +219,15 @@ fn s28_scope(paths: &[&Path]) -> Result<()> {
     if paths.first().is_some_and(|path| path.starts_with(GUI_S25_ROOT)) {
         return need(paths.iter().all(|path| s25_archive_path(path)), Error::Permission);
     }
+    if paths.first().is_some_and(|path| path.starts_with(INSTALLED_ROOT)) {
+        return need(paths.iter().all(|path| installed_archive_path(path)), Error::Permission);
+    }
+    if paths.first().is_some_and(|path| path.starts_with(INSTALLED_ARCHIVE_ROOT)) {
+        return need(
+            paths.iter().all(|path| installed_protected_archive_path(path)),
+            Error::Permission,
+        );
+    }
     let selected = local_roots()
         .chain(pndr_private::s28_grant::SWAPS_S04_ROOTS)
         .chain(pndr_private::s28_grant::SWAPS_S05_ROOTS)
@@ -251,6 +263,77 @@ fn s25_archive_path(path: &Path) -> bool {
     ]
     .into_iter()
     .any(|scope| relative.starts_with(scope))
+}
+
+fn installed_archive_path(path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(INSTALLED_ROOT) else {
+        return false;
+    };
+    path.as_os_str().len() <= 1000
+        && path.components().collect::<PathBuf>().as_os_str() == path.as_os_str()
+        && ["p", "q", "r", "w/p", "w/q", "w/r"]
+            .into_iter()
+            .any(|scope| relative.starts_with(scope))
+}
+
+fn installed_archive_factors(original: &Path, backend: &Path) -> bool {
+    let root = Path::new(INSTALLED_ROOT);
+    ["p", "q", "r"].into_iter().any(|role| {
+        let staging = root.join("w").join(role);
+        (original.as_os_str() == staging.join("original").as_os_str()
+            || original.as_os_str() == root.join(role).join("original").as_os_str())
+            && backend.as_os_str() == staging.join("recovery-backend").as_os_str()
+    })
+}
+
+fn installed_protected_archive_path(path: &Path) -> bool {
+    path.parent() == Some(Path::new(INSTALLED_ARCHIVE_ROOT))
+        && path.as_os_str().len() <= 1000
+        && path.components().collect::<PathBuf>().as_os_str() == path.as_os_str()
+}
+
+fn installed_receiver_evidence() -> Result<Zeroizing<Vec<u8>>> {
+    const MAX: usize = 128 * 1024;
+    let source = fs::read_link("/proc/self/fd/0").map_err(|_| Error::Permission)?;
+    let name = source.as_os_str().as_encoded_bytes();
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK;
+    need(
+        name.starts_with(b"pipe:[")
+            || (name.starts_with(b"/memfd:")
+                && {
+                    let actual = unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_GET_SEALS) };
+                    actual >= 0 && actual & seals == seals
+                }),
+        Error::Permission,
+    )?;
+    let mut raw = Zeroizing::new(Vec::new());
+    std::io::stdin()
+        .lock()
+        .take((MAX + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|_| Error::Storage)?;
+    need(raw.len() <= MAX, Error::Bounds)?;
+    Ok(raw)
+}
+
+fn installed_archive_namespace() -> Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    for path in [PathBuf::from("/"), Path::new(INSTALLED_ROOT).join("w")] {
+        let text = CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Storage)?;
+        let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+        need(
+            unsafe { libc::statfs(text.as_ptr(), &mut info) } == 0
+                && info.f_type == libc::TMPFS_MAGIC,
+            Error::Permission,
+        )?;
+    }
+    let interfaces = fs::read_to_string("/proc/net/dev").map_err(|_| Error::Permission)?;
+    need(
+        !Path::new("/home").exists()
+            && interfaces.lines().skip(2)
+                .map(|line| line.split(':').next().map(str::trim)).eq([Some("lo")]),
+        Error::Permission,
+    )
 }
 
 #[test]
@@ -289,6 +372,7 @@ struct Request<'a> {
     offline_root: Option<&'static str>,
     s02_workspace: Option<PathBuf>,
     paths_read: usize,
+    installed_protected: bool,
 }
 impl<'a> Request<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -302,6 +386,10 @@ impl<'a> Request<'a> {
         need(n > 0 && n <= 1000, Error::Bounds)?;
         let path = PathBuf::from(std::str::from_utf8(self.take(n)?).map_err(|_| Error::Encoding)?);
         inside(&path)?;
+        need(
+            self.installed_protected == installed_protected_archive_path(&path),
+            Error::Permission,
+        )?;
         let s02_workspace = s02_worker_root(&path);
         if self.paths_read == 0 {
             self.s02_workspace = s02_workspace.map(Path::to_path_buf);
@@ -337,6 +425,13 @@ impl<'a> Request<'a> {
 fn inside(path: &Path) -> Result<()> {
     if cfg!(feature = "gui-s25-receiver-archive-opener") || path.starts_with(GUI_S25_ROOT) {
         return need(s25_archive_path(path), Error::Permission);
+    }
+    if path.starts_with(INSTALLED_ROOT) {
+        need(installed_archive_path(path), Error::Permission)?;
+        return installed_archive_namespace();
+    }
+    if path.starts_with(INSTALLED_ARCHIVE_ROOT) {
+        return need(installed_protected_archive_path(path), Error::Permission);
     }
     if let Some(scope) = COMPONENT.get() {
         if let Some(route) = pndr_private::in_process_scope::ORDINARY_BALANCE_ROUTES
@@ -410,6 +505,9 @@ fn parent(path: &Path) -> Result<()> {
     if cfg!(feature = "gui-s25-receiver-archive-opener") {
         protected_isolation(Path::new(GUI_S25_PROTECTED_ROOT))?;
     }
+    if path.starts_with(INSTALLED_ARCHIVE_ROOT) {
+        protected_isolation(Path::new(INSTALLED_ARCHIVE_ROOT))?;
+    }
     let directory = path.parent().ok_or(Error::Storage)?;
     let s02_workspace = s02_worker_root(path);
     if let Some(workspace) = s02_workspace {
@@ -430,6 +528,8 @@ fn parent(path: &Path) -> Result<()> {
         if s02_workspace == Some(part)
             || COMPONENT.get().is_some_and(|scope| scope.contains(part))
             || (path.starts_with(GUI_S25_ROOT) && part.starts_with(GUI_S25_ROOT))
+            || (path.starts_with(INSTALLED_ROOT) && part.starts_with(INSTALLED_ROOT))
+            || part.as_os_str() == Path::new(INSTALLED_ARCHIVE_ROOT).as_os_str()
             || local_roots()
                 .chain(pndr_private::s28_grant::SWAPS_S04_ROOTS)
                 .chain(pndr_private::s28_grant::SWAPS_S05_ROOTS)
@@ -611,6 +711,7 @@ fn run(raw: &[u8]) -> Result<u8> {
         offline_root: None,
         s02_workspace: None,
         paths_read: 0,
+        installed_protected: raw.starts_with(INSTALLED_PROTECTED_TAG),
     };
     let tag = r.take(TAG.len())?;
     need(
@@ -619,7 +720,8 @@ fn run(raw: &[u8]) -> Result<u8> {
             || tag == DPOS_I5_TAG
             || tag == IN_PROCESS_TAG
             || tag == PROTECTED_COMPONENT_TAG
-            || tag == RECEIVER_TAG,
+            || tag == RECEIVER_TAG
+            || tag == INSTALLED_PROTECTED_TAG,
         Error::Encoding,
     )?;
     if tag == IN_PROCESS_TAG || tag == PROTECTED_COMPONENT_TAG {
@@ -634,7 +736,10 @@ fn run(raw: &[u8]) -> Result<u8> {
     } else {
         need(COMPONENT.get().is_none(), Error::Permission)?;
     }
-    let i5 = tag == DPOS_I5_TAG || tag == IN_PROCESS_TAG || tag == RECEIVER_TAG;
+    let i5 = tag == DPOS_I5_TAG
+        || tag == IN_PROCESS_TAG
+        || tag == RECEIVER_TAG
+        || tag == INSTALLED_PROTECTED_TAG;
     let capacity = if i5 {
         pndr_private::s28_capacity::DposI5Local::identity()
     } else {
@@ -667,6 +772,13 @@ fn run(raw: &[u8]) -> Result<u8> {
             Error::Permission,
         )?;
     }
+    let installed = original_path.starts_with(INSTALLED_ROOT);
+    if installed || backend_path.starts_with(INSTALLED_ROOT) {
+        need(
+            tag == DPOS_I5_TAG && installed_archive_factors(&original_path, &backend_path),
+            Error::Permission,
+        )?;
+    }
     if r.s02_workspace.is_some() {
         need(tag == DPOS_I5_TAG, Error::Permission)?;
     }
@@ -675,6 +787,8 @@ fn run(raw: &[u8]) -> Result<u8> {
         need(
             i5 == (r.s02_workspace.is_some()
                 || gui_s25
+                || installed
+                || r.installed_protected
                 || protected_roots().any(|root| original_path.starts_with(root))
                 || original_path.starts_with(NAM_S10_PREFLIGHT_ROOT)
                 || original_path.starts_with(NAM_S10_ROOT)
@@ -724,11 +838,20 @@ fn run(raw: &[u8]) -> Result<u8> {
         let evidence = r.path()?;
         let expected = r.path()?;
         s28_scope(&[&original_path, &backend_path, &evidence, &expected])?;
-        Some((evidence, expected))
+        Some((Some(evidence), expected))
+    } else if r.installed_protected {
+        let expected = r.path()?;
+        let root = Path::new(INSTALLED_ARCHIVE_ROOT);
+        need(
+            expected.as_os_str()
+                == root.join(format!("receiver-expectations-{role}")).as_os_str(),
+            Error::Permission,
+        )?;
+        Some((None, expected))
     } else {
         None
     };
-    let local_authority = if local && tag != RECEIVER_TAG {
+    let local_authority = if local && receiver_authority.is_none() {
         let path = r.path()?;
         let kit = r.path()?;
         let config_a = r.path()?;
@@ -754,7 +877,10 @@ fn run(raw: &[u8]) -> Result<u8> {
     }
     let e = enrollment(&original_bytes)?;
     if let Some((evidence, expected)) = receiver_authority {
-        let evidence = read(&evidence, 128 * 1024)?;
+        let evidence = match evidence {
+            Some(path) => read(&path, 128 * 1024)?,
+            None => installed_receiver_evidence()?,
+        };
         let expected = read(&expected, 256)?;
         need(expected.len() == 256, Error::Encoding)?;
         let expectations = pndr_private::s28_grant::ReceiverEndpointExpectations {
@@ -1007,7 +1133,20 @@ fn main() {
         if let Some(workspace) = s02_worker_root(&request) {
             need(request == workspace.join("request"), Error::Permission)?;
         }
-        run(&read(&request, REQUEST_CAP)?)
+        let raw = read(&request, REQUEST_CAP)?;
+        if raw.starts_with(INSTALLED_PROTECTED_TAG) {
+            let role = raw.get(INSTALLED_PROTECTED_TAG.len()).ok_or(Error::Encoding)?;
+            need(
+                request.as_os_str()
+                    == Path::new(INSTALLED_ARCHIVE_ROOT)
+                        .join(format!("owner-role-{role}.request"))
+                        .as_os_str(),
+                Error::Permission,
+            )?;
+        } else {
+            need(!request.starts_with(INSTALLED_ARCHIVE_ROOT), Error::Permission)?;
+        }
+        run(&raw)
     })
     .unwrap_or(Err(Error::Storage));
     let after = metrics();
@@ -1043,6 +1182,31 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn installed_protected_archive_scope_is_one_workspace_and_no_named_evidence() {
+        let root = Path::new(INSTALLED_ARCHIVE_ROOT);
+        let original = root.join("original");
+        let expected = root.join("receiver-expectations-2");
+        assert!(s28_scope(&[&original, &expected]).is_ok());
+        for path in [
+            root.join("nested/original"),
+            root.join("nested/../receiver-expectations-2"),
+            Path::new(INSTALLED_ROOT).join("q/original"),
+        ] {
+            assert!(s28_scope(&[&original, &path]).is_err());
+        }
+        // Adding a named evidence path selects the wrong expectation and
+        // refuses before any attempt to read the anonymous evidence.
+        let mut request = INSTALLED_PROTECTED_TAG.to_vec();
+        request.push(2);
+        for path in [&original, &root.join("selected-backend"), &root.join("receiver-evidence-2")] {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            request.extend((bytes.len() as u32).to_be_bytes());
+            request.extend(bytes);
+        }
+        assert!(matches!(run(&request), Err(Error::Permission)));
+    }
+
     #[test]
     fn ordinary_component_requires_exact_scope_dialect_and_enrollment_roles() {
         for route in pndr_private::in_process_scope::ORDINARY_BALANCE_ROUTES {
@@ -1188,6 +1352,7 @@ mod tests {
                 offline_root: selected,
                 s02_workspace: None,
                 paths_read: 2,
+                installed_protected: false,
             };
             assert_eq!(request.path().is_ok(), allowed);
         }

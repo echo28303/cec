@@ -158,6 +158,12 @@ pub(super) fn original_operation_allowed(work: &Path, operation: u8) -> bool {
             && matches!(operation, 1 | 2 | 3 | 4 | 17 | 18 | 21 | 23 | 24 | 34 | 35);
     }
 
+    if l::current_local_root(work).is_some_and(|root| l::is_wallet_installed_root(&root)) {
+        return matches!(
+            operation,
+            1 | 2 | 3 | 4 | 17..=24 | 32 | 35 | 44..=46
+        );
+    }
     if let Some(root) = l::current_local_root(work).filter(|root| l::is_wallet_gui_s25_root(root)) {
         return !matches!(operation, 40..=43)
             && (!matches!(operation, 33 | 36)
@@ -852,6 +858,9 @@ impl Plan {
         l::need(r.byte()? == 1)?;
         let root = r.path()?;
         l::need(l::is_swaps_s18_root(&root) == swaps_s18 && !l::is_dpos_s02_root(&root))?;
+        if l::is_wallet_installed_root(&root) {
+            l::require_wallet_installed_provider_namespace(&root)?;
+        }
         let clock = r.path()?;
         let worker = PathBuf::from(std::str::from_utf8(r.blob(1000)?).map_err(|_| Error::Invalid)?);
         let worker_hash = r.array()?;
@@ -872,7 +881,11 @@ impl Plan {
             });
         }
         r.end()?;
-        if l::is_dpos_s06_root(&root) || l::is_wallet_gui_s25_root(&root) || swaps_s18 {
+        if l::is_dpos_s06_root(&root)
+            || l::is_wallet_gui_s25_root(&root)
+            || l::is_wallet_installed_root(&root)
+            || swaps_s18
+        {
             for (owner, name) in owners.iter().zip(l::current_owner_names(&root)) {
                 let base = root.join("w").join(name);
                 l::need(
@@ -2016,6 +2029,7 @@ fn workflow_projection_until(
 ) -> Result<u64> {
     if !l::current_local_root(work).as_deref().is_some_and(|root| {
         l::is_wallet_gui_s25_root(root)
+            || l::is_wallet_installed_root(root)
             || pndr_mailbox::pndr_s28_grant::W16_W20_FINANCIAL_ROOTS
                 .into_iter()
                 .chain(pndr_mailbox::pndr_s28_grant::w16_w20_dpos_financial_roots())

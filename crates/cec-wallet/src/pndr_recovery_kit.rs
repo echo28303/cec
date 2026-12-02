@@ -1405,7 +1405,17 @@ impl SoftwareRecoveryKitV1 {
             &workspace.path().join("kit-materialized"),
             b"CEC-S26-ORIGINAL-INPUTS-ONLY\n",
         )?;
-        let report = BoundKitCheckReport {
+        let report = Self::protected_report(trust, kit, &checked, material);
+        Ok(ProtectedKitInputs { workspace, report })
+    }
+
+    fn protected_report(
+        trust: &KitTrust,
+        kit: &Path,
+        checked: &Checked,
+        material: CheckedKitMaterial,
+    ) -> BoundKitCheckReport {
+        BoundKitCheckReport {
             report: KitCheckReport {
                 kit: kit.to_owned(),
                 read_back_authenticated: true,
@@ -1414,8 +1424,7 @@ impl SoftwareRecoveryKitV1 {
             },
             material,
             roles: checked.files.iter().map(|(role, _)| *role).collect(),
-        };
-        Ok(ProtectedKitInputs { workspace, report })
+        }
     }
 
     fn protected_worker(
@@ -1520,7 +1529,8 @@ impl SoftwareRecoveryKitV1 {
         kit: &Path,
         card: &Path,
     ) -> Result<BoundKitCheckReport> {
-        Ok(Self::materialize_protected(custody, pin, kit, card)?.report)
+        let (checked, material, _) = Self::read_checked_protected(custody, pin, kit, card)?;
+        Ok(Self::protected_report(custody.trust, kit, &checked, material))
     }
     pub(crate) fn materialize_protected(
         custody: &ProtectedKitCustody<'_>,
@@ -1528,6 +1538,19 @@ impl SoftwareRecoveryKitV1 {
         kit: &Path,
         card: &Path,
     ) -> Result<ProtectedKitInputs> {
+        if crate::receiver_endpoint::operational_owner(custody.records.root()) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let (checked, material, workspace) = Self::read_checked_protected(custody, pin, kit, card)?;
+        Self::stage_protected_inputs(custody.trust, kit, checked, material, workspace)
+    }
+
+    fn read_checked_protected(
+        custody: &ProtectedKitCustody<'_>,
+        pin: &ArchiveWorkerPin,
+        kit: &Path,
+        card: &Path,
+    ) -> Result<(Checked, CheckedKitMaterial, crate::protected_worker::MemoryWorkspace)> {
         use crate::protected_records::{OVERHEAD, RecordPurpose};
         let worker = Self::protected_worker(custody, pin)?;
         let card_raw = custody
@@ -1580,7 +1603,7 @@ impl SoftwareRecoveryKitV1 {
             Some(custody.expected),
         )?
         .ok_or(WalletError::Artifact)?;
-        Self::stage_protected_inputs(custody.trust, kit, checked, material, workspace)
+        Ok((checked, material, workspace))
     }
     /// Inspect original public identity DATA, without claiming authenticity.
     /// Restore may use this when the user trusts custody of the original secret

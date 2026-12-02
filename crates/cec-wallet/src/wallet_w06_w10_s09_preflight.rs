@@ -851,7 +851,7 @@ fn receiver_endpoint_source_denied_child() {
     };
     grant::verify_dpos_receiver_endpoint_evidence(&bytes, &expected).unwrap();
     let evidence = crate::receiver_endpoint::Evidence {
-        bytes: bytes.clone(),
+        bytes: std::sync::Arc::new(zeroize::Zeroizing::new(bytes.to_vec())),
         expected: expected.clone(),
     };
     let capacity = cec_core::pndr_publication::Capacity::DposI5LocalV1;

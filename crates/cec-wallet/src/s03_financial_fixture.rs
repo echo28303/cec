@@ -66,6 +66,7 @@ pub enum Fixture {
     GuiS07R3,
     GuiS18,
     GuiS25,
+    InstalledWallet,
     W21ProtectionRepair,
 }
 impl Fixture {
@@ -106,6 +107,7 @@ impl Fixture {
             Self::GuiS07R3 => cec_core::pndr_dpos_s06_binding::GUI_S07_R3_ROOT,
             Self::GuiS18 => cec_core::pndr_dpos_s06_binding::GUI_S18_R1_ROOT,
             Self::GuiS25 => cec_core::pndr_wallet_gui_s25_binding::RUN_ROOT,
+            Self::InstalledWallet => cec_core::pndr_wallet_installed_binding::RUN_ROOT,
             Self::W21ProtectionRepair => cec_core::pndr_s28_grant::WALLET_W21_W27_S04_ROOT,
         })
     }
@@ -132,6 +134,7 @@ impl Fixture {
             Self::GuiS07R2 => Some("cec-wallet-gui-s07-repeat-r2-selection-v1"),
             Self::GuiS07R3 => Some("cec-wallet-gui-s07-composition-r3-selection-v1"),
             Self::GuiS18 | Self::GuiS25 => Some("cec-wallet-gui-s18-installed-r1-fixture-v1"),
+            Self::InstalledWallet => Some("cec-wallet-installed-local-selection-v1"),
             _ => None,
         }
     }
@@ -140,7 +143,7 @@ impl Fixture {
         match self {
             Self::GuiS02 | Self::GuiS02R2 => Some(1_800),
             Self::GuiS02R3 | Self::GuiS03R1 => Some(3_600),
-            Self::GuiS18 | Self::GuiS25 => Some(3_600),
+            Self::GuiS18 | Self::GuiS25 | Self::InstalledWallet => Some(3_600),
             Self::GuiS04R1 => Some(cec_core::pndr_dpos_s06_binding::GUI_S04_SERVICE_SECONDS),
             Self::GuiS05R1 | Self::GuiS05R2 | Self::GuiS05R3 => Some(cec_core::pndr_dpos_s06_binding::GUI_S05_SERVICE_SECONDS),
             Self::GuiS07R1 | Self::GuiS07R2 | Self::GuiS07R3 => Some(cec_core::pndr_dpos_s06_binding::GUI_S07_SERVICE_SECONDS),
@@ -268,8 +271,30 @@ fn gui_payment_payer_root(directory: &Path) -> Result<&'static Path> {
     cec_core::pndr_dpos_s06_binding::GUI_PAYMENT_BINDINGS
         .into_iter()
         .map(|(root, _)| Path::new(root))
+        .chain([Fixture::InstalledWallet.root()])
         .find(|root| directory == root.join("custody/p/account"))
         .ok_or(WalletError::RecoveryGuarded)
+}
+
+/// Authenticate the exact installed q admission from the independent local
+/// peer. This witness opens no q account and has no q spending capability.
+#[doc(hidden)]
+pub fn fixture_verify_installed_receiver(
+    env: &SetupEnvironment<'_>,
+    selection: Id,
+    destination: Id,
+    contact_root: Id,
+    required_until: u64,
+) -> Result<()> {
+    use cec_core::pndr_wallet_installed_binding as installed;
+
+    let permit = env.genesis.ledger().descriptor().local_pndr_authorization()
+        .ok_or(WalletError::Network)?;
+    let binding = installed::verify_manifest(permit.manifest()).map_err(|_| WalletError::Network)?;
+    crate::installed_setup::verify_managed_funding_recipient(
+        Fixture::InstalledWallet.root(), selection, binding.owners[1].owner_key,
+        destination, contact_root, required_until,
+    )
 }
 fn private_tmpfs(path: &Path) -> Result<()> {
     crate::pndr_owner_setup::private_directory(path)?;
@@ -1039,6 +1064,7 @@ impl NativeWallet {
             Fixture::GuiS04R1,
             Fixture::GuiS18,
             Fixture::GuiS25,
+            Fixture::InstalledWallet,
         ]
         .into_iter()
         .find(|fixture| selected.directory() == fixture.root().join("custody/p/account"));
@@ -1051,6 +1077,8 @@ impl NativeWallet {
                     let binding = &permit.manifest()["pndr_binding"];
                     let checked = if fixture == Fixture::GuiS25 {
                         cec_core::pndr_wallet_gui_s25_binding::verify_manifest(permit.manifest())
+                    } else if fixture == Fixture::InstalledWallet {
+                        cec_core::pndr_wallet_installed_binding::verify_manifest(permit.manifest())
                     } else if binding["schema_version"].as_str()
                         == lifecycle_binding_schema(fixture.root())
                     {
@@ -1061,7 +1089,7 @@ impl NativeWallet {
                     checked.is_ok_and(|binding| {
                         binding.owners.first().is_some_and(|owner| {
                             owner.owner_root == selected.directory()
-                                && (fixture != Fixture::GuiS25
+                                && (!matches!(fixture, Fixture::GuiS25 | Fixture::InstalledWallet)
                                     || selected.public_owner().is_ok_and(|key| key == owner.owner_key))
                         })
                     })
@@ -1734,30 +1762,41 @@ impl NativeWallet {
         use cec_nam::{note::NATIVE, operation::Candidate, private::Payload};
 
         let selected = self.selected(session)?;
-        let installed_root = Fixture::GuiS18.root();
-        let installed = selected.directory() == installed_root.join("desktop/source/account");
-        let root = if installed {
-            installed_root
+        let installed_root = [Fixture::GuiS18.root(), Fixture::InstalledWallet.root()]
+            .into_iter()
+            .find(|root| selected.directory() == root.join("desktop/source/account"));
+        let root = if let Some(root) = installed_root {
+            root
         } else {
             gui_payment_payer_root(selected.directory())?
         };
+        let installed = installed_root.is_some();
         let descriptor = env.genesis.ledger().descriptor();
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
         let binding = &permit.manifest()["pndr_binding"];
+        let operational = root == Fixture::InstalledWallet.root();
+        let authenticated = if operational {
+            cec_core::pndr_wallet_installed_binding::verify_manifest(permit.manifest())
+        } else {
+            require(binding["schema_version"].as_str()
+                == cec_core::pndr_dpos_s06_binding::lifecycle_binding_schema(root))?;
+            cec_core::pndr_dpos_s06_binding::verify(binding)
+        }
+        .map_err(|_| WalletError::Network)?;
+        let owner = authenticated.owners.get(usize::from(installed)).ok_or(WalletError::Network)?;
+        // This operational permit appoints the issuer as q's enrollment
+        // anchor. The InstalledSetup audit caller separately verifies the
+        // completed owner admission against q's actual Derived owner.
+        let owner_key_is_appointed_directly = if operational { !installed } else { installed };
         require(
             original != [0; 16]
                 && self.runtime_is_finished()
                 && descriptor.dpos_s06_local()
                 && env.history_blocks == root.join("history")
-                && binding["schema_version"].as_str()
-                    == cec_core::pndr_dpos_s06_binding::lifecycle_binding_schema(root)
-                && cec_core::pndr_dpos_s06_binding::verify(binding).is_ok_and(|binding| {
-                    binding.owners.get(usize::from(installed))
-                        .is_some_and(|owner| owner.owner_root == selected.directory()
-                            && (!installed || selected.public_owner().is_ok_and(|key| key == owner.owner_key)))
-                }),
+                && owner.owner_root == selected.directory()
+                && (!owner_key_is_appointed_directly || selected.public_owner()? == owner.owner_key),
         )?;
         let _lease = selected.setup_lease()?;
         let store = selected.open_guarded_financial_store()?;
@@ -1771,7 +1810,7 @@ impl NativeWallet {
         let (operations, more) = wallet.store.pndr_workflow_operation_page(None, 3)?;
         require(!more && operations.len() == 1 + usize::from(initial.is_some()))?;
         if let Some(initial) = initial {
-            require(!installed && root == installed_root && initial != original
+            require(!installed && root == Fixture::GuiS18.root() && initial != original
                 && operations.iter().any(|row| row.command == initial
                     && matches!(row.intent, crate::wallet_store::pndr_workflow_store::WorkflowIntent::Payment(_))))?;
         }
@@ -2461,7 +2500,20 @@ impl NativeWallet {
             Ok(digest_pin(path, &bytes))
         };
         let endpoint = fixture.root().join(role.name());
-        private_tmpfs(&endpoint)?;
+        let pin_projection = |path: PathBuf, max| {
+            if fixture != Fixture::InstalledWallet {
+                return tmpfs_pin(path, max);
+            }
+            require(crate::pndr_owner_services::installed_provider_projection(&owner, &path))?;
+            crate::pndr_owner_setup::private_directory(path.parent().ok_or(WalletError::Permissions)?)?;
+            let bytes = crate::secret_store::read_private(&path, max)?;
+            Ok(digest_pin(path, &bytes))
+        };
+        if fixture == Fixture::InstalledWallet {
+            crate::pndr_owner_setup::private_directory(&endpoint)?;
+        } else {
+            private_tmpfs(&endpoint)?;
+        }
         let mut recipients = BTreeMap::new();
         for peer in [Role::Payer, Role::Recipient, Role::Onward] {
             if peer == role || (fixture == Fixture::S03 && peer.name() != role.next()) {
@@ -2480,7 +2532,7 @@ impl NativeWallet {
                     .insert(
                         peer_pin.sha256_hex.clone(),
                         RecipientServiceSettings {
-                            enrollment: tmpfs_pin(
+                            enrollment: pin_projection(
                                 endpoint
                                     .join("routes")
                                     .join(&peer_pin.sha256_hex)
@@ -2506,23 +2558,25 @@ impl NativeWallet {
                 digest_pin(path, &bytes)
             }),
             endpoint_root: endpoint.clone(),
-            enrollment: tmpfs_pin(endpoint.join("enrollment"), 16384)?,
-            receive_enrollment: tmpfs_pin(endpoint.join("own-receive-enrollment"), 16384)?,
-            writer_context: tmpfs_pin(endpoint.join("writer-context"), 40)?,
+            enrollment: pin_projection(endpoint.join("enrollment"), 16384)?,
+            receive_enrollment: pin_projection(endpoint.join("own-receive-enrollment"), 16384)?,
+            writer_context: pin_projection(endpoint.join("writer-context"), 40)?,
             original: pin_own("original", 160)?,
             recovery_backend: pin_own("recovery-backend", 16384)?,
             replacement_bootstrap: None,
             clock: fixture.root().join("clock"),
             recipients,
             sender_key_cipher: pin_own("change-key.cipher", 65536)?,
-            discovery_original: tmpfs_pin(endpoint.join("own-receive-original"), 16384)?,
+            discovery_original: pin_projection(endpoint.join("own-receive-original"), 16384)?,
             discovery_key_cipher: pin_own("receive-key.cipher", 65536)?,
             archive_worker: workers.archive.clone(),
             archive_verifier: workers.verifier.clone(),
             envelope_worker: workers.envelope.clone(),
             provider_worker: workers.provider.clone(),
+            // The installed read-only worker is appointed specifically to q.
+            // Independent peers use their ordinary authenticated coordinator.
             current_discovery_worker: (fixture.is_dpos_financial_fixture()
-                && fixture != Fixture::GuiS25)
+                && !matches!(fixture, Fixture::GuiS25 | Fixture::InstalledWallet))
                 .then(|| workers.provider.clone()),
             required_until,
         })

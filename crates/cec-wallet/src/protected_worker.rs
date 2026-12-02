@@ -254,13 +254,28 @@ impl std::ops::Deref for MemoryWorkspace {
     }
 }
 pub(crate) fn require_tmpfs(path: &Path) -> Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| WalletError::Permissions)?;
-    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statfs(path.as_ptr(), &mut stat) } != 0 || stat.f_type != libc::TMPFS_MAGIC {
+    if !is_tmpfs(path)? {
         return Err(WalletError::Permissions);
     }
     Ok(())
+}
+
+#[cfg(all(feature = "pndr-local-network-candidate", target_os = "linux"))]
+pub(crate) fn require_non_tmpfs(path: &Path) -> Result<()> {
+    if is_tmpfs(path)? {
+        return Err(WalletError::Permissions);
+    }
+    Ok(())
+}
+
+fn is_tmpfs(path: &Path) -> Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| WalletError::Permissions)?;
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(path.as_ptr(), &mut stat) } != 0 {
+        return Err(WalletError::Permissions);
+    }
+    Ok(stat.f_type == libc::TMPFS_MAGIC)
 }
 
 /// Recognize only the complete existing worker refusal protocol. A partial,

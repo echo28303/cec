@@ -144,6 +144,50 @@ pub fn is_wallet_gui_s25_root(path: &Path) -> bool {
     path.as_os_str() == Path::new(crate::pndr_s28_grant::WALLET_GUI_S25_ROOT).as_os_str()
 }
 
+pub fn is_wallet_installed_root(path: &Path) -> bool {
+    path.as_os_str() == Path::new(crate::pndr_s28_grant::WALLET_INSTALLED_ROOT).as_os_str()
+}
+
+fn wallet_installed_local_root(path: &Path) -> Option<&'static Path> {
+    let root = Path::new(crate::pndr_s28_grant::WALLET_INSTALLED_ROOT);
+    if is_wallet_installed_root(path) {
+        return Some(root);
+    }
+    let suffix = path.to_str()?.strip_prefix(crate::pndr_s28_grant::WALLET_INSTALLED_ROOT)?;
+    let suffix = suffix.strip_prefix('/')?;
+    if suffix.split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return None;
+    }
+    Some(root)
+}
+
+fn path_is_tmpfs(path: &Path) -> bool {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+    unsafe { libc::statfs(path.as_ptr(), &mut info) == 0 && info.f_type == libc::TMPFS_MAGIC }
+}
+
+fn wallet_installed_namespace() -> bool {
+    !Path::new("/home").exists()
+        && path_is_tmpfs(Path::new("/"))
+        && std::fs::read_to_string("/proc/net/dev").is_ok_and(|raw| {
+            raw.lines().skip(2).map(|line| line.split(':').next().map(str::trim))
+                .eq([Some("lo")])
+        })
+}
+
+/// Provider stores are durable, but its original owner staging remains private
+/// tmpfs. The desktop's read-only projection does not use this startup grant.
+pub fn require_wallet_installed_provider_namespace(root: &Path) -> Result<()> {
+    let staging = root.join("w");
+    need(is_wallet_installed_root(root) && wallet_installed_namespace() && path_is_tmpfs(&staging))?;
+    crate::private_root(&staging)?;
+    Ok(())
+}
+
 fn gui_s25_local_root(path: &Path) -> Option<&'static Path> {
     let root = Path::new(crate::pndr_s28_grant::WALLET_GUI_S25_ROOT);
     if is_wallet_gui_s25_root(path) {
@@ -495,6 +539,7 @@ pub fn uses_dpos_local_capacity(path: &Path) -> bool {
     is_nam_s10_root(path)
         || is_nam_s12_root(path)
         || is_dpos_s06_root(path)
+        || is_wallet_installed_root(path)
         || is_dpos_s02_root(path)
         || is_wallet_s01b_root(path)
         || is_dpos_b04_root(path)
@@ -612,6 +657,9 @@ pub fn current_local_root(path: &Path) -> Option<PathBuf> {
     if let Some(root) = gui_s25_local_root(path) {
         return Some(root.to_path_buf());
     }
+    if let Some(root) = wallet_installed_local_root(path) {
+        return Some(root.to_path_buf());
+    }
     if let Some(root) = dpos_s02_local_root(path) {
         return Some(root.to_path_buf());
     }
@@ -708,6 +756,9 @@ pub fn is_s28_capacity_path(path: &Path) -> bool {
         return true;
     }
     if gui_s25_local_root(path).is_some() {
+        return true;
+    }
+    if wallet_installed_local_root(path).is_some() {
         return true;
     }
     let parent = Path::new(PRIVATE_S28).parent().expect("fixed root");
@@ -1022,7 +1073,8 @@ pub fn inside(path: &Path) -> Result<()> {
         return need(crate::in_process::component_root(path).is_some());
     }
 
-    need(is_s28_path(path))
+    need(is_s28_path(path)
+        && (wallet_installed_local_root(path).is_none() || wallet_installed_namespace()))
 }
 pub fn require_protected_local_namespace(root: &Path) -> Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};

@@ -129,6 +129,8 @@ pub const WALLET_GUI_S07_R3_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s07/r3";
 pub const WALLET_GUI_S18_R1_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec/.local/gui-s18/r1";
+pub const WALLET_INSTALLED_ROOT: &str = "/run/cec-wallet-installed";
+pub const WALLET_INSTALLED_PROTECTED_ARCHIVE_ROOT: &str = "/cec-installed-archive";
 pub fn w16_w20_dpos_financial_roots() -> impl Iterator<Item = &'static str> {
     WALLET_W16_W20_S06_ROOTS
         .into_iter()
@@ -1760,6 +1762,7 @@ pub fn verify_local_endpoint_files(
         S06_ROOTS
             .into_iter()
             .chain(w16_w20_dpos_financial_roots())
+            .chain([WALLET_INSTALLED_ROOT])
             .chain(VIEW_S03_ROOTS)
             .chain(VIEW_S07_ROOTS)
             .chain(WALLET_W03_S03_ROOTS)
@@ -1911,6 +1914,7 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
         .chain(NAM_S12_ROOTS)
         .chain(S06_ROOTS)
         .chain(w16_w20_dpos_financial_roots())
+        .chain([WALLET_INSTALLED_ROOT])
         .chain(VIEW_S03_ROOTS)
         .chain(VIEW_S07_ROOTS)
         .chain(SWAPS_S04_ROOTS)

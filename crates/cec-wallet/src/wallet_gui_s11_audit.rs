@@ -274,7 +274,7 @@ fn checked_current_head(
         &root.join("p/c.sock"),
         pair.capacity,
         cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1,
-        endpoint.bytes,
+        std::sync::Arc::from(endpoint.bytes.as_slice()),
         endpoint.expected,
     )
     .expect("selected original provider pair route");

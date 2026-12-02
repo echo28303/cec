@@ -38,10 +38,10 @@ pub(super) fn run(
             protect_peer(env, workers, authorization);
         }
         [flag, name] if flag == "--phase" && name == "gui-s18-fund-installed" => {
-            fund_installed(env, workers, authorization, false);
+            fund_installed(env, workers, authorization, false, None);
         }
         [flag, name] if flag == "--phase" && name == "gui-s19-fund-installed" => {
-            fund_installed(env, workers, authorization, true);
+            fund_installed(env, workers, authorization, true, None);
         }
         [flag, name, candidate, inclusion] if flag == "--phase" && name == "gui-s18-intake" => {
             intake(env, workers, candidate, inclusion.parse().unwrap());
@@ -166,6 +166,63 @@ pub(super) fn run(
             accounting::installed_warm_audit(env, signed_height.parse().unwrap(), signed_hash);
         }
         _ => panic!("expected one selected S18 peer phase"),
+    }
+}
+
+/// Independent native operator for the isolated installed profile. The
+/// ordinary wallet creates and protects q on its own route.
+pub(super) fn run_operational(
+    env: &SetupEnvironment<'_>,
+    workers: &Workers,
+    authorization: &Value,
+    phase: &[String],
+) {
+    let [flag, name, args @ ..] = phase else {
+        panic!("expected an installed peer phase");
+    };
+    assert_eq!(flag, "--phase");
+    match (name.as_str(), args) {
+        ("gui-s18-stage", []) => {
+            for role in [Role::Payer, Role::Onward] {
+                assert!(enroll_owner(env, role).wallet.close().unwrap().is_none());
+            }
+        }
+        ("installed-stage-retained", []) => {
+            for role in [Role::Payer, Role::Onward] {
+                let mut owner = open_retained_role(env, role);
+                assert!(owner.wallet.runtime_is_finished());
+                owner.wallet.fixture_prepare_services(&owner.session, fixture(), role, env).unwrap();
+                assert!(owner.wallet.close().unwrap().is_none());
+            }
+        }
+        ("installed-reproject-owner", [selection, issuer, instance]) => {
+            accounting::reproject_owner(env, selection, issuer, instance);
+        }
+        ("gui-s18-protect-peer", []) => {
+            protect_peer_until(env, workers, authorization, payer_until());
+        }
+        ("installed-fund", [share]) => {
+            fund_installed(env, workers, authorization, true, Some(share));
+        }
+        ("gui-s18-intake", [candidate, inclusion]) => {
+            intake(env, workers, candidate, inclusion.parse().unwrap());
+        }
+        ("gui-s18-read-peer-original", [original, digest]) => {
+            read_peer_original(env, original, digest);
+        }
+        ("gui-s18-audit", [funding, onward]) => accounting::audit(env, funding, onward),
+        ("installed-audit-empty", []) => accounting::audit_empty_installation(env),
+        ("installed-audit-empty-owner", [selection, issuer, instance]) => {
+            accounting::audit_empty_installed_owner(env, selection, issuer, instance);
+        }
+        ("installed-provider-horizon", []) => installed_provider_horizon(root()),
+        ("installed-accounting", [selection, issuer, instance, original, request]) => {
+            accounting::operational_installed_audit(env, selection, issuer, instance, original, request);
+        }
+        ("installed-final-peer-accounting", [original, request]) => {
+            final_operational_peer_accounting(env, original, request);
+        }
+        _ => panic!("unsupported installed peer phase or arguments"),
     }
 }
 
@@ -678,7 +735,7 @@ fn read_peer_original(env: &SetupEnvironment<'_>, original: &str, request_sha256
     let [recipient] = quote.legs.as_slice() else { panic!("expected single installed recipient"); };
     assert_eq!(recipient.payment.amount, INCOMING);
     assert_eq!(quote.fee, FEE);
-    if short_initial_action() || fixture() == Fixture::GuiS25 {
+    if short_initial_action() || matches!(fixture(), Fixture::GuiS25 | Fixture::InstalledWallet) {
         assert!(quote.valid_until <= original_action_interval().1);
     }
     let observed = owner.wallet.fixture_gui_s02_retained_observation(
@@ -687,12 +744,16 @@ fn read_peer_original(env: &SetupEnvironment<'_>, original: &str, request_sha256
     let candidate = observed.activity.transaction_id_hex.as_deref().unwrap();
     assert!(observed.proof_dispatched);
     let selection: Value = load("selection.json");
-    let accounting_name = match selection["qualification"]["schema"].as_str() {
+    let accounting_name = if fixture() == Fixture::InstalledWallet {
+        Some(("installed-payer-initial-accounting.json", "cec-wallet-installed-payer-accounting-v1"))
+    } else {
+        match selection["qualification"]["schema"].as_str() {
         Some(S21_SELECTION) => Some(("s21-payer-stopped-accounting.json", "cec-wallet-gui-s21-payer-stopped-accounting-v1")),
         Some(S22_SELECTION) => Some(("s22-payer-initial-stopped-accounting.json", "cec-wallet-gui-s22-payer-initial-stopped-accounting-v1")),
         Some(S23_SELECTION) => Some(("s23-payer-stopped-accounting.json", "cec-wallet-gui-s23-payer-stopped-accounting-v1")),
         Some(S25_SELECTION) => Some(("s25-payer-stopped-accounting.json", "cec-wallet-gui-s25-payer-stopped-accounting-v1")),
-        _ => None,
+            _ => None,
+        }
     };
     if let Some((path, schema)) = accounting_name {
         let signed: Value = load("peer-incoming-settlement.json");
@@ -727,6 +788,74 @@ fn read_peer_original(env: &SetupEnvironment<'_>, original: &str, request_sha256
     drop(route);
     drop(client);
     owner.wallet.close().unwrap();
+}
+
+fn final_operational_peer_accounting(env: &SetupEnvironment<'_>, original: &str, request: &str) {
+    use cec_wallet::pndr_api::Command as ContactCommand;
+
+    let funding: Value = load("peer-incoming-settlement.json");
+    assert_eq!(funding["original"], original);
+    assert_eq!(funding["request_sha256"], request);
+    let intake: Value = load("peer-onward-intake.json");
+    let audit: Value = load("s18-signed-accounting.json");
+    let [first, second] = audit["payments"].as_array().unwrap().as_slice() else {
+        panic!("expected the independently verified funding and onward payments");
+    };
+    assert_eq!(first["candidate"], funding["candidate"]);
+    assert_eq!(second["candidate"], intake["incoming"]["transaction_id_hex"]);
+    assert_eq!(intake["incoming"]["outputs"][0]["received_height"], second["height"]);
+    assert_eq!(audit["funded_fee_atoms"], "2");
+    let mut owner = open_retained_owner(env);
+    assert!(owner.wallet.runtime_is_finished());
+    let actor = owner.request.directory.join("actor.sock");
+    assert!(!actor.exists());
+    let client = owner.wallet.runtime_client(
+        &owner.session, &actor, &owner.request.directory.join("runtime-client"),
+    ).unwrap();
+    let route = owner.network.open_original_with_client(
+        &owner.wallet, &owner.session, &owner.account, &client, original,
+    ).unwrap();
+    assert_eq!(route.request_sha256_hex(), request);
+    let retained = route.load_original().unwrap();
+    let TypedRuntimeCommand::ContactPayment {
+        operation: ContactCommand::Confirm { command_id, quote },
+    } = retained.command() else { panic!("expected the exact peer funding approval"); };
+    assert_eq!(command_id, original);
+    assert_eq!(quote.fee, FEE);
+    let [recipient] = quote.legs.as_slice() else { panic!("expected one funding recipient"); };
+    assert_eq!(recipient.payment.amount, INCOMING);
+    let id: [u8; 16] = hex::decode(original).unwrap().try_into().unwrap();
+    assert_eq!(hex::encode(id), original);
+    let exact = owner.wallet.fixture_guarded_gui_s02_accounting(&owner.session, env, id).unwrap();
+    assert_eq!(hex::encode(exact.candidate), first["candidate"]);
+    assert_eq!(exact.fees.original_request_sha256_hex, request);
+    assert_eq!(exact.fees.approved_fee, FEE);
+    let [funding_output, change] = exact.outputs.as_slice() else {
+        panic!("expected original funding and peer change outputs");
+    };
+    assert!(!funding_output.change && change.change);
+    assert_eq!(funding_output.atoms, INCOMING);
+    assert_eq!(change.atoms, 1_000 - INCOMING - FEE);
+    for output in &exact.outputs {
+        assert_eq!(hex::encode(output.commitment), first["commitments"][usize::from(output.index)]);
+    }
+    let balance = u128::from(OPENING - INCOMING - FEE + ONWARD);
+    assert_eq!(activity_fixture::cec_funding(&exact.balances), (balance, 0, balance));
+    assert_eq!(owner.wallet.fixture_gui_s02_guarded_reservation_count(&owner.session).unwrap(), 0);
+    assert_eq!(client.financial_dispatch_counts(), (0, 0));
+    drop(route);
+    drop(client);
+    assert!(owner.wallet.close().unwrap().is_none());
+    save("installed-payer-final-accounting.json", &json!({
+        "schema": "cec-wallet-installed-payer-final-accounting-v1",
+        "original": original, "request_sha256": request,
+        "funding_candidate": first["candidate"], "onward_candidate": second["candidate"],
+        "approved_principal_atoms": INCOMING, "collected_fee_atoms": FEE,
+        "spent_genesis_input_atoms": 1_000, "unspent_genesis_atoms": OPENING - 1_000,
+        "change_atoms": change.atoms, "onward_credit_atoms": ONWARD,
+        "held_atoms": balance, "available_at_cut_atoms": balance, "reserved_atoms": 0,
+        "balance_cut": exact.balances.cut, "auditor_financial_dispatches": 0,
+    }));
 }
 
 fn enroll_owner(env: &SetupEnvironment<'_>, role: Role) -> Owner {
@@ -812,6 +941,8 @@ fn payer_until() -> u64 {
     let (origin, original_until) = original_action_interval();
     if fixture() == Fixture::GuiS25 {
         origin.checked_add(3_600).unwrap()
+    } else if fixture() == Fixture::InstalledWallet {
+        origin.checked_add(*INSTALLED_PAYER_ACTION_SECONDS.get().unwrap()).unwrap()
     } else {
         original_until
     }
@@ -933,7 +1064,7 @@ fn protect_peer_until(
                     "bundle_id": hex::encode(view.bundle_id.unwrap()),
                     "policy_commitment": hex::encode(policy.policy_commitment()),
                 });
-                if short_initial_action() || fixture() == Fixture::GuiS25 {
+                if short_initial_action() || matches!(fixture(), Fixture::GuiS25 | Fixture::InstalledWallet) {
                     assert_eq!(policy.valid_until(), until);
                     evidence["valid_until"] = json!(policy.valid_until());
                 }
@@ -1038,8 +1169,9 @@ fn fund_installed(
     workers: &Workers,
     authorization: &Value,
     observe_before_sync: bool,
+    operational_share: Option<&str>,
 ) {
-    let short_action = short_initial_action() || fixture() == Fixture::GuiS25;
+    let short_action = short_initial_action() || fixture() == Fixture::GuiS25 || operational_share.is_some();
     assert!(!short_action || observe_before_sync);
     let until = active_initial_until();
     let mut owner = open_retained_owner(env);
@@ -1072,7 +1204,30 @@ fn fund_installed(
             .verify_strict(&message, &signature)
             .unwrap();
     }
-    let package = fs::read(root().join("exchange/receiving-share.bin")).unwrap();
+    let share_path = root().join("exchange/receiving-share.bin");
+    let read_package = || {
+        if operational_share.is_some() {
+            cec_swap_core::private_io::read_private(&share_path, 32768).unwrap()
+        } else {
+            fs::read(&share_path).unwrap()
+        }
+    };
+    let package = read_package();
+    let package_id: Id = Sha256::digest(&package).into();
+    let authenticate_operational_recipient = || {
+        if let Some(share) = operational_share {
+            let installation = root().join("public-retained/installation.json");
+            assert!(!root().join("peer-incoming-original.json").exists(), "reconcile the retained payer original");
+            assert_eq!(hex::encode(package_id), share);
+            assert_eq!(read_package(), package);
+            assert_eq!(sha(&root().join("selection.json")), *INSTALLED_PEER_SELECTION.get().unwrap());
+            cec_wallet::s03_financial_fixture::fixture_verify_installed_receiver(
+                env, sha(&installation), admission[32..64].try_into().unwrap(),
+                admission[96..128].try_into().unwrap(), until,
+            ).unwrap();
+        }
+    };
+    authenticate_operational_recipient();
     let delivery = payment_input_context(&owner);
     let recipient = verify_complete_receiving(
         &package,
@@ -1161,7 +1316,7 @@ fn fund_installed(
             &inputs,
         )
         .unwrap();
-    owner
+    let review_cutoff = owner
         .network
         .publish_send_review(
             &owner.wallet,
@@ -1174,10 +1329,49 @@ fn fund_installed(
                 assert_eq!(view.payment.atoms, INCOMING.to_string());
                 assert_eq!(view.cec_fee.atoms, FEE.to_string());
                 assert_eq!(view.total_cec_funding.atoms, (INCOMING + FEE).to_string());
+                if operational_share.is_some() {
+                    assert_eq!(view.recipient_destination_hex, hex::encode(receiving.destination()));
+                    assert_eq!(view.recipient_root_hex, hex::encode(receiving.root()));
+                    assert_eq!(view.recipient_bundle_hex, hex::encode(receiving.bundle_id()));
+                    assert_eq!(view.recipient_valid_until, until);
+                    assert_eq!(view.sender_valid_until, payer_until());
+                    assert!(view.input_count == 1 && view.change_output_count == 1);
+                    if let Some(changes) = view.changes.as_deref() {
+                        let [change] = changes else { panic!("expected one exact peer change output"); };
+                        assert_eq!(change.atoms, (1_000 - INCOMING - FEE).to_string());
+                    }
+                }
                 save("peer-incoming-review.json", view);
+                view.quote_valid_until.min(view.plan_valid_until)
             },
         )
         .unwrap();
+    if let Some(share) = operational_share {
+        let review_path = root().join("peer-incoming-review.json");
+        let review_digest = hex::encode(sha(&review_path));
+        save("installed-peer-approval-request.json", &json!({
+            "schema": "cec-wallet-installed-peer-approval-request-v1",
+            "selection_sha256": hex::encode(INSTALLED_PEER_SELECTION.get().unwrap()),
+            "original": review.original_id(),
+            "native_review_sha256": review_digest,
+            "recipient_package_sha256": share,
+            "principal": INCOMING, "fee": FEE,
+            "expires": review_cutoff.min(until),
+        }));
+        // The separate payer operator supplies this review digest explicitly.
+        // The digest cannot reconstruct the retained native review or authorize
+        // a different recipient, owner or approval after this process retires.
+        let mut confirm = Vec::new();
+        use std::io::Read;
+        std::io::stdin().lock().take(66).read_until(b'\n', &mut confirm).unwrap();
+        if confirm.last() == Some(&b'\n') {
+            confirm.pop();
+        }
+        assert!(confirm == review_digest.as_bytes(), "payer did not approve the exact review");
+        assert!(now() < review_cutoff.min(until), "payer review expired");
+        assert_eq!(hex::encode(sha(&review_path)), review_digest);
+        authenticate_operational_recipient();
+    }
     if fixture() == Fixture::GuiS25 {
         assert!(now() < until, "selected source receiving term expired");
     }
@@ -1192,7 +1386,7 @@ fn fund_installed(
             &inputs,
         )
         .unwrap_or_else(|failure| {
-            if fixture() == Fixture::GuiS25 {
+            if matches!(fixture(), Fixture::GuiS25 | Fixture::InstalledWallet) {
                 save(
                     "peer-incoming-approval-failure.json",
                     &json!({
@@ -1259,7 +1453,11 @@ fn fund_installed(
                 _ => "observation_unavailable",
             };
             if last_phase != Some(phase) {
-                let lane = if fixture() == Fixture::GuiS25 { "S25" } else { "S19" };
+                let lane = match fixture() {
+                    Fixture::GuiS25 => "S25",
+                    Fixture::InstalledWallet => "INSTALLED",
+                    _ => "S19",
+                };
                 eprintln!("{lane}_PAYER_PHASE phase={phase}");
                 last_phase = Some(phase);
             }
@@ -1457,7 +1655,7 @@ fn intake(env: &SetupEnvironment<'_>, workers: &Workers, candidate: &str, inclus
         u128::from(ONWARD)
     );
     let after = client.ordinary_balances().unwrap();
-    if fixture() == Fixture::GuiS25 {
+    if matches!(fixture(), Fixture::GuiS25 | Fixture::InstalledWallet) {
         use cec_wallet::native_network::NativeIncomingStatus;
 
         assert_eq!(incoming.transaction_id_hex, candidate);

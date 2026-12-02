@@ -1,6 +1,6 @@
 //! Fresh S06 owner/worker selection; native admission requires its distinct
 //! exact permit. No retained NAM or DPoS selection is converted.
-use crate::{Error, Result, pndr_p6_binding};
+use crate::{Error, Result, pndr_p6_binding, pndr_wallet_installed_binding as installed};
 pub use pndr_p6_binding::{Binding, Owner, ROLES, Worker, abi};
 use serde_json::Value;
 
@@ -60,7 +60,7 @@ pub const GUI_S18_R1_BINDING_SCHEMA: &str = "cec-wallet-gui-s18-installed-r1-bin
 pub const GUI_S18_AUTHORIZATION_SCHEMA: &str =
     "cec-wallet-gui-s18-installed-local-network-authorization-v1";
 
-/// The installed application accepts these two exact, independently admitted
+/// The installed application accepts these exact, independently admitted
 /// purposes. The caller still verifies the corresponding native permit.
 pub fn installed_payment_root(manifest: &Value) -> Option<&'static std::path::Path> {
     match (
@@ -74,6 +74,9 @@ pub fn installed_payment_root(manifest: &Value) -> Option<&'static std::path::Pa
             Some(crate::pndr_wallet_gui_s25_binding::AUTHORIZATION_SCHEMA),
             Some(crate::pndr_wallet_gui_s25_binding::SCHEMA),
         ) => Some(std::path::Path::new(crate::pndr_wallet_gui_s25_binding::RUN_ROOT)),
+        (Some(installed::AUTHORIZATION_SCHEMA), Some(installed::BINDING_SCHEMA)) => {
+            Some(std::path::Path::new(installed::RUN_ROOT))
+        }
         _ => None,
     }
 }
@@ -101,6 +104,7 @@ pub const GUI_PAYMENT_BINDINGS: [(&str, &str); 13] = [
 pub fn financial_owner_root(root: &std::path::Path, role: &str) -> std::path::PathBuf {
     if role == "q"
         && (root.as_os_str() == std::path::Path::new(GUI_S18_R1_ROOT).as_os_str()
+            || installed::is_root(root)
             || crate::pndr_wallet_gui_s25_binding::is_fixture_root(root))
     {
         root.join("desktop/source/account")
@@ -129,6 +133,7 @@ pub fn gui_runtime_role_root(schema: &Value) -> Option<&'static std::path::Path>
         GUI_S07_R2_BINDING_SCHEMA => GUI_S07_R2_ROOT,
         GUI_S07_R3_BINDING_SCHEMA => GUI_S07_R3_ROOT,
         GUI_S18_R1_BINDING_SCHEMA => GUI_S18_R1_ROOT,
+        installed::BINDING_SCHEMA => installed::RUN_ROOT,
         crate::pndr_wallet_gui_s25_binding::SCHEMA => crate::pndr_wallet_gui_s25_binding::RUN_ROOT,
         _ => return None,
     }))
@@ -190,6 +195,7 @@ pub fn lifecycle_binding_schema(root: &std::path::Path) -> Option<&'static str> 
         (REPEAT_R3_ROOT, REPEAT_R3_BINDING_SCHEMA),
         (MANAGED_BALANCE_ROOT, MANAGED_BALANCE_BINDING_SCHEMA),
         (MANAGED_BALANCE_R2_ROOT, MANAGED_BALANCE_BINDING_SCHEMA),
+        (installed::RUN_ROOT, installed::BINDING_SCHEMA),
     ]
         .into_iter()
         .chain(GUI_PAYMENT_BINDINGS)
@@ -218,6 +224,7 @@ pub fn is_wallet_financial_schema(value: &Value) -> bool {
                 | REPEAT_R2_BINDING_SCHEMA
                 | REPEAT_R3_BINDING_SCHEMA
                 | MANAGED_BALANCE_BINDING_SCHEMA
+                | installed::BINDING_SCHEMA
         )
     ) || GUI_PAYMENT_BINDINGS.iter().any(|(_, schema)| value.as_str() == Some(*schema))
 }
@@ -251,7 +258,8 @@ pub fn fixture_roots() -> impl Iterator<Item = &'static str> {
         .chain(WALLET_W03_S08_ROOTS)
 }
 pub fn is_fixture_root(root: &std::path::Path) -> bool {
-    if is_financial_fixture_root(root)
+    if installed::is_root(root)
+        || is_financial_fixture_root(root)
         || crate::pndr_wallet_w06_s10_binding::is_fixture_root(root)
         || crate::pndr_wallet_w06_s09_binding::is_fixture_root(root)
         || crate::pndr_dpos_b06_binding::is_fixture_root(root)
@@ -387,6 +395,9 @@ pub(super) fn verify_financial_owners(mut value: Value, selected_root: &str) -> 
 pub fn verify(value: &Value) -> Result<Binding> {
     if value["schema_version"] == crate::pndr_wallet_gui_s25_binding::SCHEMA {
         return crate::pndr_wallet_gui_s25_binding::verify(value);
+    }
+    if value["schema_version"] == installed::BINDING_SCHEMA {
+        return installed::verify(value);
     }
     if is_wallet_financial_schema(&value["schema_version"]) {
         let mut original = value.clone();

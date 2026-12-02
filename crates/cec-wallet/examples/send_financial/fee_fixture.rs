@@ -74,7 +74,10 @@ fn identity() {
     mkdir(&base);
     let owners = [(0, "alice"), (1, "bob"), (2, "carol")]
         .into_iter()
-        .filter(|(index, _)| !matches!(fixture(), Fixture::GuiS18 | Fixture::GuiS25) || *index != 1)
+        .filter(|(index, _)| {
+            !matches!(fixture(), Fixture::GuiS18 | Fixture::GuiS25 | Fixture::InstalledWallet)
+                || *index != 1
+        })
         .map(|(index, label)| {
             let directory = base.join(role(index).name());
             let vault = random();
@@ -399,7 +402,7 @@ fn sync(owner: &Owner, client: &RuntimeClient, env: &SetupEnvironment<'_>) {
         .join(format!("commit-{}.json", previous + 2))
         .is_file()
     {
-        if matches!(fixture(), Fixture::GuiS18 | Fixture::GuiS25) {
+        if matches!(fixture(), Fixture::GuiS18 | Fixture::GuiS25 | Fixture::InstalledWallet) {
             let deadline = Instant::now() + WAIT_TIMEOUT;
             let mut observe_only = false;
             loop {
@@ -1897,6 +1900,10 @@ pub(super) fn run(workers: &Workers) {
     if fixture() == Fixture::GuiS25 {
         cec_core::pndr_wallet_gui_s25_binding::verify_manifest(&authorization).unwrap();
         return gui_s18_installed::run_s25(&env, workers, &authorization, &phase);
+    }
+    if fixture() == Fixture::InstalledWallet {
+        cec_core::pndr_wallet_installed_binding::verify_manifest(&authorization).unwrap();
+        return gui_s18_installed::run_operational(&env, workers, &authorization, &phase);
     }
     if let [flag, name] = phase.as_slice() {
         if flag == "--phase" && home_assets_fixture::accepts_phase(name) {

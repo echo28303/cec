@@ -759,7 +759,10 @@ impl NativeWallet {
         if self.runtime_is_finished()
             || !(directory == financial_owner_root(Path::new(GUI_S18_R1_ROOT), "q")
                 || directory.as_os_str()
-                    == Path::new(cec_core::pndr_wallet_gui_s25_binding::OWNER_ROOT).as_os_str())
+                    == Path::new(cec_core::pndr_wallet_gui_s25_binding::OWNER_ROOT).as_os_str()
+                || directory.as_os_str() == financial_owner_root(
+                    Path::new(cec_core::pndr_wallet_installed_binding::RUN_ROOT), "q",
+                ).as_os_str())
         {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -1014,7 +1017,34 @@ impl NativeWallet {
         if self.shared_writer.is_some() {
             return self.start_shared(session, deadline);
         }
-        self.start_selected(session, config, deadline)
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if Self::operational_installed_owner(self.selected(session)?.directory()) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.start_selected(session, config, deadline, || Ok(()))
+    }
+
+    #[cfg(all(feature = "pndr-local-network-candidate", target_os = "linux"))]
+    pub(crate) fn start_operational_installed(
+        &mut self,
+        session: &Session,
+        config: OwnerRuntimeConfig,
+        deadline: Instant,
+        admit: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        if self.recovered || self.recovery_only || self.runtime.is_some() || self.shared_writer.is_some()
+            || !Self::operational_installed_owner(self.selected(session)?.directory())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.start_selected(session, config, deadline, admit)
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn operational_installed_owner(directory: &Path) -> bool {
+        use cec_core::pndr_dpos_s06_binding::financial_owner_root;
+        let root = Path::new(cec_core::pndr_wallet_installed_binding::RUN_ROOT);
+        directory.as_os_str() == financial_owner_root(root, "q").as_os_str()
     }
     fn selected_for_managed_start(&self, session: &Session) -> Result<&SelectedOwner> {
         let selected = self.selected(session)?;
@@ -1196,7 +1226,9 @@ impl NativeWallet {
         session: &Session,
         config: OwnerRuntimeConfig,
         deadline: Instant,
+        admit: impl Fn() -> Result<()>,
     ) -> Result<()> {
+        admit()?;
         let selected = self.selected_for_managed_start(session)?;
         let handle = selected
             .start_managed(config, deadline, self.authority.clone())
@@ -1205,7 +1237,7 @@ impl NativeWallet {
                 eprintln!("PNDR_MANAGED_START class={_error}");
             })
             .map_err(managed_start_error)?;
-        if self.authority.check_session(session).is_err() {
+        if self.authority.check_session(session).is_err() || admit().is_err() {
             let _ = handle.stop();
             return Err(WalletError::RecoveryGuarded);
         }
@@ -1987,7 +2019,7 @@ impl NativeWallet {
         drop(current);
         drop(native_use);
         let config = self.selected(session)?.configure_restored(config)?;
-        self.start_selected(session, config, deadline)
+        self.start_selected(session, config, deadline, || Ok(()))
     }
 }
 

@@ -517,6 +517,7 @@ pub struct UnixTransport {
         std::sync::Arc<[u8]>,
         cec_core::pndr_s28_grant::ReceiverEndpointExpectations,
     )>,
+    operational_evidence: Option<cec_core::pndr_s28_grant::ReceiverEndpointExpectations>,
 }
 impl UnixTransport {
     pub fn new_for_capacity_with_archive_codec(
@@ -546,6 +547,7 @@ impl UnixTransport {
             deadline_mode: DeadlineMode::Legacy,
             in_process,
             receiver_evidence: None,
+            operational_evidence: None,
         })
     }
     /// Explicit receiver-owned static authority for the finite current DPoS
@@ -583,7 +585,62 @@ impl UnixTransport {
             deadline_mode: DeadlineMode::Legacy,
             in_process: None,
             receiver_evidence: Some((evidence, expectations)),
+            operational_evidence: None,
         })
+    }
+
+    /// Select the admitted q endpoint from fully authenticated original
+    /// evidence. Retain only its public file digest in the transport. The
+    /// provider's current authorization and signed reply checks are unchanged.
+    pub fn new_operational_receiver_endpoint(
+        endpoint: &Path,
+        capacity: Capacity,
+        archive_codec: ArchiveCodec,
+        evidence: &[u8],
+        expectations: cec_core::pndr_s28_grant::ReceiverEndpointExpectations,
+    ) -> Result<Self> {
+        use cec_core::pndr_wallet_installed_binding as installed;
+        if capacity != Capacity::DposI5LocalV1
+            || archive_codec != ArchiveCodec::DposI5LocalV1
+            || endpoint.as_os_str() != Path::new(installed::RUN_ROOT).join("q/c.sock").as_os_str()
+        {
+            return Err(Error::Guarded);
+        }
+        cec_core::pndr_s28_grant::verify_dpos_receiver_endpoint_evidence(evidence, &expectations)
+            .map_err(|_| Error::Guarded)?;
+        let transport = Self {
+            endpoint: endpoint.to_path_buf(), capacity, archive_codec,
+            deadline_mode: DeadlineMode::Legacy, in_process: None,
+            receiver_evidence: None, operational_evidence: Some(expectations),
+        };
+        transport.check_static_authority()?;
+        Ok(transport)
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn with_operational_receiver_deadline(
+        mut self,
+        genesis: &crate::genesis::ApplicationGenesis,
+    ) -> Result<Self> {
+        use cec_core::pndr_wallet_installed_binding as installed;
+        let ledger = genesis.ledger();
+        let descriptor = ledger.descriptor();
+        let permit = descriptor.local_pndr_authorization().ok_or(Error::Guarded)?;
+        let selected = self.operational_evidence.as_ref().ok_or(Error::Guarded)?;
+        let binding = installed::verify_manifest(permit.manifest()).map_err(|_| Error::Guarded)?;
+        let context = ledger.context();
+        if !descriptor.dpos_s06_local() || !descriptor.network_admission_allowed()
+            || binding.capacity != self.capacity.identity()
+            || self.endpoint.as_os_str() != binding.owners[1].endpoint_root.join("c.sock").as_os_str()
+            || selected.original[..32] != context.network
+            || selected.original[32..64] != context.config
+            || selected.original[64..96] != context.profile
+            || selected.original[96..128] != ledger.genesis_hash()
+        {
+            return Err(Error::Guarded);
+        }
+        self.deadline_mode = DeadlineMode::CheckedPublication;
+        Ok(self)
     }
     /// The signed S11 receiver route can use its remaining native deadline
     /// for exact history publication. The transport's upper bound and all
@@ -652,7 +709,28 @@ impl UnixTransport {
         Ok(self)
     }
     fn check_static_authority(&self) -> Result<()> {
-        if let Some((evidence, expectations)) = &self.receiver_evidence {
+        if let Some(selected) = &self.operational_evidence {
+            use sha2::{Digest, Sha256};
+            use std::os::unix::fs::OpenOptionsExt;
+            validate_endpoint(&self.endpoint)?;
+            let parent = self.endpoint.parent().ok_or(Error::Permissions)?;
+            let enrollment = parent.join("enrollment");
+            let file = fs::OpenOptions::new().read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(enrollment).map_err(|_| Error::Permissions)?;
+            let meta = file.metadata().map_err(|_| Error::Io)?;
+            if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o7777 != 0o600
+                || meta.uid() != fs::metadata(parent).map_err(|_| Error::Io)?.uid()
+                || !(1..=16_384).contains(&meta.len())
+            {
+                return Err(Error::Permissions);
+            }
+            let mut bytes = Vec::new();
+            file.take(16_385).read_to_end(&mut bytes).map_err(|_| Error::Io)?;
+            if <Id>::from(Sha256::digest(&bytes)) != selected.enrollment_digest {
+                return Err(Error::Guarded);
+            }
+        } else if let Some((evidence, expectations)) = &self.receiver_evidence {
             cec_core::pndr_s28_grant::verify_dpos_receiver_endpoint_evidence(
                 evidence,
                 expectations,
