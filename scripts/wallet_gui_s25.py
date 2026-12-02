@@ -177,7 +177,7 @@ def seal(owner, args):
         compiled_source = {"head": compiled_head, "tree": compiled_tree}
         check_compiled_source(owner, compiled_source)
         frozen[role] = owner.build_roles(store, directory / "compiler.jsonl", directory,
-                                         {artifact: role})[role]
+                                         {artifact: role}, fixture=role == "setup")[role]
         frozen[role]["compiled_source"] = compiled_source
     def pin(role):
         sha = frozen[role]["binary_sha256"]
