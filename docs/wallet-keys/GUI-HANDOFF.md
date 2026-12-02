@@ -1757,6 +1757,12 @@ five-block epochs. The installed wallet takes its original payment deadline
 from the authenticated installer selection. Recovery checks the exact
 original kit and its retained service scope.
 
+Recovered Start has its own opening deadline. The admitted actor uses the
+unchanged original kit term for ongoing work and local submission, bounded
+by both verified provider grants and the current clock. Each history or
+discovery operation remains limited within that term. The chain observation
+has its own signed validity and must be current at the financial cut.
+
 The independent S25 funding helper keeps its protected payer term at 3,600
 seconds. The installed recipient's original receiving policy has a 1,800-second
 term. The existing signed initial-funding mandate limits this exact payment's
