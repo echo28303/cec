@@ -252,6 +252,11 @@ def check_writer(account):
         need(not (account / "actor.sock").exists(), "S25_NATIVE_WRITER_JOINED")
 
 
+def previous_setup_record(main, name):
+    previous = int(name.rsplit("-", 1)[1]) - 1
+    return main / f"s25-setup-reattach-{previous:02}" if previous else main
+
+
 def resume_setup(owner, args):
     backing = args.backing.resolve(strict=True)
     need(backing.parent == owner.SOURCE / ".local" and BACKING.fullmatch(backing.name)
@@ -262,15 +267,15 @@ def resume_setup(owner, args):
     need(mounted["main"] == str(main) and mounted["memory"] == str(memory)
          and owner.digest(main / "selection.json") == mounted["selection_sha256"],
          "S25_ORIGINAL_BACKING_IDENTITIES")
-    previous = backing / "namespace.json"
-    owner.retired_namespace(previous)
+    previous = previous_setup_record(main, args.name)
+    owner.retired_namespace((backing if previous == main else previous) / "namespace.json")
     selected = read_json(main / "selection.json")
     need(is_selected(selected) and selected["qualification"]["backing"] == str(backing),
          "S25_EXACT_RETAINED_INSTALLER_SELECTION")
-    stop = read_json(main / "joined.json")
+    stop = read_json(previous / "joined.json")
     need(stop["provider_exit"] == 0 and not stop["sockets_remaining"]
-         and stop["native_stop_sha256"] == owner.digest(main / "native-stop.log")
-         and read_json(main / "monetary-counters-after.json") == owner.s07.expected_counters(0)
+         and stop["native_stop_sha256"] == owner.digest(previous / "native-stop.log")
+         and read_json(previous / "monetary-counters-after.json") == owner.s07.expected_counters(0)
          and not any((main / name).exists() for name in
                      ("peer-incoming-original.json", "peer-receiving.json", "exchange/receiving-share.bin",
                       "exchange/funded.json", "exchange/stop")),
@@ -302,7 +307,7 @@ def resume_setup(owner, args):
         "provider_plan_sha256": owner.digest(main / "provider-setup-plan"),
         "original_service_sha256": owner.provider_snapshot(main, memory),
         "original_q_admission_sha256": owner.admission_snapshot(main, memory),
-        "original_stopped_sha256": owner.digest(main / "joined.json"),
+        "original_stopped_sha256": owner.digest(previous / "joined.json"),
         "prior_signed_height": height, "prior_signed_hash": current.get("result", current)["block_id"]["hash"].lower(),
         "native_run_id": read_json(main / "native/manifest.json")["run_id"],
         "peer_executable": helper, "compiled_source": {"head": head, "tree": tree}, "compiled_role": role,
@@ -312,14 +317,15 @@ def resume_setup(owner, args):
     return owner.launch_namespace(backing, main, memory, selected, mounted["selection_sha256"], record=record)
 
 
-def verify_reattach(owner, retained, expected):
+def verify_reattach(owner, retained, expected, name):
     helper = Path(retained["peer_executable"]["path"])
+    previous = previous_setup_record(ROOT, name)
     need(retained["schema"] == "cec-wallet-gui-s25-setup-reattach-selection-v1"
          and retained["setup_selection_sha256"] == expected
-         and retained["original_stopped_sha256"] == owner.digest(ROOT / "joined.json")
+         and retained["original_stopped_sha256"] == owner.digest(previous / "joined.json")
          and retained["original_service_sha256"] == owner.provider_snapshot(ROOT, ROOT)
          and retained["original_q_admission_sha256"] == owner.admission_snapshot(ROOT, ROOT)
-         and read_json(ROOT / "monetary-counters-after.json") == owner.s07.expected_counters(0)
+         and read_json(previous / "monetary-counters-after.json") == owner.s07.expected_counters(0)
          and helper.is_file() and owner.digest(helper) == retained["peer_executable"]["sha256_hex"],
          "S25_REATTACHMENT_BINDS_ORIGINAL_STOPPED_WRITER_AND_PEERS")
     return helper

@@ -1859,23 +1859,8 @@ pub(super) fn run(workers: &Workers) {
     let raw = fs::read(native.join("pndr-local-authorization.json")).unwrap();
     let authorization: Value = serde_json::from_slice(&raw).unwrap();
     let named = |name: &str| cec_api::id(authorization[name].as_str().unwrap()).unwrap();
-    let helper = if fixture() == Fixture::GuiS25 {
-        let selection: Value = load("selection.json");
-        let pinned: cec_wallet::pndr_owner_runtime::PinnedFile =
-            serde_json::from_value(selection["history_helper"].clone()).unwrap();
-        let binding = cec_core::pndr_wallet_gui_s25_binding::verify_manifest(&authorization)
-            .expect("selected S25 history binding");
-        let signed = &binding.workers["history_helper"];
-        assert!(
-            pinned.path.as_os_str() == signed.path.as_os_str()
-                && pinned.sha256_hex == hex::encode(signed.sha256),
-            "the S25 observer must match the signed path and digest"
-        );
-        checked_pin(&pinned);
-        pinned.path
-    } else {
-        native.join("bin/cec-engine-observer")
-    };
+    // This pathname is part of the protected peer's exact original Create.
+    let helper = native.join("bin/cec-engine-observer");
     let engine = native.join("engine-genesis.json");
     let history = root().join("history");
     let genesis = Arc::new(
@@ -1910,6 +1895,7 @@ pub(super) fn run(workers: &Workers) {
         return gui_s18_installed::run(&env, workers, &authorization, &phase);
     }
     if fixture() == Fixture::GuiS25 {
+        cec_core::pndr_wallet_gui_s25_binding::verify_manifest(&authorization).unwrap();
         return gui_s18_installed::run_s25(&env, workers, &authorization, &phase);
     }
     if let [flag, name] = phase.as_slice() {

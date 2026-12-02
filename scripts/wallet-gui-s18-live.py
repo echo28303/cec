@@ -1111,7 +1111,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
             peer = Path(successor["path"])
             need(peer.is_file() and digest(peer) == successor["sha256_hex"], "S18_EXACT_PEER_SUCCESSOR_IMAGE")
         if setup_reattach:
-            peer = s25.verify_reattach(primary, retained, expected)
+            peer = s25.verify_reattach(primary, retained, expected, record.name)
         clock_update(origin, valid_until)
     runner = NATIVE / "bin/cec-lab-driver.py"
     lab = ctl.load("gui_s18_frozen_lab", runner)
