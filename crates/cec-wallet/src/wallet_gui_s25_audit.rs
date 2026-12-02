@@ -208,6 +208,16 @@ struct AuditSelection {
     candidate: String,
     crypto: PinnedFile,
     scopes: PinnedFile,
+    #[serde(default)]
+    stopped_original: Option<StoppedOriginal>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoppedOriginal {
+    request_sha256: String,
+    signed_height: u64,
+    signed_hash: String,
 }
 
 fn require_source_denial(root: &Path) -> Result<()> {
@@ -435,6 +445,76 @@ fn recovered_payment(
     }))
 }
 
+fn stopped_original(
+    mut store: WalletStore,
+    env: &SetupEnvironment<'_>,
+    source: &Value,
+    selection: &AuditSelection,
+    checked: &StoppedOriginal,
+    recipient: &str,
+    deadline: Instant,
+) -> Result<Value> {
+    let census = store.recovered_operation_inventory()?;
+    let [operation] = census.operations.as_slice() else {
+        return Err(WalletError::RecoveryGuarded);
+    };
+    let quote = operation.payment_quote()?;
+    let [leg] = quote.legs.as_slice() else {
+        return Err(WalletError::RecoveryGuarded);
+    };
+    let command = operation.native_command;
+    let input = id(field(source, "funding_output_nullifier")?)?;
+    let funding = id(field(source, "funding_candidate")?)?;
+    require(
+        hex::encode(operation.command) == selection.original
+            && operation.fee_original_hash()? == checked.request_sha256
+            && leg.payment.root_hex == recipient
+            && leg.payment.asset_hex == hex::encode(cec_nam::note::NATIVE)
+            && leg.payment.amount == 10
+            && quote.fee == 1
+            && store.intent_data(&command)?.inputs.as_slice() == [input],
+    )?;
+    let scanned = store.inspection_locks()?;
+    require(scanned.iter().all(|(locked, _)| *locked == input))?;
+    let outbox = store.pndr_outbox(&command)?;
+    let release = store.pndr_submission_acknowledgment(&command, outbox.as_ref())?;
+    let replay = VerifiedReplay::replay_until(
+        &env.genesis, env.history_helper, env.engine_genesis, env.history_blocks,
+        checked.signed_height, deadline,
+    )
+    .map_err(refused)?;
+    let successor = replay
+        .verify_follow_on_until(
+            &env.genesis, env.history_helper, env.engine_genesis, env.history_blocks, deadline,
+        )
+        .map_err(refused)?;
+    let payments = replay.ledger().committed_payments();
+    require(
+        hex::encode(replay.native_tip()) == checked.signed_hash
+            && successor.height == checked.signed_height + 1
+            && payments.first().is_some_and(|row| *row.payment().tx_id() == funding)
+            && payments.len() <= 2,
+    )?;
+    let inclusion = payments.get(1).map(|payment| {
+        require(
+            outbox.as_ref().is_some_and(|outbox| {
+                *payment.payment().tx_id() == outbox.tx && payment.payment().bytes() == outbox.bytes
+            }) && payment.payment().nullifiers() == [input],
+        )?;
+        Ok::<_, WalletError>(payment.height())
+    }).transpose()?;
+    Ok(json!({
+        "original": selection.original, "request_sha256": checked.request_sha256,
+        "candidate": outbox.as_ref().map(|row| hex::encode(row.tx)),
+        "proof_dispatched": store.pndr_workflow_proof_dispatched(&command)?,
+        "initial_protection_established": store.pndr_workflow_initial_protection(&command)?,
+        "submission_acknowledgement_retained": release.is_some(),
+        "source_input_locks": scanned.len(), "signed_inclusion_height": inclusion,
+        "independent_signed_height": checked.signed_height,
+        "signed_successor_height": successor.height, "authenticated_native_inventory_sha256": hex::encode(census.digest),
+    }))
+}
+
 /// Independent separate-process audit of the authenticated stopped destination.
 #[doc(hidden)]
 pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str) -> Result<Value> {
@@ -451,9 +531,15 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
         selected_sha256,
     )?)
     .map_err(refused)?;
-    require(selection.schema == "cec-wallet-gui-s25-recovered-audit-selection-v1")?;
+    let original_only = selection.stopped_original.is_some();
+    require(if original_only {
+        selection.schema == "cec-wallet-gui-s25-stopped-original-audit-selection-v1"
+            && selection.candidate.is_empty()
+    } else {
+        selection.schema == "cec-wallet-gui-s25-recovered-audit-selection-v1"
+    })?;
     let operational = object(
-        &trust.join("operational-cold.json"),
+        &trust.join(if original_only { "operational-original-audit.json" } else { "operational-cold.json" }),
         &selection.operational_sha256,
     )?;
     require(
@@ -627,19 +713,16 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
     current_writer.verify_existing(private).map_err(refused)?;
     let view = VerifiedIncremental::restore(&env.genesis, head, &destination.join("public-pages"))
         .map_err(refused)?;
-    let payment = recovered_payment(
-        store,
-        view,
-        env,
-        &source,
-        &selection,
-        field(&operational, "recipient_root_hex")?,
-        expected.trust.receive_root,
-        deadline,
-    )?;
+    let recipient = field(&operational, "recipient_root_hex")?;
+    let payment = if let Some(checked) = &selection.stopped_original {
+        stopped_original(store, env, &source, &selection, checked, recipient, deadline)?
+    } else {
+        recovered_payment(store, view, env, &source, &selection, recipient, expected.trust.receive_root, deadline)?
+    };
     let decision = current.decision();
     Ok(json!({
-        "schema": "cec-wallet-gui-s25-recovered-stopped-accounting-v1",
+        "schema": if original_only { "cec-wallet-gui-s25-stopped-original-accounting-v1" }
+                  else { "cec-wallet-gui-s25-recovered-stopped-accounting-v1" },
         "restore_operation": hex::encode(restore), "saved_package_sha256": selection.saved_package_sha256,
         "source_writer_sha256": selection.source_writer_sha256, "source_denied": true,
         "old_writer_guard": "stale", "old_generation": prior.generation, "writer_generation": writer_generation,
