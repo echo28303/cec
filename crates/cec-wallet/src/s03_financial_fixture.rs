@@ -1268,7 +1268,8 @@ impl NativeWallet {
         }
         let selected = self.selected(session)?;
         let installed_q = fixture == Fixture::GuiS18 && role == Role::Recipient;
-        let installed_funding = fixture == Fixture::GuiS25 && role == Role::Payer;
+        let installed_funding = matches!(fixture, Fixture::GuiS25 | Fixture::InstalledWallet)
+            && role == Role::Payer;
         if installed_q || installed_funding {
             require(self.runtime_is_finished())?;
         }
@@ -2668,6 +2669,10 @@ impl NativeWallet {
         use crate::pndr_owner_runtime::s22_funding::PayerOriginal;
         let selected = self.selected(session)?;
         let fixture = if selected.directory().as_os_str()
+            == Fixture::InstalledWallet.root().join("custody/p/account").as_os_str()
+        {
+            Fixture::InstalledWallet
+        } else if selected.directory().as_os_str()
             == Fixture::GuiS25.root().join("custody/p/account").as_os_str()
         {
             Fixture::GuiS25

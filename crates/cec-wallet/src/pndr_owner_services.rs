@@ -4587,7 +4587,10 @@ impl PndrOwnerServices {
         pin: &crate::pndr_owner_runtime::PinnedFile,
         context: &cec_crypto::pndr_contacts::RequestContext,
     ) -> Result<Self> {
-        use cec_core::{pndr_dpos_s06_binding as route, pndr_wallet_gui_s25_binding as s25};
+        use cec_core::{
+            pndr_dpos_s06_binding as route, pndr_wallet_gui_s25_binding as s25,
+            pndr_wallet_installed_binding as operational,
+        };
         use cec_crypto::{pndr_contacts::ContactPublicKey, pndr_nd1::{Context, Purpose}};
         use crate::pndr_owner_runtime::s22_funding::{
             BODY_FILE, CheckedInitialFunding, INITIAL_ACTION_SECONDS, SIGNATURE_FILE,
@@ -4597,7 +4600,14 @@ impl PndrOwnerServices {
         let permit = descriptor.local_pndr_authorization()
             .ok_or(WalletError::Network)?.manifest();
         let is_s25 = permit["schema_version"] == s25::AUTHORIZATION_SCHEMA;
-        let run = Path::new(if is_s25 { s25::RUN_ROOT } else { route::GUI_S18_R1_ROOT });
+        let is_operational = permit["schema_version"] == operational::AUTHORIZATION_SCHEMA;
+        let run = Path::new(if is_operational {
+            operational::RUN_ROOT
+        } else if is_s25 {
+            s25::RUN_ROOT
+        } else {
+            route::GUI_S18_R1_ROOT
+        });
         let expected_p = route::financial_owner_root(run, "p");
         if config.owner_root != expected_p
             || pin.path != run.join(BODY_FILE)
@@ -4609,13 +4619,15 @@ impl PndrOwnerServices {
         let digest = |raw: &[u8]| -> Id { Sha256::digest(raw).into() };
         let binding = &permit["pndr_binding"];
         if binding["runtime_roles"]["p"] != "ordinary"
-            || (!is_s25
+            || (!is_s25 && !is_operational
                 && (permit["schema_version"] != route::GUI_S18_AUTHORIZATION_SCHEMA
                     || binding["schema_version"] != route::GUI_S18_R1_BINDING_SCHEMA))
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        let binding = if is_s25 {
+        let binding = if is_operational {
+            operational::verify_manifest(permit)
+        } else if is_s25 {
             s25::verify_manifest(permit)
         } else {
             route::verify(binding)
@@ -4624,7 +4636,45 @@ impl PndrOwnerServices {
         let selection = read(&run.join("selection.json"), 1024 * 1024)?;
         let selected: serde_json::Value = serde_json::from_slice(&selection)
             .map_err(|_| WalletError::Artifact)?;
-        let initial_action_seconds = if is_s25 {
+        let installation = read(&run.join("public-retained/installation.json"), 65536)?;
+        let installed: serde_json::Value = serde_json::from_slice(&installation)
+            .map_err(|_| WalletError::Artifact)?;
+        let initial_action_seconds = if is_operational {
+            use crate::pndr_owner_runtime::s22_funding::PAYER_ACTION_SECONDS;
+            let directory = run.join("public-retained");
+            private_directory(&directory)?;
+            let bootstrap = crate::pndr_owner_setup::read(
+                &directory.join("pndr-local-authorization.json"), 262_144,
+            )?;
+            let authorized = cec_core::cj::encode(permit).map_err(|_| WalletError::Artifact)?;
+            let instance = selected["instance_id_hex"].as_str().ok_or(WalletError::Artifact)?;
+            let instance_id = cec_api::id(instance).map_err(|_| WalletError::Artifact)?;
+            let payer = &binding.owners[0];
+            if !descriptor.dpos_s06_local()
+                || !descriptor.network_admission_allowed()
+                || bootstrap.as_slice() != authorized
+                || selected["schema"] != "cec-wallet-installed-local-selection-v1"
+                || selected["fixture"].as_str() != Some(operational::RUN_ROOT)
+                || instance_id == [0; 32] || hex::encode(instance_id) != instance
+                || installed["instance_id_hex"].as_str() != Some(instance)
+                || selected["funding_authorized"].as_bool() != Some(true)
+                || selected["initial_action_seconds"].as_u64() != Some(INITIAL_ACTION_SECONDS)
+                || selected["funded_seconds"].as_u64() != Some(PAYER_ACTION_SECONDS)
+                || selected["amounts"]["funding_atoms"].as_u64() != Some(50)
+                || selected["amounts"]["funding_fee_atoms"].as_u64() != Some(1)
+                || installed["bootstrap_permit_sha256"] != hex::encode(digest(&bootstrap))
+                || installed["initial_action_seconds"].as_u64() != Some(INITIAL_ACTION_SECONDS)
+                || installed["history_helper"] != selected["history_helper"]
+                || config.owner_root.as_os_str() != payer.owner_root.as_os_str()
+                || config.services.endpoint_root.as_os_str() != payer.endpoint_root.as_os_str()
+                || self.config.owner_root.as_os_str() != payer.owner_root.as_os_str()
+                || self.config.endpoint_root.as_os_str() != payer.endpoint_root.as_os_str()
+                || pin.path.as_os_str() != run.join(BODY_FILE).as_os_str()
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            INITIAL_ACTION_SECONDS
+        } else if is_s25 {
             let profile = s25::initial_action_profile(permit).map_err(|_| WalletError::Network)?;
             let qualified = validate_s25_selection_qualification(&selected["qualification"])?;
             if !descriptor.network_admission_allowed()
@@ -4643,9 +4693,6 @@ impl PndrOwnerServices {
             validate_selection_qualification(&selected["qualification"])?;
             INITIAL_ACTION_SECONDS
         };
-        let installation = read(&run.join("public-retained/installation.json"), 65536)?;
-        let installed: serde_json::Value = serde_json::from_slice(&installation)
-            .map_err(|_| WalletError::Artifact)?;
         let body = read(&pin.path, 8192)?;
         if hex::encode(digest(&body)) != pin.sha256_hex {
             return Err(WalletError::Artifact);
@@ -4664,7 +4711,12 @@ impl PndrOwnerServices {
             initial_action_seconds,
         )?;
         let terms = checked.terms();
-        if installed["schema"] != "cec-isolated-linux-managed-installation-v2"
+        let expected_schema = if is_operational {
+            "cec-isolated-linux-operational-installation-v1"
+        } else {
+            "cec-isolated-linux-managed-installation-v2"
+        };
+        if installed["schema"] != expected_schema
             || installed["clock_seconds"] != terms.origin
             || installed["funded_until"] != terms.required_until
             || installed["admission_public_key"] != hex::encode(binding.owners[1].owner_key)
@@ -4679,6 +4731,9 @@ impl PndrOwnerServices {
             {
                 return Err(WalletError::RecoveryGuarded);
             }
+        }
+        if is_operational && binding.owners.iter().any(|owner| owner.owner_key == terms.q_destination) {
+            return Err(WalletError::RecoveryGuarded);
         }
         crate::installed_setup::verify_managed_funding_recipient(
             run,
