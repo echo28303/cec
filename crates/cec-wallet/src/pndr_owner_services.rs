@@ -4407,6 +4407,24 @@ impl PndrOwnerServices {
         } else {
             archive
         };
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let archive = if cec_core::pndr_wallet_gui_s25_binding::is_restored_owner_root(&config.owner_root) {
+            use cec_core::pndr_wallet_gui_s25_binding as s25;
+            let permit = genesis.ledger().descriptor().local_pndr_authorization().ok_or(WalletError::Network)?;
+            let binding = s25::verify_manifest(permit.manifest()).map_err(|_| WalletError::Network)?;
+            let writer = &binding.workers["archive"];
+            let reader = &binding.workers["receiver_archive_opener"];
+            if binding.owners[1].endpoint_root != config.endpoint_root
+                || writer.path != config.archive_worker.path
+                || writer.sha256 != config.archive_worker.sha256
+                || config.archive_codec != ArchiveCodec::DposI5LocalV1
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            archive.select_gui_s25_sender_opener(&reader.path, reader.sha256, &config.owner_root)?
+        } else {
+            archive
+        };
         let services = Self {
             receiver_evidence,
             config,

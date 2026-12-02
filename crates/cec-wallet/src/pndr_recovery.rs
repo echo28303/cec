@@ -3908,6 +3908,7 @@ pub(crate) struct PinnedArchiveWorker {
     component: Option<cec_core::pndr_in_process::ComponentScope>,
     receiver_evidence: Option<crate::receiver_endpoint::Evidence>,
     gui_s25_restore_opener: bool,
+    gui_s25_sender_opener: Option<Box<Self>>,
 }
 #[cfg(feature = "pndr-send-candidate")]
 impl PinnedArchiveWorker {
@@ -3949,6 +3950,7 @@ impl PinnedArchiveWorker {
             component: None,
             receiver_evidence: None,
             gui_s25_restore_opener: false,
+            gui_s25_sender_opener: None,
             protected: false,
             original_check_only: false,
             credential: None,
@@ -4066,6 +4068,38 @@ impl PinnedArchiveWorker {
             return Err(WalletError::RecoveryGuarded);
         }
         self.gui_s25_restore_opener = true;
+        Ok(self)
+    }
+    /// The writer retains its ordinary archive roles. Only the sender archive
+    /// read opens through the signed restored-owner reader and its own sandbox.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn select_gui_s25_sender_opener(
+        mut self,
+        path: &Path,
+        expected: Id,
+        owner: &Path,
+    ) -> Result<Self> {
+        use cec_core::pndr_wallet_gui_s25_binding as s25;
+        let endpoint = Path::new(s25::RUN_ROOT).join("q");
+        if !s25::is_restored_owner_root(owner)
+            || self.authority_root.as_deref() != Some(endpoint.as_path())
+            || self.gui_s25_sender_opener.is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let evidence = self
+            .receiver_evidence
+            .clone()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let credential = self
+            .credential
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let reader = Self::pin_protected(path, expected, owner)?
+            .select_protected_backend(credential.duplicate_for_worker())?
+            .select_receiver_endpoint_evidence(evidence)?
+            .select_gui_s25_restore_opener()?;
+        self.gui_s25_sender_opener = Some(Box::new(reader));
         Ok(self)
     }
     pub(crate) fn select_protected_backend(
@@ -5572,9 +5606,10 @@ impl PinnedArchiveWorker {
         self.write_private(&root, &stream_path, &stream)?;
         let archive_path = root.join("native.recovered");
         let descriptor_path = root.join("descriptor.recovered");
+        let reader = self.gui_s25_sender_opener.as_deref().unwrap_or(self);
         audit_stage!(
             "WORKER",
-            self.invoke_with_tag(
+            reader.invoke_with_tag(
                 &root,
                 3,
                 &[
