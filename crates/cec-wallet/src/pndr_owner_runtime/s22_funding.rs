@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 pub const SCHEMA: &str = "cec-wallet-gui-s22-initial-funding-v1";
 pub const S22_SELECTION_SCHEMA: &str = "cec-wallet-gui-s22-renewed-receiving-selection-v1";
 pub const S23_SELECTION_SCHEMA: &str = "cec-wallet-gui-s23-warm-chain-recovery-selection-v1";
+const S25_SELECTION_SCHEMA: &str = "cec-wallet-gui-s25-installed-recovery-selection-v1";
 pub const INITIAL_ACTION_SECONDS: u64 = 1_800;
 pub const PAYER_ACTION_SECONDS: u64 = 3_600;
 const TAG: &[u8] = b"CEC-GUI-S22-INITIAL-FUNDING\x01";
@@ -25,7 +26,23 @@ pub fn validate_selection_qualification(qualification: &serde_json::Value) -> Re
     if !matches!(
         qualification["schema"].as_str(),
         Some(S22_SELECTION_SCHEMA | S23_SELECTION_SCHEMA)
-    ) || qualification["initial_action_seconds"].as_u64() != Some(INITIAL_ACTION_SECONDS)
+    ) {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    validate_selection_terms(qualification)
+}
+
+pub(crate) fn validate_s25_selection_qualification(
+    qualification: &serde_json::Value,
+) -> Result<()> {
+    if qualification["schema"] != S25_SELECTION_SCHEMA {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    validate_selection_terms(qualification)
+}
+
+fn validate_selection_terms(qualification: &serde_json::Value) -> Result<()> {
+    if qualification["initial_action_seconds"].as_u64() != Some(INITIAL_ACTION_SECONDS)
         || qualification["payer_action_seconds"].as_u64() != Some(PAYER_ACTION_SECONDS)
     {
         return Err(WalletError::RecoveryGuarded);
@@ -322,6 +339,7 @@ mod tests {
                 "payer_action_seconds": 3600,
             });
             assert!(validate_selection_qualification(&qualification).is_ok());
+            assert!(validate_s25_selection_qualification(&qualification).is_err());
             for (field, value) in [
                 (
                     "schema",
@@ -346,6 +364,31 @@ mod tests {
                 .unwrap()
                 .remove("payer_action_seconds");
             assert!(validate_selection_qualification(&missing).is_err());
+        }
+    }
+
+    #[test]
+    fn s25_selection_cannot_borrow_a_historical_purpose_or_change_terms() {
+        use serde_json::json;
+
+        let qualification = json!({
+            "schema": S25_SELECTION_SCHEMA,
+            "initial_action_seconds": INITIAL_ACTION_SECONDS,
+            "payer_action_seconds": PAYER_ACTION_SECONDS,
+        });
+        assert!(validate_s25_selection_qualification(&qualification).is_ok());
+        assert!(validate_selection_qualification(&qualification).is_err());
+        for (field, value) in [
+            ("schema", json!(S22_SELECTION_SCHEMA)),
+            ("schema", json!(S23_SELECTION_SCHEMA)),
+            ("initial_action_seconds", json!(3600)),
+            ("initial_action_seconds", json!(1800.0)),
+            ("payer_action_seconds", json!(3599)),
+            ("payer_action_seconds", json!(null)),
+        ] {
+            let mut changed = qualification.clone();
+            changed[field] = value;
+            assert!(validate_s25_selection_qualification(&changed).is_err());
         }
     }
 

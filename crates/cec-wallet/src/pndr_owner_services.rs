@@ -4411,12 +4411,17 @@ impl PndrOwnerServices {
         pin: &crate::pndr_owner_runtime::PinnedFile,
         context: &cec_crypto::pndr_contacts::RequestContext,
     ) -> Result<Self> {
-        use cec_core::pndr_dpos_s06_binding as route;
+        use cec_core::{pndr_dpos_s06_binding as route, pndr_wallet_gui_s25_binding as s25};
         use cec_crypto::{pndr_contacts::ContactPublicKey, pndr_nd1::{Context, Purpose}};
         use crate::pndr_owner_runtime::s22_funding::{
             BODY_FILE, SIGNATURE_FILE, CheckedInitialFunding, validate_selection_qualification,
+            validate_s25_selection_qualification,
         };
-        let run = Path::new(route::GUI_S18_R1_ROOT);
+        let descriptor = self.genesis.ledger().descriptor();
+        let permit = descriptor.local_pndr_authorization()
+            .ok_or(WalletError::Network)?.manifest();
+        let is_s25 = permit["schema_version"] == s25::AUTHORIZATION_SCHEMA;
+        let run = Path::new(if is_s25 { s25::RUN_ROOT } else { route::GUI_S18_R1_ROOT });
         let expected_p = route::financial_owner_root(run, "p");
         if config.owner_root != expected_p
             || pin.path != run.join(BODY_FILE)
@@ -4426,20 +4431,38 @@ impl PndrOwnerServices {
             return Err(WalletError::RecoveryGuarded);
         }
         let digest = |raw: &[u8]| -> Id { Sha256::digest(raw).into() };
-        let permit = self.genesis.ledger().descriptor().local_pndr_authorization()
-            .ok_or(WalletError::Network)?.manifest();
         let binding = &permit["pndr_binding"];
-        if permit["schema_version"] != route::GUI_S18_AUTHORIZATION_SCHEMA
-            || binding["schema_version"] != route::GUI_S18_R1_BINDING_SCHEMA
-            || binding["runtime_roles"]["p"] != "ordinary"
+        if binding["runtime_roles"]["p"] != "ordinary"
+            || (!is_s25
+                && (permit["schema_version"] != route::GUI_S18_AUTHORIZATION_SCHEMA
+                    || binding["schema_version"] != route::GUI_S18_R1_BINDING_SCHEMA))
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        let binding = route::verify(binding).map_err(|_| WalletError::Network)?;
+        let binding = if is_s25 {
+            s25::verify_manifest(permit)
+        } else {
+            route::verify(binding)
+        }
+        .map_err(|_| WalletError::Network)?;
         let selection = read(&run.join("selection.json"), 1024 * 1024)?;
         let selected: serde_json::Value = serde_json::from_slice(&selection)
             .map_err(|_| WalletError::Artifact)?;
-        validate_selection_qualification(&selected["qualification"])?;
+        if is_s25 {
+            validate_s25_selection_qualification(&selected["qualification"])?;
+            if !descriptor.network_admission_allowed()
+                || selected["fixture"].as_str() != Some(s25::RUN_ROOT)
+                || config.owner_root.as_os_str() != expected_p.as_os_str()
+                || pin.path.as_os_str() != run.join(BODY_FILE).as_os_str()
+                || binding.owners[0].owner_root.as_os_str() != expected_p.as_os_str()
+                || config.services.endpoint_root.as_os_str()
+                    != binding.owners[0].endpoint_root.as_os_str()
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        } else {
+            validate_selection_qualification(&selected["qualification"])?;
+        }
         let installation = read(&run.join("public-retained/installation.json"), 65536)?;
         let installed: serde_json::Value = serde_json::from_slice(&installation)
             .map_err(|_| WalletError::Artifact)?;
@@ -4466,6 +4489,14 @@ impl PndrOwnerServices {
             || installed["admission_public_key"] != hex::encode(binding.owners[1].owner_key)
         {
             return Err(WalletError::RecoveryGuarded);
+        }
+        if is_s25 {
+            let bootstrap = cec_core::cj::encode(permit).map_err(|_| WalletError::Artifact)?;
+            if installed["bootstrap_permit_sha256"] != hex::encode(digest(&bootstrap))
+                || binding.owners.iter().any(|owner| owner.owner_key == terms.q_destination)
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
         }
         crate::installed_setup::verify_managed_funding_recipient(
             run,
