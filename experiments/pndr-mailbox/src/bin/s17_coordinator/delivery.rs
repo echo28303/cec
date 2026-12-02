@@ -1037,6 +1037,8 @@ struct ReceiverDiscoveryEvidence<'a> {
     discovery: &'a [u8],
 }
 
+const INSTALLED_PROVIDER_ORIGINAL: &str = "w/q/original";
+
 /// Acquire the same q's read-only endpoint evidence inside the provider
 /// namespace. The native installation independently pins the projected bytes.
 pub(super) fn project_gui_receiver(run: &Path, output: &Path) -> Result<()> {
@@ -1049,7 +1051,12 @@ pub(super) fn project_gui_receiver(run: &Path, output: &Path) -> Result<()> {
     )?;
     l::need(output.as_os_str() == root.join("receiver-endpoint-evidence-v1").as_os_str())?;
     let read = |leaf| l::read(&root.join(leaf), 16384);
-    let original = read("original")?;
+    let original = if l::is_wallet_installed_root(run) {
+        l::require_wallet_installed_provider_namespace(run)?;
+        l::read(&run.join(INSTALLED_PROVIDER_ORIGINAL), 160)?
+    } else {
+        read("original")?
+    };
     let original: &[u8; 160] = original.as_slice().try_into().map_err(|_| Error::Denied)?;
     let enrollment = read("enrollment")?;
     let kit = read("original-recovery-kit")?;
@@ -1080,8 +1087,7 @@ pub(super) fn project_installed_receiver(output: &Path, mut result: impl std::io
     use pndr_mailbox::pndr_s28_grant as grant;
     let run = Path::new(grant::WALLET_INSTALLED_ROOT);
     project_gui_receiver(run, output)?;
-    let root = run.join("q");
-    let original = l::read(&root.join("original"), 160)?;
+    let original = l::read(&run.join(INSTALLED_PROVIDER_ORIGINAL), 160)?;
     let evidence = l::read(output, 128 * 1024)?;
     let projection = grant::parse_dpos_receiver_endpoint_evidence(&evidence)
         .map_err(|_| Error::Denied)?;

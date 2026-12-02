@@ -39,7 +39,7 @@ class IssuerTests(unittest.TestCase):
                       + bytes([7]) * 32 + bytes([8]) * 32)
         for name, raw in (("w/q/setup-admission", self.setup), ("w/q/original", self.original),
                           ("w/q/setup-authority-recipient", self.recipient),
-                          ("q/sender-original", self.original)):
+                          ("q/sender-original", b"PNDRS17RK\x01" + bytes(256))):
             service.publish(self.root / name, raw)
         projected = b"PNDRW09EV1synthetic-private-projection"
         sealed = service.CAPSULE_HEADER + b"sealed-ciphertext-placeholder"
@@ -181,6 +181,39 @@ else:
 
 
 class ProviderProjectionTests(unittest.TestCase):
+    def test_funding_evidence_matches_staged_original_and_current_provider_records(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            for path in ("w", "w/q", "q"):
+                (root / path).mkdir(mode=0o700)
+            original = bytes([5]) * 160
+            evidence = b"PNDRW09EV1example-private-projection"
+            records = {
+                "w/q/original": original,
+                "q/enrollment": b"provider enrollment",
+                "q/original-recovery-kit": b"provider kit",
+                "q/receiver-endpoint-evidence-v1": evidence,
+                "q/sender-original": b"PNDRS17RK\x01" + bytes(256),
+            }
+            for name, value in records.items():
+                service.publish(root / name, value)
+            facts = {
+                "schema": service.FUNDING_SCHEMA, "original_sha256": service.digest(original).hex(),
+                "enrollment_sha256": service.digest(records["q/enrollment"]).hex(),
+                "service_kit_sha256": service.digest(records["q/original-recovery-kit"]).hex(),
+                "receiver_evidence_sha256": service.digest(evidence).hex(),
+                "origin": 2000, "funded_until": 600000, "prepaid": [10, 10],
+            }
+            with (patch.object(service, "worker", return_value=Path("/exact/provider-reader")),
+                  patch.object(service.subprocess, "run", return_value=SimpleNamespace(stdout=service.encode(facts)))):
+                self.assertEqual(service.evidence_projection(root, {}), (evidence, facts))
+                for name in ("w/q/original", "q/enrollment", "q/original-recovery-kit"):
+                    selected = records[name]
+                    service.publish(root / name, b"x" * len(selected), replace=True)
+                    with self.assertRaisesRegex(service.Refused, "RECEIVER_FUNDING_EVIDENCE_CHANGED"):
+                        service.evidence_projection(root, {})
+                    service.publish(root / name, selected, replace=True)
+
     def test_projection_reuses_exact_sockets_and_excludes_provider_storage(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)

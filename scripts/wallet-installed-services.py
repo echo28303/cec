@@ -371,13 +371,16 @@ def evidence_projection(root, reader):
     evidence = owner_file(path, 131072)
     need(evidence.startswith(b"PNDRW09EV1"), "INVALID_REDUCED_RECEIVER_EVIDENCE")
     facts = decode(result.stdout)
+    # The provider verifies its exact original. Join its result to the
+    # protected owner's staging, while the service enrollment and kit stay q-owned.
+    original = owner_file(root / "w/q/original", 160)
     need(set(facts) == {"schema", "original_sha256", "enrollment_sha256", "service_kit_sha256",
                         "receiver_evidence_sha256", "origin", "funded_until", "prepaid"}
          and facts["schema"] == FUNDING_SCHEMA
+         and len(original) == 160 and identity(facts["original_sha256"]) == digest(original)
          and identity(facts["receiver_evidence_sha256"]) == digest(evidence)
          and all(identity(facts[key]) == digest(owner_file(root / "q" / name, 16384)) for key, name in (
-             ("original_sha256", "original"), ("enrollment_sha256", "enrollment"),
-             ("service_kit_sha256", "original-recovery-kit")))
+             ("enrollment_sha256", "enrollment"), ("service_kit_sha256", "original-recovery-kit")))
          and type(facts["origin"]) is int and 0 < facts["origin"] < facts["funded_until"]
          and type(facts["funded_until"]) is int and len(facts["prepaid"]) == 2
          and all(type(amount) is int and amount > 0 for amount in facts["prepaid"]),
@@ -483,8 +486,6 @@ def admitted_bundle(root, args, key, reader):
 def admit(root, args, selected, permit, key, helper, roles, reader):
     issuer = root / "issuer"
     setup, recipient = check_setup(root, args.selection_sha256, permit)
-    need(digest(owner_file(root / "q/sender-original", 160)) == setup[64:96],
-         "PROVIDER_ORIGINAL_DOES_NOT_MATCH_SETUP")
     if exact_present(issuer / "enrollment"):
         bundle = admitted_bundle(root, args, key, reader)
         need(bundle["setup"] == setup, "CONFLICTING_OWNER_OR_ORIGINAL")
