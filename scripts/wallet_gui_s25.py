@@ -40,6 +40,7 @@ RECOVERY_TOOLS = {
     "crypto": "f848116a02e26c2f2862e3a3e9b95d25f1e75b5d9d9c289724c385234d8698c9",
     "scopes": "35a7ad289a46d813b1ac43db55ec7486f9290166f42309f3eec48f25a119fc46",
 }
+CONTROLLER_ONLY = {"scripts/cec-lab", "scripts/wallet-gui-s18-live.py", "scripts/wallet_gui_s25.py"}
 
 
 def is_selected(selection):
@@ -92,6 +93,14 @@ def bind_recovery(binding, selected):
     }
 
 
+def check_compiled_source(owner, source):
+    head, tree = source["head"], source["tree"]
+    need(owner.git("rev-parse", head + "^{tree}") == tree and owner.git("merge-base", head, "HEAD") == head,
+         "S25_EXACT_COMPILED_SOURCE_ANCESTOR")
+    changed = set(owner.git("diff", "--name-only", head, "HEAD").splitlines())
+    need(changed <= CONTROLLER_ONLY, "S25_ONLY_REVIEWED_CONTROLLER_SUCCESSORS_REUSE_COMPILED_BYTES")
+
+
 def check_selection(owner, selected, build):
     initial_action_seconds(owner, selected)
     purpose = selected["qualification"]
@@ -127,13 +136,22 @@ def check_selection(owner, selected, build):
     app_path = Path(app["executable"]["path"])
     binding_path = Path(app["binding_path"])
     binding = read_json(binding_path)
+    compiled_app = binding["source"]["cec"]
+    check_compiled_source(owner, {"head": compiled_app["commit"], "tree": compiled_app["tree"]})
     need(owner.digest(binding_path) == app["binding_sha256"]
          and owner.digest(app_path) == app["executable"]["sha256_hex"] == binding["artifact_sha256"]
          and app_path.stat().st_mode & 0o777 == 0o500
          and binding["app_artifact"]["features"] == []
-         and binding["source"]["cec"]["root"] == str(owner.SOURCE)
-         and binding["source"]["cec"]["commit"] == source["head"]
-         and binding["source"]["cec"]["tree"] == source["tree"], "S25_EXACT_ORDINARY_BUILD")
+         and compiled_app["root"] == str(owner.SOURCE), "S25_EXACT_ORDINARY_BUILD")
+    compiled_gui = binding["source"]["gui"]
+    gui = owner.SOURCE.parent / "cec-tauri"
+    git = lambda *args: subprocess.check_output(["git", "-C", gui, *args], text=True).strip()
+    head = compiled_gui["commit"]
+    need(compiled_gui["root"] == str(gui) and git("rev-parse", head + "^{tree}") == compiled_gui["tree"]
+         and git("merge-base", head, "HEAD") == head
+         and set(git("diff", "--name-only", head, "HEAD").splitlines()) <=
+             {"scripts/s25-desktop.py", "scripts/s25-prepare.py", "scripts/s25-visible.py"},
+         "S25_EXACT_GUI_RUNTIME_AND_WITNESS_SUCCESSOR")
 
 
 def seal(owner, args):
@@ -153,10 +171,12 @@ def seal(owner, args):
     frozen = {}
     for role, artifact in NATIVE_ARTIFACTS.items():
         directory = Path(slots[role])
-        need((directory / "cec-source.txt").read_text().splitlines() == [source["head"], source["tree"]],
-             "S25_EXACT_NATIVE_BUILD_SOURCE")
+        compiled_head, compiled_tree = (directory / "cec-source.txt").read_text().splitlines()
+        compiled_source = {"head": compiled_head, "tree": compiled_tree}
+        check_compiled_source(owner, compiled_source)
         frozen[role] = owner.build_roles(store, directory / "compiler.jsonl", directory,
                                          {artifact: role})[role]
+        frozen[role]["compiled_source"] = compiled_source
     def pin(role):
         sha = frozen[role]["binary_sha256"]
         return {"path": str(store.verify(sha)), "sha256_hex": sha}
@@ -225,8 +245,18 @@ def recovered_auditor(owner, selected, selection):
     result = ROOT / "s25-recovered-stopped-accounting.json"
     output = trust / "recovered-audit-output"
     output.mkdir(mode=0o700)
-    command = ["/usr/bin/bwrap", "--die-with-parent", "--ro-bind", "/", "/", "--proc", "/proc",
-               "--dev", "/dev", "--tmpfs", str(owner.PROJECTION), "--perms", "0700", "--tmpfs", str(ROOT)]
+    command = ["/usr/bin/bwrap", "--die-with-parent", "--clearenv", "--new-session",
+               "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--ro-bind", "/usr", "/usr",
+               "--setenv", "PATH", "/usr/sbin:/usr/bin", "--setenv", "RAYON_NUM_THREADS", "4",
+               "--perms", "0700", "--dir", str(ROOT)]
+    for path in ("/bin", "/sbin", "/lib", "/lib64"):
+        command += ["--symlink", os.readlink(path), path]
+    for path in ("/etc/ld.so.cache", "/etc/passwd", "/etc/group", "/etc/localtime"):
+        command += ["--ro-bind", path, path]
+    worker_set = [selected["executable"], selected["history_helper"], *selected["workers"].values(),
+                  selected["initial_receiver_worker"], selected["qualification"]["receiver_archive_opener"],
+                  *selected["qualification"]["recovery_tools"].values()]
+    files += sorted({Path(pin["path"]) for pin in worker_set})
     for path in files:
         command += ["--ro-bind", str(path), str(path)]
     for path in (scratch, output):
@@ -236,11 +266,13 @@ def recovered_auditor(owner, selected, selection):
     # directory at a separate path and move the one checked record out with a
     # local shell after the owning read completes.
     image = selected["executable"]["path"]
-    script = '"$1" "$2" --phase gui-s25-recovered-audit "$3" && /usr/bin/mv -- "$4" "$5"'
+    script = '[[ ! -e $6 && ! -e $7 && ! -e $8 ]] && "$1" "$2" --phase gui-s25-recovered-audit "$3" && /usr/bin/mv -- "$4" "$5"'
+    backing = Path(selected["qualification"]["backing"])
+    tmpfs = Path("/dev/shm") / f"cec-{backing.name}"
     with (ROOT / "recovered-audit.log").open("xb") as log:
         child = subprocess.Popen([*command, "--", "/usr/bin/bash", "-ec", script, "s25", image,
                                   str(ROOT / "selection.json"), owner.digest(selection), str(result),
-                                  str(output / result.name)],
+                                  str(output / result.name), str(backing), str(tmpfs), str(owner.PROJECTION)],
                                  stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                  start_new_session=True)
     return child, output / result.name
