@@ -501,10 +501,10 @@ fn installed_receipts_at_cut(
             None,
             |page| {
                 assert!(page.next.is_none() && !page.coverage.may_have_more_owner_history);
-                assert!(
-                    !page.coverage.traversal_limit_reached
-                        && !page.coverage.exact_originals_partial
-                );
+                assert!(!page.coverage.traversal_limit_reached);
+                // S25 separately traverses the exact stopped owner, both
+                // original-route locations and every retained client request.
+                assert!(schema == S25_SELECTION || !page.coverage.exact_originals_partial);
                 assert!(page.coverage.incoming_partial && page.rows.is_empty());
                 assert_eq!(page.coverage.checkpoint.as_ref(), Some(&cut));
                 json!(page.coverage)
@@ -570,6 +570,7 @@ fn installed_receipts_at_cut(
         .unwrap();
 
     let mut approvals = 0;
+    let mut retained_client_requests = 0;
     for entry in fs::read_dir(&state).unwrap() {
         let path = entry.unwrap().path();
         if path
@@ -580,6 +581,16 @@ fn installed_receipts_at_cut(
             .ends_with(".request.json")
         {
             let retained = client.load_retained_file(&path).unwrap();
+            retained_client_requests += 1;
+            if schema == S25_SELECTION {
+                assert!(matches!(
+                    retained.command(),
+                    TypedRuntimeCommand::Sync
+                        | TypedRuntimeCommand::ContactPayment {
+                            operation: ContactCommand::Discover { .. }
+                        }
+                ));
+            }
             if matches!(
                 retained.command(),
                 TypedRuntimeCommand::ContactPayment {
@@ -616,6 +627,12 @@ fn installed_receipts_at_cut(
         "auditor_dispatch_counts": [0, 0], "service_actor_started": false,
     });
     if let Some((note, issuance)) = source_note {
+        evidence["stopped_outgoing_census"] = json!({
+            "empty_operation_inventory_sha256": hex::encode(note.empty_operation_inventory),
+            "retained_client_requests": retained_client_requests,
+            "all_retained_requests_sync_or_discover": true,
+            "retained_original_routes": 0,
+        });
         evidence["funding_output_nullifier"] = json!(hex::encode(note.nullifier));
         evidence["original_receiving_package_sha256"] = json!(hex::encode(issuance));
         evidence["original_action_valid_until"] = json!(valid_until);

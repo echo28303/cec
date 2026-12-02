@@ -421,6 +421,7 @@ pub struct GuiS25SourceNote {
     pub commitment: Id,
     pub nullifier: Id,
     pub atoms: u64,
+    pub empty_operation_inventory: Id,
 }
 
 /// Exact public and reduced reader inputs for the one S25 source account.
@@ -1530,6 +1531,15 @@ impl NativeWallet {
         )
         .map_err(|_| WalletError::History)?;
         let mut wallet = crate::wallet_v2::WalletV2::from_store(store);
+        let empty_operation_inventory = wallet.store.recovered_start_inventory()?;
+        let state = selected.directory().join("runtime-client");
+        for directory in [selected.records().root(), state.as_path()] {
+            crate::secret_store::private_dir(directory)?;
+            for entry in fs::read_dir(directory).map_err(|_| WalletError::Io)? {
+                let name = entry.map_err(|_| WalletError::Io)?.file_name();
+                require(!name.as_encoded_bytes().ends_with(b".route.json"))?;
+            }
+        }
         let notes = wallet.store.nam_notes(None, 2)?;
         let [note] = notes.as_slice() else {
             return Err(WalletError::Note);
@@ -1561,6 +1571,7 @@ impl NativeWallet {
             commitment,
             nullifier: note.nullifier,
             atoms: checked.opening.amount,
+            empty_operation_inventory,
         })
     }
 
