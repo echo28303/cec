@@ -1251,7 +1251,9 @@ impl RecoveredOwner {
             let chain = crate::pndr_owner_backend::ChainDispatch::capture_installed_sync(
                 authority, genesis.clone(),
             )?;
-            services.catch_up_gui_s25_start_history(&mut wallet, &mut view, &chain, deadline)?;
+            services.catch_up_gui_s25_start_history(
+                &mut wallet, &mut view, &chain, deadline, self.contact_root(),
+            )?;
         }
         drop(lease);
         Ok((

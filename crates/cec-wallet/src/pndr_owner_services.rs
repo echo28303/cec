@@ -7459,8 +7459,8 @@ impl PndrOwnerServices {
     }
 
     /// A reopened S25 owner's Start review may need a newer exact signed cut.
-    /// This uses the current writer to verify and install that cut without
-    /// starting the actor or reconciling any outgoing payment.
+    /// Only an already acknowledged original with matching signed inclusion
+    /// can finish its private change and input accounting before Start.
     #[cfg(feature = "pndr-local-network-candidate")]
     pub(crate) fn catch_up_gui_s25_start_history(
         &self,
@@ -7468,14 +7468,28 @@ impl PndrOwnerServices {
         view: &mut VerifiedIncremental,
         chain: &crate::pndr_owner_backend::ChainDispatch,
         deadline: Instant,
+        contact: Id,
     ) -> Result<()> {
         if !self.gui_s25_recovered_history() || view.height() > chain.height() {
             return Err(WalletError::RecoveryGuarded);
         }
         if view.height() == chain.height() {
-            return chain.check_installed_sync_base(view);
+            chain.check_installed_sync_base(view)?;
+        } else {
+            self.advance_installed_history_prefix(wallet, view, chain, deadline)?;
         }
-        self.advance_installed_history_prefix(wallet, view, chain, deadline)
+        if let Some((command, candidate)) =
+            crate::pndr_owner_backend::gui_s25_acknowledged_original(&mut wallet.store)?
+        {
+            crate::pndr_owner_backend::recovered_observation_checkpoint(
+                &mut wallet.store, view, contact,
+            )?;
+            if view.applied(&candidate).map_err(|_| WalletError::History)?.is_none() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            self.reconcile_history_inclusions(wallet, view, deadline, Some(command), Some(chain))?;
+        }
+        Ok(())
     }
 
     fn advance_installed_history_prefix(

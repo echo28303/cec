@@ -2556,6 +2556,32 @@ pub(crate) fn recovered_observation_checkpoint(
     recovered_checkpoint(store, view, contact, true)
 }
 
+/// Only the exact acknowledged original is eligible for signed-inclusion
+/// reconciliation before S25 Start. Missing or ambiguous evidence stays guarded.
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) fn gui_s25_acknowledged_original(
+    store: &mut crate::wallet_store::WalletStore,
+) -> Result<Option<(Id, Id)>> {
+    let census = store.recovered_operation_inventory()?;
+    let [operation] = census.operations.as_slice() else {
+        return Ok(None);
+    };
+    let command = operation.native_command;
+    if !recovered_payment_supported(operation) || store.recovered_original_finalized(command)? {
+        return Ok(None);
+    }
+    let Some(outbox) = store.pndr_outbox(&command)? else {
+        return Ok(None);
+    };
+    if !store.pndr_workflow_proof_dispatched(&command)?
+        || !store.pndr_workflow_initial_protection(&command)?
+        || store.pndr_submission_acknowledgment(&command, Some(&outbox))?.is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some((command, outbox.tx)))
+}
+
 fn recovered_operation_terminal(
     store: &mut crate::wallet_store::WalletStore,
     view: &mut VerifiedIncremental,

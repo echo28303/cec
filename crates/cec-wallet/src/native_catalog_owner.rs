@@ -440,14 +440,34 @@ impl RecoveredMasterOwner {
         deadline: Instant,
     ) -> Result<RecoveryReadiness> {
         self.lifecycle.check_pending()?;
-        let mut observed = self.owner.open_current(config, genesis, deadline)?;
+        let mut observed = self.owner.open_current(config, genesis.clone(), deadline)?;
         let result = crate::pndr_owner_backend::recovery_readiness_observation(
             &mut observed.wallet,
             &mut observed.view,
             self.owner.contact_root(),
             self.owner.report().writer_generation,
             deadline,
-        )?;
+        );
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let result = if matches!(result, Err(WalletError::RecoveryGuarded))
+            && cec_core::pndr_wallet_gui_s25_binding::is_restored_owner_root(&self.owner.report().destination)
+            && crate::pndr_owner_backend::gui_s25_acknowledged_original(&mut observed.wallet.store)?.is_some()
+        {
+            self.owner.check_chain_context(&genesis)?;
+            crate::pndr_owner_backend::recovered_observation_checkpoint(
+                &mut observed.wallet.store, &mut observed.view, self.owner.contact_root(),
+            )?;
+            Ok(RecoveryReadiness {
+                verified_height: observed.view.height(),
+                writer_generation: self.owner.report().writer_generation,
+                eligible_native_notes: 0,
+                eligible_native_amount: 0,
+                obligations_complete_and_empty: false,
+            })
+        } else {
+            result
+        };
+        let result = result?;
         self.lifecycle.publish_pending(|| {
             if !(self.master.configuration_check()?)() {
                 return Err(WalletError::RecoveryGuarded);
