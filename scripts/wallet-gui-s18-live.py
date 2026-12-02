@@ -1335,7 +1335,7 @@ def run_inside(selection, expected, retained=None, continuation=None):
         })
         if fresh_s25:
             return s25.run_journey(primary, selected, expected, ctl, lab, runner, history,
-                                   handover, provider, peer_job, installation, key, setup, tick, record, peer)
+                                   handover, provider, peer_job, installation, key, setup, tick, record, peer, retained)
         if fresh_s20:
             return s20.run_journey(sys.modules[__name__], selected, expected, ctl, lab, runner, history,
                                    handover, provider, peer, peer_job, installation, key, setup, tick)

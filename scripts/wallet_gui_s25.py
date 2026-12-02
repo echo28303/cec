@@ -13,6 +13,7 @@ from pathlib import Path
 
 from cec_artifacts import Store, need, read_json, write_json
 from wallet_gui_s23 import CLOSURE_SECONDS, FUNDING_SECONDS
+from wallet_gui_s22 import FUNDING_TAG
 
 
 ROOT = Path("/run/user/1000/cec-t25")
@@ -273,6 +274,31 @@ def previous_setup_record(main, name):
     return main / f"s25-setup-reattach-{previous:02}" if previous else main
 
 
+PAYER_PREPROOF_INPUTS = (
+    "peer-incoming-original.json", "peer-incoming-receipt.json", "peer-incoming-review.json",
+    "peer-receiving.json", "exchange/receiving-share.bin", "exchange/source-financial-ready.json",
+)
+
+
+def retained_payer_inputs(owner, main, previous):
+    need(all((main / name).is_file() for name in PAYER_PREPROOF_INPUTS)
+         and not any((main / name).exists() for name in ("peer-incoming-settlement.json", "exchange/funded.json",
+                     "exchange/source-audit-request.json", "exchange/stop")), "S25_EXACT_UNSETTLED_PAYER_ORIGINAL")
+    original = read_json(main / "peer-incoming-original.json")
+    receipt = read_json(main / "peer-incoming-receipt.json")
+    proof_log = previous / "peer-fund-source.log"
+    log = owner.owner_file(proof_log, 1 << 20)
+    need(re.fullmatch("[0-9a-f]{32}", original["original"])
+         and re.fullmatch("[0-9a-f]{64}", original["request_sha256"])
+         and original["recipient_package_sha256"] == owner.digest(main / "exchange/receiving-share.bin")
+         and receipt["status"] == "accepted"
+         and b"PREFLIGHT_BEFORE_DISPATCH event=END status=FAIL class=recovery_guarded" in log
+         and b"stage=MARK_DISPATCH" not in log and b"stage=WORKER_HANDOFF_DEADLINE" not in log,
+         "S25_RETAINED_ACCEPTED_PAYER_ORIGINAL_WITH_PREPROOF_REFUSAL")
+    return {**{name: owner.digest(main / name) for name in PAYER_PREPROOF_INPUTS},
+            "prior_preproof_log_sha256": owner.digest(proof_log)}
+
+
 def resume_setup(owner, args):
     backing = args.backing.resolve(strict=True)
     need(backing.parent == owner.SOURCE / ".local" and BACKING.fullmatch(backing.name)
@@ -291,11 +317,15 @@ def resume_setup(owner, args):
     stop = read_json(previous / "joined.json")
     need(stop["provider_exit"] == 0 and not stop["sockets_remaining"]
          and stop["native_stop_sha256"] == owner.digest(previous / "native-stop.log")
-         and read_json(previous / "monetary-counters-after.json") == owner.s07.expected_counters(0)
-         and not any((main / name).exists() for name in
-                     ("peer-incoming-original.json", "peer-receiving.json", "exchange/receiving-share.bin",
-                      "exchange/funded.json", "exchange/stop")),
-         "S25_ONLY_ZERO_EFFECT_JOINED_SETUP_REATTACHMENT")
+         and read_json(previous / "monetary-counters-after.json") == owner.s07.expected_counters(0),
+         "S25_ZERO_SIGNED_EFFECT_AND_JOINED_PAYER_REATTACHMENT")
+    payer = None
+    if args.retained_payer:
+        check_writer(main / "custody/p/account")
+        payer = retained_payer_inputs(owner, main, previous)
+    else:
+        need(not any((main / name).exists() for name in (*PAYER_PREPROOF_INPUTS, "exchange/funded.json", "exchange/stop")),
+             "S25_ONLY_UNADMITTED_SETUP_REATTACHMENT")
     check_writer(memory / "desktop/source/account")
     image = args.helper_build / "send_financial"
     store = Store(selected["artifact_export"], create=False)
@@ -327,6 +357,7 @@ def resume_setup(owner, args):
         "prior_signed_height": height, "prior_signed_hash": current.get("result", current)["block_id"]["hash"].lower(),
         "native_run_id": read_json(main / "native/manifest.json")["run_id"],
         "peer_executable": helper, "compiled_source": {"head": head, "tree": tree}, "compiled_role": role,
+        **({"retained_payer_inputs": payer} if payer is not None else {}),
     }
     need(owner.digest(image) == helper["sha256_hex"], "S25_EXACT_REATTACHMENT_FROZEN_HELPER")
     write_json(record / "selection.json", receipt)
@@ -344,6 +375,10 @@ def verify_reattach(owner, retained, expected, name):
          and read_json(previous / "monetary-counters-after.json") == owner.s07.expected_counters(0)
          and helper.is_file() and owner.digest(helper) == retained["peer_executable"]["sha256_hex"],
          "S25_REATTACHMENT_BINDS_ORIGINAL_STOPPED_WRITER_AND_PEERS")
+    if "retained_payer_inputs" in retained:
+        need(retained["retained_payer_inputs"] == retained_payer_inputs(owner, ROOT, previous),
+             "S25_SAME_PREPROOF_ORIGINAL_AND_RECEIVING_PACKAGE_AFTER_REATTACHMENT")
+        check_writer(ROOT / "custody/p/account")
     return helper
 
 
@@ -505,8 +540,54 @@ def publish_operational(owner, selected, peer, setup, pin, phase):
     })
 
 
+def sign_payer_horizon(owner, history, expected, installation, issuer, setup, retained):
+    staged = read_json(ROOT / "s22-initial-funding-mandate.json")
+    plan = staged["mandate"]
+    body = owner.owner_file(ROOT / "s22-initial-funding-mandate.body", 32768)
+    permit = read_json(ROOT / "admission/live-authorization.json")
+    p, q, _ = permit["pndr_binding"]["owners"]
+    selected_install = read_json(installation)
+    origin = selected_install["clock_seconds"]
+    share = owner.digest(ROOT / "exchange/receiving-share.bin")
+    need(staged["schema"] == "cec-wallet-gui-s22-staged-funding-v1"
+         and staged["body_sha256"] == owner.digest(ROOT / "s22-initial-funding-mandate.body")
+         and body.startswith(FUNDING_TAG) and json.loads(body[len(FUNDING_TAG):]) == plan
+         and plan["schema"] == "cec-wallet-gui-s22-initial-funding-v1"
+         and bytes(plan["selection"]).hex() == expected
+         and bytes(plan["installation"]).hex() == owner.digest(installation)
+         and bytes(plan["p_owner"]).hex() == p["owner_key_hex"]
+         and bytes(plan["p_original"]).hex() == owner.digest(ROOT / "p/original") == owner.digest(ROOT / "w/p/original")
+         and bytes(plan["q_destination"]).hex() == q["owner_key_hex"] == setup[32:64].hex()
+         and bytes(plan["q_root"]).hex() == setup[96:128].hex()
+         and bytes(plan["q_package"]).hex() == share
+         and [bytes(value).hex() for value in plan["context"]] == [permit[name] for name in
+             ("network_id_hex", "config_hash_hex", "proof_profile_id_hex", "genesis_hash_hex")]
+         and plan["origin"] == origin and plan["required_until"] == origin + INITIAL_SECONDS
+         and plan["payer_until"] == origin + SERVICE_SECONDS
+         and origin <= time.time() < plan["required_until"] < plan["payer_until"]
+         and (plan["principal"], plan["fee"]) == (50, 1)
+         and history.monetary_counts() == owner.s07.expected_counters(0), "S25_EXACT_SIGNED_PAYER_HORIZON")
+    if retained:
+        prior = read_json(ROOT / "peer-incoming-original.json")
+        evidence = staged["retained"]
+        need(staged["draft"] is None and staged["revision"] is None
+             and evidence["original"] == prior["original"] == bytes(plan["original"]).hex()
+             and evidence["request_sha256"] == prior["request_sha256"]
+             and evidence["accepted_receipt_sha256"] == owner.digest(ROOT / "peer-incoming-receipt.json")
+             and evidence["reserved_inputs"] == 1
+             and all(evidence[name] is False for name in (
+                 "proof_dispatched", "outbox_present", "receipt_present", "potential_external_exposure")),
+             "S25_SIGN_ONLY_THE_GUARDED_PREPROOF_PAYER_ORIGINAL")
+    else:
+        need("retained" not in staged and not (ROOT / "peer-incoming-original.json").exists(),
+             "S25_SIGN_ONLY_THE_FRESH_SELECTED_PAYER_DRAFT")
+    signature = ROOT / "s22-initial-funding-mandate.signature"
+    owner.stable_publish(signature, owner.sign(issuer, body))
+    owner.verify_signature(issuer, body, signature)
+
+
 def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
-                provider, peer_job, installation, issuer, setup, tick, record, peer_image):
+                provider, peer_job, installation, issuer, setup, tick, record, peer_image, continuation):
     exchange = ROOT / "exchange"
     stop = exchange / "stop"
 
@@ -530,7 +611,9 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
             if child.poll() is None:
                 owner.s13_setup.shut_down(child, peer_image)
 
-    join("protect-peers")
+    retained_payer = continuation is not None and "retained_payer_inputs" in continuation
+    if not retained_payer:
+        join("protect-peers")
     peer = read_json(ROOT / "peer-receiving.json")
     origin, initial_until = initial_installation(owner, selected, installation)
     owner.stable_publish(exchange / "source-financial-ready.json", owner.canonical({
@@ -541,11 +624,14 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
     share = exchange / "receiving-share.bin"
     if not wait_for(share):
         return
-    need(not (ROOT / "peer-incoming-original.json").exists()
+    need((ROOT / "peer-incoming-original.json").exists() == retained_payer
          and history.monetary_counts() == owner.s07.expected_counters(0), "S25_ONE_ORIGINAL_FUNDING")
-    record_headroom(owner, history, handover, "s25-funding-headroom.json", initial_until,
-                    FUNDING_SECONDS, 2 * FUNDING_SECONDS + CLOSURE_SECONDS)
-    join("fund-source")
+    join("stage-retained-funding" if retained_payer else "stage-original-funding")
+    check_writer(ROOT / "custody/p/account")
+    sign_payer_horizon(owner, history, expected, installation, issuer, setup, retained_payer)
+    record_headroom(owner, history, handover, "s25-retained-funding-headroom.json" if retained_payer else "s25-funding-headroom.json",
+                    initial_until, FUNDING_SECONDS, 2 * FUNDING_SECONDS + CLOSURE_SECONDS)
+    join("resume-fund-source" if retained_payer else "fund-source")
     check_writer(ROOT / "custody/p/account")
     funding_file = ROOT / "peer-incoming-settlement.json"
     funding = read_json(funding_file)
@@ -746,3 +832,4 @@ def add_commands(commands):
     reattach.add_argument("backing", type=Path)
     reattach.add_argument("name")
     reattach.add_argument("--helper-build", type=Path, required=True)
+    reattach.add_argument("--retained-payer", action="store_true")
