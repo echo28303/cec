@@ -1184,7 +1184,11 @@ impl RecoveredOwner {
             return Err(WalletError::RecoveryGuarded);
         }
         let b04 = genesis.ledger().descriptor().dpos_b04_local();
-        if b04 != authority.is_some() {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let s25_catch_up = !b04 && s25::is_restored_owner_root(self.directory());
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        let s25_catch_up = false;
+        if (b04 && authority.is_none()) || (!b04 && !s25_catch_up && authority.is_some()) {
             return Err(WalletError::RecoveryGuarded);
         }
         let (services, lease) = current_services(
@@ -1202,9 +1206,9 @@ impl RecoveredOwner {
         #[allow(unused_mut)]
         let mut native_scope = None;
         #[cfg(feature = "pndr-local-network-candidate")]
-        let opened = if let Some(authority) = authority {
+        let opened = if let Some(authority) = authority.as_ref().filter(|_| b04) {
             let chain = crate::pndr_owner_backend::ChainDispatch::capture_startup(
-                authority,
+                authority.clone(),
                 genesis.clone(),
             )?;
             let (opened, guard) = services.reopen_b06_for_start(
@@ -1238,9 +1242,17 @@ impl RecoveredOwner {
             wallet_id,
             Some(deadline),
         )?;
-        let (mut wallet, view) = opened;
+        #[allow(unused_mut)]
+        let (mut wallet, mut view) = opened;
         self.check_ready()?;
         check_store(&mut wallet.store, &self.selected)?;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if let Some(authority) = authority.filter(|_| s25_catch_up) {
+            let chain = crate::pndr_owner_backend::ChainDispatch::capture_installed_sync(
+                authority, genesis.clone(),
+            )?;
+            services.catch_up_gui_s25_start_history(&mut wallet, &mut view, &chain, deadline)?;
+        }
         drop(lease);
         Ok((
             crate::CurrentWallet {

@@ -1611,11 +1611,11 @@ impl NativeRecoveredWallet {
         use crate::native_session_operation_review::RecoveredOperationAcquisition as Acquisition;
         let b04 = genesis.ledger().descriptor().dpos_b04_local();
         let opened_at = Instant::now();
-        let native_authority = genesis
-            .ledger()
-            .descriptor()
-            .dpos_b04_local()
-            .then(|| self.authority.clone());
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let s25 = self.gui_s25_payment_original(session, &genesis)?.is_some();
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        let s25 = false;
+        let native_authority = (b04 || s25).then(|| self.authority.clone());
         let opened = selected
             .open_current_guarded(config, genesis.clone(), deadline, native_authority)
             .inspect_err(|error| {

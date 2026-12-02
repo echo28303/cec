@@ -708,7 +708,7 @@ impl ChainDispatch {
         chain.check()?;
         Ok(chain)
     }
-    fn capture_installed_sync(
+    pub(crate) fn capture_installed_sync(
         gate: Arc<crate::interactive_authority::InteractiveAuthority>,
         genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
     ) -> Result<Self> {
