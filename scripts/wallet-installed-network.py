@@ -415,11 +415,14 @@ class Network:
         self.wait(process, f"INSTALLED_{phase.upper().replace('-', '_')}")
 
     def initialize_lab(self, ctl, lab, factor):
+        if not self.resume:
+            # The native peer owns creation of the fresh custody directory.
+            # Its actual directory must exist before issuer isolation masks it.
+            self.owner_peer("identity", factor)
         self.run_issuer("issuer-init", label="issuer-identity")
         self.issuer = (self.state / "issuer-identity.log").read_text().strip()
         need(SHA.fullmatch(self.issuer), "INSTALLED_ISSUER_IDENTITY")
         if not self.resume:
-            self.owner_peer("identity", factor)
             base_plan = ctl.make_plan(lab, self.selected, wallet=Path(self.selected["wallet"]["path"]),
                                      binding_schema=BINDING, runtime_roles=ROLES)
             plan = read(base_plan)
