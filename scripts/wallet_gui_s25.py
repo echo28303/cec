@@ -44,6 +44,10 @@ RECOVERY_TOOLS = {
     "scopes": "35a7ad289a46d813b1ac43db55ec7486f9290166f42309f3eec48f25a119fc46",
 }
 CONTROLLER_ONLY = {"scripts/cec-lab", "scripts/wallet-gui-s18-live.py", "scripts/wallet_gui_s25.py"}
+SETUP_ONLY = {
+    "crates/cec-wallet/examples/send_financial/gui_s18_installed.rs",
+    "crates/cec-wallet/src/s03_financial_fixture.rs",
+}
 TEST_ONLY_MARKERS = {
     "crates/cec-wallet/src/dpos_genesis.rs":
         b"        fn gui_s25_genesis_funds_only_independent_payer_and_never_installed_q() {",
@@ -106,12 +110,14 @@ def bind_recovery(binding, selected):
     }
 
 
-def check_compiled_source(owner, source):
+def check_compiled_source(owner, source, *, role=None):
     head, tree = source["head"], source["tree"]
     need(owner.git("rev-parse", head + "^{tree}") == tree and owner.git("merge-base", head, "HEAD") == head,
          "S25_EXACT_COMPILED_SOURCE_ANCESTOR")
     changed = set(owner.git("diff", "--name-only", head, "HEAD").splitlines())
-    touched = changed - CONTROLLER_ONLY
+    setup_changes = changed & SETUP_ONLY
+    need(role != "setup" or not setup_changes, "S25_RECOMPILED_CHANGED_SETUP_ROLE")
+    touched = changed - CONTROLLER_ONLY - SETUP_ONLY
     need(touched <= TEST_ONLY_MARKERS.keys(), "S25_ONLY_REVIEWED_CONTROLLER_OR_TEST_SUCCESSORS")
     def outside_test(data, marker):
         prefix, test = data.split(marker, 1)
@@ -125,7 +131,7 @@ def check_compiled_source(owner, source):
         marker = TEST_ONLY_MARKERS[path]
         need(outside_test(old, marker) == outside_test(source_bytes, marker),
              "S25_ONLY_SELECTED_TEST_FUNCTION_CHANGED")
-    return {path: owner.git_file_digest(head, path) for path in touched}
+    return ({path: owner.git_file_digest(head, path) for path in touched}, setup_changes)
 
 
 def check_selection(owner, selected, build):
@@ -164,7 +170,9 @@ def check_selection(owner, selected, build):
     binding_path = Path(app["binding_path"])
     binding = read_json(binding_path)
     compiled_app = binding["source"]["cec"]
-    check_compiled_source(owner, {"head": compiled_app["commit"], "tree": compiled_app["tree"]})
+    _, setup_changes = check_compiled_source(owner, {"head": compiled_app["commit"], "tree": compiled_app["tree"]})
+    ordinary_inputs = {path.removeprefix("cec/") for path in binding["tracked_input_inventory"] if path.startswith("cec/")}
+    need(not (ordinary_inputs & setup_changes), "S25_SETUP_CHANGES_EXCLUDED_FROM_ORDINARY_BUILD")
     need(owner.digest(binding_path) == app["binding_sha256"]
          and owner.digest(app_path) == app["executable"]["sha256_hex"] == binding["artifact_sha256"]
          and app_path.stat().st_mode & 0o777 == 0o500
@@ -200,10 +208,11 @@ def seal(owner, args):
         directory = Path(slots[role])
         compiled_head, compiled_tree = (directory / "cec-source.txt").read_text().splitlines()
         compiled_source = {"head": compiled_head, "tree": compiled_tree}
-        verified_test_changes = check_compiled_source(owner, compiled_source)
+        verified_test_changes, setup_changes = check_compiled_source(owner, compiled_source, role=role)
         frozen[role] = owner.build_roles(store, directory / "compiler.jsonl", directory,
                                          {artifact: role}, fixture=role == "setup",
                                          compiled_test_inputs=verified_test_changes)[role]
+        need(not (setup_changes & frozen[role]["inputs"].keys()), "S25_SETUP_CHANGES_EXCLUDED_FROM_SELECTED_ROLE")
         frozen[role]["compiled_source"] = compiled_source
     def pin(role):
         sha = frozen[role]["binary_sha256"]
