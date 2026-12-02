@@ -1759,24 +1759,28 @@ original kit and its retained service scope.
 
 The compatible profile carries a 1,800-second original action term. The
 separate 2,400-second evaluation profile uses a fresh genesis and a closed
-marker in the signed S25 binding. The existing managed installation,
-funding, and provider contracts require the exact matching term and fresh
-evidence before the first payment. Existing signed original terms and
-the independent trust interval stay unchanged.
+marker in the signed S25 binding. Run18 used that marked 2,400-second
+installation. The existing managed installation, funding, and provider
+contracts require the exact matching term and fresh evidence before the
+first payment. The signed chain observation retains its independent
+500-second window.
 
 Recovered Start has its own opening deadline. The admitted actor uses the
 unchanged original kit term for ongoing work and local submission, bounded
 by both verified provider grants and the current clock. Each history or
 discovery operation remains limited within that term. The chain observation
-has its own signed validity and must be current at the financial cut.
+has its own signed validity and must be current at the financial cut. The
+Run18 recovered selection carried forward the original absolute action
+deadline. [S26 Linux plan and evidence](https://github.com/echo28303/cec-tauri/blob/codex/tauri-gui-s26/docs/WALLET-IMPLEMENTATION-PLAN.md)
 
 The independent S25 funding helper keeps its protected payer term at 3,600
-seconds. The installed recipient's original receiving policy has a 1,800-second
-term. The existing signed initial-funding mandate limits this exact payment's
+seconds. The signed initial-funding mandate limits this exact payment's
 service requirement to the authenticated recipient term through proof and
-protection. A stopped payer can authorize Continue for the same approved
-original only after its owning audit proves the exact Prepared reservation
-and confirms absence of proof dispatch, outbox, and possible exposure.
+protection. That recipient term is 1,800 seconds in the compatible
+unmarked profile and 2,400 seconds in the marked Run18 installation.
+A stopped payer can authorize Continue for the same approved original only
+after its owning audit proves the exact Prepared reservation and confirms
+absence of proof dispatch, outbox, and possible exposure.
 
 Before a funded capture, stop and join the installed owner. The completed
 Create route can open the original Catalog for explicit enrollment or check

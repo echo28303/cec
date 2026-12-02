@@ -13,16 +13,18 @@ Create, protected open and historical installed reads remain inert.
 Supply `public-retained/installation.json` at the exact native-selected run
 root and pass its SHA-256 from the trusted installer. Use schema
 `cec-isolated-linux-managed-installation-v2` for a new installation. It
-requires authenticated reduced receiver evidence before Start. An unmarked
-version 2 selection has a 3,600-second original action term. The fresh
-isolated S20 selection can explicitly select the 1,800-second term with
-`"initial_action_seconds": 1800`. When supplied, the field must be that
-integer in a managed version 2 selection. In both cases, `funded_until`
-must equal `clock_seconds` plus the selected action term. Existing version
-1 selections keep their historical scope. Select the independent admission
-public key, bootstrap authorization digest, signed H10 manifest digest and
-tip hash, pinned observer, funding origin `clock_seconds` and exact
-`funded_until`. The initial purpose-bound authorization uses
+requires authenticated reduced receiver evidence before Start. Ordinary
+S18 version 2 uses a 3,600-second original action term when the
+`initial_action_seconds` field is absent. The isolated S20 selection can
+explicitly set it to 1,800 seconds. S25 requires the field to match its
+signed profile. The compatible unmarked S25 profile requires 1,800 seconds.
+The marked recovery evaluation requires 2,400 seconds. [Financial recovery handoff](GUI-HANDOFF.md#financial-recovery-of-one-installed-account)
+
+`funded_until` must equal `clock_seconds` plus the selected action term.
+Existing version 1 selections keep their historical scope. Select the
+independent admission public key, bootstrap authorization digest, signed
+H10 manifest digest and tip hash, pinned observer, funding origin
+`clock_seconds` and exact `funded_until`. The initial purpose-bound authorization uses
 `cec-wallet-gui-s18-installed-local-network-authorization-v1` and binding
 `cec-wallet-gui-s18-installed-r1-binding-v1`. Its bootstrap q key is the
 issuer's public marker. The desktop verifies the selected signed genesis,
