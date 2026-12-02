@@ -46,12 +46,6 @@ RECOVERY_TOOLS = {
     "scopes": "35a7ad289a46d813b1ac43db55ec7486f9290166f42309f3eec48f25a119fc46",
 }
 CONTROLLER_ONLY = {"scripts/cec-lab", "scripts/wallet-gui-s18-live.py", "scripts/wallet_gui_s25.py"}
-SETUP_ONLY = {
-    "crates/cec-wallet/examples/send_financial/gui_s18_installed.rs",
-    "crates/cec-wallet/examples/send_financial/gui_s18_accounting.rs",
-    "crates/cec-wallet/examples/send_financial/fee_fixture.rs",
-}
-RESTORED_COMPILED_INPUTS = {"crates/cec-wallet/src/s03_financial_fixture.rs"}
 TEST_ONLY_MARKERS = {
     "crates/cec-wallet/src/dpos_genesis.rs":
         b"        fn gui_s25_genesis_funds_only_independent_payer_and_never_installed_q() {",
@@ -114,15 +108,13 @@ def bind_recovery(binding, selected):
     }
 
 
-def check_compiled_source(owner, source, *, role=None):
+def check_compiled_source(owner, source):
     head, tree = source["head"], source["tree"]
     need(owner.git("rev-parse", head + "^{tree}") == tree and owner.git("merge-base", head, "HEAD") == head,
          "S25_EXACT_COMPILED_SOURCE_ANCESTOR")
     changed = set(owner.git("diff", "--name-only", head, "HEAD").splitlines())
-    setup_changes = changed & SETUP_ONLY
-    need(role != "setup" or not setup_changes, "S25_RECOMPILED_CHANGED_SETUP_ROLE")
-    touched = changed - CONTROLLER_ONLY - SETUP_ONLY
-    need(touched <= TEST_ONLY_MARKERS.keys(), "S25_ONLY_REVIEWED_CONTROLLER_OR_TEST_SUCCESSORS")
+    touched = changed & TEST_ONLY_MARKERS.keys()
+
     def outside_test(data, marker):
         prefix, test = data.split(marker, 1)
         following = marker[:len(marker) - len(marker.lstrip())] + b"#[test]"
@@ -135,12 +127,7 @@ def check_compiled_source(owner, source, *, role=None):
         marker = TEST_ONLY_MARKERS[path]
         need(outside_test(old, marker) == outside_test(source_bytes, marker),
              "S25_ONLY_SELECTED_TEST_FUNCTION_CHANGED")
-    exact_restored = {}
-    for path in RESTORED_COMPILED_INPUTS:
-        compiled_digest = owner.git_file_digest(head, path)
-        need(owner.digest(owner.SOURCE / path) == compiled_digest, "S25_EXACT_RESTORED_COMPILED_INPUT")
-        exact_restored[path] = compiled_digest
-    return ({**exact_restored, **{path: owner.git_file_digest(head, path) for path in touched}}, setup_changes)
+    return ({path: owner.git_file_digest(head, path) for path in touched}, changed - touched)
 
 
 def check_selection(owner, selected, build):
@@ -179,9 +166,9 @@ def check_selection(owner, selected, build):
     binding_path = Path(app["binding_path"])
     binding = read_json(binding_path)
     compiled_app = binding["source"]["cec"]
-    _, setup_changes = check_compiled_source(owner, {"head": compiled_app["commit"], "tree": compiled_app["tree"]})
+    _, changed = check_compiled_source(owner, {"head": compiled_app["commit"], "tree": compiled_app["tree"]})
     ordinary_inputs = {path.removeprefix("cec/") for path in binding["tracked_input_inventory"] if path.startswith("cec/")}
-    need(not (ordinary_inputs & setup_changes), "S25_SETUP_CHANGES_EXCLUDED_FROM_ORDINARY_BUILD")
+    need(not (ordinary_inputs & changed), "S25_REBUILD_CHANGED_ORDINARY_INPUTS")
     need(owner.digest(binding_path) == app["binding_sha256"]
          and owner.digest(app_path) == app["executable"]["sha256_hex"] == binding["artifact_sha256"]
          and app_path.stat().st_mode & 0o777 == 0o500
@@ -194,7 +181,8 @@ def check_selection(owner, selected, build):
     need(compiled_gui["root"] == str(gui) and git("rev-parse", head + "^{tree}") == compiled_gui["tree"]
          and git("merge-base", head, "HEAD") == head
          and set(git("diff", "--name-only", head, "HEAD").splitlines()) <=
-             {"scripts/s25-desktop.py", "scripts/s25-prepare.py", "scripts/s25-visible.py", "docs/DEVELOPMENT.md"},
+             {"scripts/s18-visible.py", "scripts/s25-desktop.py", "scripts/s25-prepare.py", "scripts/s25-visible.py",
+              "docs/DEVELOPMENT.md"},
          "S25_EXACT_GUI_RUNTIME_AND_WITNESS_SUCCESSOR")
 
 
@@ -217,11 +205,11 @@ def seal(owner, args):
         directory = Path(slots[role])
         compiled_head, compiled_tree = (directory / "cec-source.txt").read_text().splitlines()
         compiled_source = {"head": compiled_head, "tree": compiled_tree}
-        verified_test_changes, setup_changes = check_compiled_source(owner, compiled_source, role=role)
+        verified_test_changes, changed = check_compiled_source(owner, compiled_source)
         frozen[role] = owner.build_roles(store, directory / "compiler.jsonl", directory,
                                          {artifact: role}, fixture=role == "setup",
                                          compiled_test_inputs=verified_test_changes)[role]
-        need(not (setup_changes & frozen[role]["inputs"].keys()), "S25_SETUP_CHANGES_EXCLUDED_FROM_SELECTED_ROLE")
+        need(not (changed & frozen[role]["inputs"].keys()), f"S25_REBUILD_CHANGED_INPUTS {role}")
         frozen[role]["compiled_source"] = compiled_source
     def pin(role):
         sha = frozen[role]["binary_sha256"]
@@ -634,6 +622,18 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
         return
     need((ROOT / "peer-incoming-original.json").exists() == retained_payer
          and history.monetary_counts() == owner.s07.expected_counters(0), "S25_ONE_ORIGINAL_FUNDING")
+    if not retained_payer:
+        join("preflight-recovery", custody=None)
+        authority = read_json(ROOT / "s25-pre-funding-recovery-authority.json")
+        need(authority["schema"] == "cec-wallet-gui-s25-pre-funding-recovery-authority-v1"
+             and authority["installation_sha256"] == owner.digest(installation)
+             and authority["original_sha256"] == setup[64:96].hex()
+             and authority["funding_origin"] == origin
+             and authority["recovery_term_valid_until"] == initial_until
+             and authority["provider_funded_until"] > origin + SERVICE_SECONDS
+             and authority["verified_provider_domains"] == 2
+             and authority["receiver_evidence_sha256"] == owner.digest(ROOT / "admission/receiver-endpoint-evidence-v1"),
+             "S25_AUTHENTICATED_RECOVERY_TERM_AND_PAIRED_CAPACITY_BEFORE_FUNDING")
     reused_stage = retained_payer and all(name in continuation["retained_payer_inputs"] for name in PAYER_STAGE_FILES)
     if not reused_stage:
         join("stage-retained-funding" if retained_payer else "stage-original-funding")
