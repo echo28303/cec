@@ -2836,21 +2836,42 @@ impl PndrOwnerServices {
     ) -> std::result::Result<UnixTransport, cec_abci::pndr_publication::Error> {
         let endpoint = self.config.endpoint_root.join("c.sock");
         #[cfg(feature = "pndr-local-network-candidate")]
-        if self
+        if let Some(root) = self
             .genesis
             .ledger()
             .descriptor()
             .local_pndr_authorization()
-            .is_some_and(|permit| {
-                cec_core::pndr_dpos_s06_binding::installed_payment_root(permit.manifest()).is_some()
+            .and_then(|permit| {
+                cec_core::pndr_dpos_s06_binding::installed_payment_root(permit.manifest())
             })
             && matches!(
                 self.config.endpoint_root.file_name().and_then(|part| part.to_str()),
                 Some("p" | "q")
             )
-            && !cec_core::pndr_wallet_gui_s25_binding::is_restored_owner_root(&self.config.owner_root)
         {
             use cec_abci::pndr_publication::Error;
+            use cec_core::pndr_wallet_gui_s25_binding as s25;
+
+            if root == Path::new(s25::RUN_ROOT)
+                && selected_recovery_layout(
+                    crate::pndr_owner_restore::RecoveryProfile::WalletGuiS25,
+                    &self.config.original,
+                    &self.config.endpoint_root,
+                    &self.config.writer_context,
+                    &self.config.owner_root,
+                )
+                .is_some()
+            {
+                // Restore uses the nested input owner. Both recovered owner paths
+                // require the reduced receiver evidence authenticated by new_inner.
+                let evidence = self.receiver_evidence.as_ref().ok_or(Error::Guarded)?;
+                return evidence.owner_transport(
+                    &endpoint,
+                    capacity,
+                    self.config.archive_codec,
+                    Some(&self.genesis),
+                );
+            }
             if self.protected.is_none()
                 || self.receiver_evidence.is_some()
                 || self.config.current_local_plan.is_none()
@@ -12806,7 +12827,12 @@ mod selected_service_custody_tests {
             (original.clone(), endpoint.to_path_buf(), endpoint.join("writer-context")),
             (Path::new(s25::OWNER_ROOT).join("original"), endpoint.to_path_buf(), writer),
         ] {
-            assert!(recovery_same_pair_restore_layout(&original, &endpoint, &writer, restored).is_none());
+            for owner in [restored, &inputs] {
+                assert!(
+                    recovery_same_pair_restore_layout(&original, &endpoint, &writer, owner)
+                        .is_none()
+                );
+            }
         }
     }
 
