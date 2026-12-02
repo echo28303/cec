@@ -841,9 +841,17 @@ fn checked_committed_replay(
     Ok(encoded)
 }
 
+pub(super) fn gui_s25_q_sender(work: &Path) -> bool {
+    work.as_os_str()
+        == Path::new(pndr_mailbox::pndr_s28_grant::WALLET_GUI_S25_ROOT)
+            .join("q/send")
+            .as_os_str()
+}
+
 pub(super) fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
     if capacity == w::Capacity::DposI5LocalV1 {
-        return work.as_os_str() == Path::new(l::PRIVATE_DPOS_I5).join("r/send").as_os_str()
+        return gui_s25_q_sender(work)
+            || work.as_os_str() == Path::new(l::PRIVATE_DPOS_I5).join("r/send").as_os_str()
             || l::current_local_root(work).is_some_and(|root| {
                 (l::is_wallet_s08_root(&root)
                     || l::is_dpos_s02_root(&root)
@@ -1191,6 +1199,11 @@ mod successor_tests {
             }
         }
     }
+    #[test]
+    fn authenticated_gui_s25_successor_requires_exact_q_pair_epoch_grants_and_head() {
+        check_original_pair_successor(pndr_mailbox::pndr_s28_grant::WALLET_GUI_S25_ROOT);
+    }
+
     fn check_original_pair_successor(selected_root: &str) {
         // Genuine publication authentication: all five original-pair records
         // are signed and verified before the path/epoch predicate is exercised.
@@ -1199,7 +1212,7 @@ mod successor_tests {
             w::Committed::verify(&pair, statement.clone(), raw.each_ref().map(Vec::as_slice))
                 .unwrap();
         let run = Path::new(selected_root);
-        let role = if l::is_bob_same_pair_recovery_root(run) {
+        let role = if l::is_bob_same_pair_recovery_root(run) || l::is_wallet_gui_s25_root(run) {
             "q"
         } else {
             "p"
@@ -1250,7 +1263,7 @@ mod successor_tests {
             .into_iter()
             .map(|name| run.parent().unwrap().join(name).join("p/send"))
             .filter(|path| path != &work)
-            .chain([PathBuf::from(format!("{}-other/p/send", run.display()))])
+            .chain([PathBuf::from(format!("{}-other/{role}/send", run.display()))])
         {
             assert!(!s26_successor_fence_matches(
                 &foreign, &proof, parent, writers

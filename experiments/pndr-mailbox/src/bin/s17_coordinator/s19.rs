@@ -621,7 +621,7 @@ impl StartupPendingNative {
         let pair_id = checked(pair.identity())?;
         let Some(statement) = self.statement.as_ref() else {
             return l::need(
-                current_nam_sender(work)
+                pre_statement_sender(work, &self.binding)
                     && (!b04_healthy_recipient_work(work)
                         || self
                             .pre_statement
@@ -899,6 +899,9 @@ fn current_nam_sender(work: &Path) -> bool {
         || l::current_local_root(work)
             .is_some_and(|root| l::is_dpos_b04_root(&root) && work == root.join("q/send"))
 }
+fn pre_statement_sender(work: &Path, binding: &w::NativeBinding) -> bool {
+    current_nam_sender(work) || (binding.command_kind == 2 && publication::gui_s25_q_sender(work))
+}
 // Exact protected DPoS original-owner service staging only. Original enrollments, complete
 // signed ancestry and retained successor credentials still authorize the join.
 fn b06_same_pair_work(work: &Path) -> bool {
@@ -929,6 +932,7 @@ fn w03_imported_sender(work: &Path) -> bool {
 fn s12_same_pair_work(work: &Path) -> bool {
     w03_imported_sender(work)
         || b06_same_pair_work(work)
+        || publication::gui_s25_q_sender(work)
         || l::current_local_root(work).is_some_and(|root| {
             l::is_bob_same_pair_recovery_root(&root)
                 && work.as_os_str() == root.join("q/send").as_os_str()
@@ -1335,7 +1339,7 @@ fn pre_statement_stage(dir: &Path) -> Result<PreStatementStage> {
 }
 
 fn check_pre_statement_scope(work: &Path, serial: u64) -> Result<()> {
-    l::need(current_nam_sender(work) && serial > 1)
+    l::need((current_nam_sender(work) || publication::gui_s25_q_sender(work)) && serial > 1)
 }
 
 fn check_staging_writer(
@@ -2137,7 +2141,7 @@ fn load_startup_pending_at(
             predecessor = Some((transaction.statement.clone(), transaction.encode()?));
             continue;
         }
-        if (original_s30_binding || current_nam_sender(&driver.sender.work))
+        if (original_s30_binding || pre_statement_sender(&driver.sender.work, &binding))
             && !dir
                 .join("statement")
                 .try_exists()
@@ -2855,6 +2859,89 @@ mod startup_pending_tests {
         );
         Ok(())
     }
+    #[test]
+    #[ignore = "stopped S25 original FENCE and ParentBound capture in a read-only mount namespace"]
+    fn gui_s25_stopped_fence_reopens_exact_pending_history() -> Result<()> {
+        let run = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_GUI_S25_ROOT);
+        let q = run.join("q");
+        let work = q.join("send");
+        let inputs = q.join("restore-inputs");
+        let original = inputs.join("original");
+        let backend = inputs.join("software-backend");
+        // The normal existing-kit loader can fill an absent context leaf during
+        // other workflows. This audit requires every such leaf already present.
+        l::need(q.join("original").is_file() && work.is_dir() && q.join("recv").is_dir())?;
+        let pin = l::read(&q.join("archive-worker-pin"), 2048)?;
+        let mut pin = l::Cursor::new(&pin);
+        let worker = Path::new(std::str::from_utf8(pin.blob(1000)?).map_err(|_| Error::Invalid)?);
+        let worker_hash = pin.array()?;
+        pin.end()?;
+        let kit = l::read(&q.join("original-recovery-kit"), 16384)?;
+        let mut driver =
+            load_original_bytes(&kit, &q, backend, run.join("clock"), worker, worker_hash, true)?;
+        l::need(
+            driver.sender.pair.capacity == w::Capacity::DposI5LocalV1
+                && l::read(&original, 160)?.as_slice() == driver.sender.pair.original
+                && l::read(&inputs.join("service-recovery"), 16384)?.as_slice() == kit.as_slice(),
+        )?;
+        driver.sender.original = original;
+
+        let capacity = driver.sender.pair.capacity;
+        let fence = l::read(&work.join("fence/committed"), capacity.max_body())?;
+        let destination = run.join("desktop/destination/recovered/same-pair-fence");
+        l::need(l::read(&destination, capacity.max_body())?.as_slice() == fence.as_slice())?;
+        let current = v::Transaction::parse(&fence, &driver.sender.pair)?;
+        let proof = certificate(&driver.sender.pair, &current)?;
+        let writers = saved_fence_writers(&driver.sender, &proof)?;
+        for (service, writer) in driver.sender.services.iter_mut().zip(writers) {
+            service.writer = Some(writer);
+        }
+
+        let pending = load_startup_pending(&driver)?.ok_or(Error::Denied)?;
+        l::need(pending.permits_s12_pending_discovery(32, &[], &work, capacity))?;
+        l::need(!pending.permits_s12_pending_discovery(33, &[], &work, capacity))?;
+        l::need(!pending.permits_s12_pending_discovery(32, &[0], &work, capacity))?;
+        for wrong in ["p/send", "r/send", "q/./send", "q/send/other"] {
+            l::need(!pending.permits_s12_pending_discovery(32, &[], &run.join(wrong), capacity))?;
+        }
+        pending.check_uncommitted_parent(&work, &driver.sender.pair, &current)?;
+        let dir = work.join(format!("native-{}", pending.serial));
+        let prior = work.join(format!("native-{}", pending.serial - 1));
+        l::need(
+            l::read(&dir.join("parent-committed"), capacity.max_body())?.as_slice()
+                == fence.as_slice(),
+        )?;
+        let previous = v::Transaction::parse(
+            &l::read(&prior.join("committed"), capacity.max_body())?,
+            &driver.sender.pair,
+        )?;
+        let previous = certificate(&driver.sender.pair, &previous)?;
+        l::need(
+            previous.statement().kind == w::PUBLISH
+                && previous.statement().native.head == proof.statement().native.head,
+        )?;
+        for domain in 0..2 {
+            let service = &driver.sender.services[domain];
+            let captured = l::read(&dir.join(format!("writer-{domain}")), j::CAP_LEN12)?;
+            l::need(captured.as_slice() == service.writer.as_ref().ok_or(Error::Denied)?.bytes())?;
+        }
+        let mut request = Zeroizing::new(pending.binding.encode().to_vec());
+        l::blob(&mut request, &pending.descriptor)?;
+        request.extend(pending.binding.archive_length.to_be_bytes());
+        request.extend_from_slice(&l::read(
+            &dir.join("archive"),
+            current_local::raw_limit(capacity),
+        )?);
+        pending.check_request(&request)?;
+        *request.last_mut().ok_or(Error::Denied)? ^= 1;
+        l::need(pending.check_request(&request).is_err())?;
+        println!(
+            "S25_STOPPED_FENCE_AUDIT serial={} signed_fence=true exact_parent=true signed_writers=true exact_request=true changed_request_refused=true",
+            pending.serial,
+        );
+        Ok(())
+    }
+
     #[test]
     fn s08_fence_stage_layout_requires_the_complete_operation_record() -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
@@ -6805,7 +6892,7 @@ fn discover_current_startup_at(
         .is_some_and(|pending| pending.statement.is_none())
     {
         let pending = pending.ok_or(Error::Denied)?;
-        l::need(current_nam_sender(&driver.sender.work))?;
+        l::need(pre_statement_sender(&driver.sender.work, &pending.binding))?;
         let mut stage = 0;
         // Pre-statement DATA cannot explain a control or complete a publication.
         // Authenticate only the already completed prefix before quarantining it.
