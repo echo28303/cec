@@ -48,6 +48,7 @@ SETUP_ONLY = {
     "crates/cec-wallet/examples/send_financial/gui_s18_installed.rs",
     "crates/cec-wallet/examples/send_financial/fee_fixture.rs",
 }
+RESTORED_COMPILED_INPUTS = {"crates/cec-wallet/src/s03_financial_fixture.rs"}
 TEST_ONLY_MARKERS = {
     "crates/cec-wallet/src/dpos_genesis.rs":
         b"        fn gui_s25_genesis_funds_only_independent_payer_and_never_installed_q() {",
@@ -131,7 +132,12 @@ def check_compiled_source(owner, source, *, role=None):
         marker = TEST_ONLY_MARKERS[path]
         need(outside_test(old, marker) == outside_test(source_bytes, marker),
              "S25_ONLY_SELECTED_TEST_FUNCTION_CHANGED")
-    return ({path: owner.git_file_digest(head, path) for path in touched}, setup_changes)
+    exact_restored = {}
+    for path in RESTORED_COMPILED_INPUTS:
+        compiled_digest = owner.git_file_digest(head, path)
+        need(owner.digest(owner.SOURCE / path) == compiled_digest, "S25_EXACT_RESTORED_COMPILED_INPUT")
+        exact_restored[path] = compiled_digest
+    return ({**exact_restored, **{path: owner.git_file_digest(head, path) for path in touched}}, setup_changes)
 
 
 def check_selection(owner, selected, build):
