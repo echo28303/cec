@@ -117,6 +117,8 @@ def checked_selection(raw, instance):
     store = Store(Path(selected["artifact_export"]), create=False)
     build_id, build = store.select(selected["artifact_build"])
     need(build_id == selected["artifact_build"] and LAB_ROLES <= build["roles"].keys(), "INSTALLED_LAB_ARTIFACTS")
+    need(build["provenance"].get("source") == {**selected["source"], "dirty_tree": []},
+         "INSTALLED_FROZEN_LAB_SOURCE")
     for pin in (*selected["workers"].values(), selected["history_helper"], selected["executable"],
                 selected["wallet"], selected["initial_receiver_worker"]):
         verified_executable(store, pin)
