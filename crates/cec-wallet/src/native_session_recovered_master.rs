@@ -171,15 +171,49 @@ struct PreparedB04Start {
     #[cfg(feature = "pndr-local-network-candidate")]
     audit: Option<crate::pndr_owner_backend::AuditedB04StartCheckpoint>,
 }
-/// The full S18 checkpoint has already authenticated these immutable bytes.
-/// Its sole writer remains held until fresh Start consumption; no token leaves
-/// this process and no B04 native-admission scope is borrowed.
+/// The reviewed checkpoint authenticates the held wallet and its configuration.
+/// Its sole writer remains held until fresh Start consumption.
 #[cfg(feature = "pndr-local-network-candidate")]
-struct PreparedS18Start {
+struct PreparedExactStart {
     current: crate::CurrentWallet,
     selection: Id,
+    profile: HeldStartProfile,
     preview_at: Instant,
     deadline: Instant,
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeldStartProfile {
+    SwapsS18,
+    GuiS25,
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+impl HeldStartProfile {
+    fn selected(swaps_s18: bool, gui_s25: bool, observation_only: bool) -> Option<Self> {
+        match (swaps_s18, gui_s25, observation_only) {
+            (true, false, false) => Some(Self::SwapsS18),
+            (false, true, false) => Some(Self::GuiS25),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+#[test]
+fn held_start_profile_requires_one_exact_financial_route() {
+    assert!(matches!(
+        HeldStartProfile::selected(false, true, false),
+        Some(HeldStartProfile::GuiS25)
+    ));
+    assert!(matches!(
+        HeldStartProfile::selected(true, false, false),
+        Some(HeldStartProfile::SwapsS18)
+    ));
+    assert!(HeldStartProfile::selected(true, true, false).is_none());
+    assert!(HeldStartProfile::selected(false, false, false).is_none());
+    assert!(HeldStartProfile::selected(false, true, true).is_none());
 }
 
 fn recovered_start_held_binding(base: Id, held_selection: Option<Id>) -> Id {
@@ -338,27 +372,40 @@ fn s18_held_start_binds_complete_launch_config_without_serialized_authority() {
 }
 
 #[cfg(feature = "pndr-local-network-candidate")]
-fn s18_held_start_selection(
+fn exact_held_start_selection(
     owner: &RecoveredOwner,
     config: &OwnerRuntimeConfig,
     genesis: &cec_abci::genesis::ApplicationGenesis,
     current: &mut crate::CurrentWallet,
+    profile: HeldStartProfile,
 ) -> Result<Id> {
     use crate::pndr_owner_runtime::ProtectedRuntimeCustody;
     let descriptor = genesis.ledger().descriptor();
-    let route =
-        cec_core::pndr_swaps_s18_binding::for_restored(owner.report().destination.as_path())
-            .ok_or(WalletError::RecoveryGuarded)?;
-    if !crate::pndr_owner_backend::s18_start_descriptor_admitted(descriptor)
-        || cec_core::pndr_swaps_s18_binding::route_for_binding(
-            &descriptor
-                .local_pndr_authorization()
-                .ok_or(WalletError::Network)?
-                .manifest()["pndr_binding"],
-        )
-        .map_err(|_| WalletError::Network)?
-            != route
-        || current.genesis.engine_sha256() != genesis.engine_sha256()
+    let permit = descriptor.local_pndr_authorization().ok_or(WalletError::Network)?;
+    let destination = owner.report().destination.as_path();
+    let domain: &[u8] = match profile {
+        HeldStartProfile::SwapsS18 => {
+            let route = cec_core::pndr_swaps_s18_binding::for_restored(destination)
+                .ok_or(WalletError::RecoveryGuarded)?;
+            if !crate::pndr_owner_backend::s18_start_descriptor_admitted(descriptor)
+                || cec_core::pndr_swaps_s18_binding::route_for_binding(&permit.manifest()["pndr_binding"])
+                    .map_err(|_| WalletError::Network)? != route
+            {
+                return Err(WalletError::Network);
+            }
+            b"CEC-S18-HELD-RECOVERED-START-v1\0"
+        }
+        HeldStartProfile::GuiS25 => {
+            use cec_core::pndr_wallet_gui_s25_binding as s25;
+            if !s25::is_restored_owner_root(destination)
+                || s25::verify_manifest(permit.manifest()).is_err()
+            {
+                return Err(WalletError::Network);
+            }
+            b"CEC-GUI-S25-HELD-RECOVERED-START-v1\0"
+        }
+    };
+    if current.genesis.engine_sha256() != genesis.engine_sha256()
         || current.genesis.ledger().descriptor().bytes() != descriptor.bytes()
         || current.view.network_descriptor().bytes() != descriptor.bytes()
     {
@@ -372,7 +419,7 @@ fn s18_held_start_selection(
     current.wallet.store.check_native_writable()?;
     let head = current.wallet.store.joint_head()?;
     let mut hash = Sha256::new();
-    hash.update(b"CEC-S18-HELD-RECOVERED-START-v1\0");
+    hash.update(domain);
     hash.update(owner.binding());
     hash.update(current.view.selection_hash());
     hash.update(
@@ -418,7 +465,7 @@ pub(crate) struct RecoveredStart {
     catalog: Option<CatalogStartGuard>,
     prepared: Option<PreparedB04Start>,
     #[cfg(feature = "pndr-local-network-candidate")]
-    prepared_s18: Option<PreparedS18Start>,
+    prepared_exact: Option<PreparedExactStart>,
 }
 impl RecoveredStart {
     pub(crate) fn verified_height(&self) -> u64 {
@@ -1221,7 +1268,7 @@ impl NativeRecoveredWallet {
                 catalog: None,
                 prepared: None,
                 #[cfg(feature = "pndr-local-network-candidate")]
-                prepared_s18: None,
+                prepared_exact: None,
             })
             .map_err(refused)?;
         self.shared_ready = Some(ready);
@@ -1719,7 +1766,7 @@ impl NativeRecoveredWallet {
         ]);
         let binding: Id = h.finalize().into();
         #[cfg(feature = "pndr-local-network-candidate")]
-        let mut prepared_s18 = None;
+        let mut prepared_exact = None;
         let prepared = if b04 {
             Some(PreparedB04Start {
                 current,
@@ -1730,14 +1777,20 @@ impl NativeRecoveredWallet {
             })
         } else {
             #[cfg(feature = "pndr-local-network-candidate")]
-            if genesis.ledger().descriptor().swaps_s18_local() && !observation_only {
+            if let Some(profile) = HeldStartProfile::selected(
+                genesis.ledger().descriptor().swaps_s18_local(),
+                s25 && !pause_first,
+                observation_only,
+            ) {
                 if native_use.is_some() {
                     return Err(WalletError::RecoveryGuarded);
                 }
-                let selection = s18_held_start_selection(selected, config, &genesis, &mut current)?;
-                prepared_s18 = Some(PreparedS18Start {
+                let selection =
+                    exact_held_start_selection(selected, config, &genesis, &mut current, profile)?;
+                prepared_exact = Some(PreparedExactStart {
                     current,
                     selection,
+                    profile,
                     preview_at: Instant::now(),
                     deadline,
                 });
@@ -1745,7 +1798,7 @@ impl NativeRecoveredWallet {
             None
         };
         #[cfg(feature = "pndr-local-network-candidate")]
-        let held_selection = prepared_s18.as_ref().map(|prepared| prepared.selection);
+        let held_selection = prepared_exact.as_ref().map(|prepared| prepared.selection);
         #[cfg(not(feature = "pndr-local-network-candidate"))]
         let held_selection = None;
         // Bind the opaque held selection, including its entire launch config,
@@ -1779,7 +1832,7 @@ impl NativeRecoveredWallet {
                 catalog,
                 prepared,
                 #[cfg(feature = "pndr-local-network-candidate")]
-                prepared_s18,
+                prepared_exact,
             })
             .map_err(refused)
     }
@@ -1908,28 +1961,39 @@ impl NativeRecoveredWallet {
         // config, custody, full checkpoint and provider revalidation calls.
         let mut _start_request_scope = None;
         #[cfg(feature = "pndr-local-network-candidate")]
-        let mut held_s18 = false;
+        let mut held_exact = false;
         #[cfg(feature = "pndr-local-network-candidate")]
-        let prepared_s18 = action.prepared_s18.take();
+        let prepared_exact = action.prepared_exact.take();
         #[cfg(not(feature = "pndr-local-network-candidate"))]
-        let prepared_s18: Option<()> = None;
-        let opened = if genesis.ledger().descriptor().swaps_s18_local() && !action.observation_only
-        {
+        let prepared_exact: Option<()> = None;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let s25 = self.gui_s25_payment_original(session, &genesis)?.is_some();
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        let s25 = false;
+        let swaps_s18 = genesis.ledger().descriptor().swaps_s18_local();
+        let held_s25 = s25 && !action.pause_first;
+        let opened = if (swaps_s18 || held_s25) && !action.observation_only {
             #[cfg(feature = "pndr-local-network-candidate")]
             {
                 (|| -> Result<_> {
                     if action.prepared.is_some() || Instant::now() >= deadline {
                         return Err(WalletError::RecoveryGuarded);
                     }
-                    let mut prepared = prepared_s18.ok_or(WalletError::RecoveryGuarded)?;
+                    let mut prepared = prepared_exact.ok_or(WalletError::RecoveryGuarded)?;
+                    let profile = HeldStartProfile::selected(
+                        swaps_s18, held_s25, action.observation_only,
+                    )
+                        .filter(|profile| *profile == prepared.profile)
+                        .ok_or(WalletError::RecoveryGuarded)?;
                     preview_at = Some(prepared.preview_at);
                     runtime_deadline =
                         s18_held_start_deadline(prepared.deadline, deadline, Instant::now())?;
                     _start_request_scope = Some(cec_abci::pndr_transport::request_deadline_scope(
                         runtime_deadline,
                     ));
-                    if s18_held_start_selection(selected, &config, &genesis, &mut prepared.current)?
-                        != prepared.selection
+                    if exact_held_start_selection(
+                        selected, &config, &genesis, &mut prepared.current, profile,
+                    )? != prepared.selection
                     {
                         return Err(WalletError::JournalRollback);
                     }
@@ -1938,12 +2002,13 @@ impl NativeRecoveredWallet {
                         .wallet
                         .store
                         .audit_recovered_start_current_records()?;
-                    if s18_held_start_selection(selected, &config, &genesis, &mut prepared.current)?
-                        != prepared.selection
+                    if exact_held_start_selection(
+                        selected, &config, &genesis, &mut prepared.current, profile,
+                    )? != prepared.selection
                     {
                         return Err(WalletError::JournalRollback);
                     }
-                    held_s18 = true;
+                    held_exact = true;
                     Ok((prepared.current, None))
                 })()
             }
@@ -1951,7 +2016,7 @@ impl NativeRecoveredWallet {
             {
                 Err(WalletError::Network)
             }
-        } else if prepared_s18.is_some() {
+        } else if prepared_exact.is_some() {
             Err(WalletError::RecoveryGuarded)
         } else {
             match (b04, action.prepared.take()) {
@@ -1992,6 +2057,12 @@ impl NativeRecoveredWallet {
                 recheck_at.elapsed().as_millis(),
                 opened.is_ok()
             );
+        } else if s25 {
+            eprintln!(
+                "PNDR_GUI_S25_START_TIMING stage=HELD_RECHECK elapsed_ms={} ok={}",
+                recheck_at.elapsed().as_millis(),
+                opened.is_ok()
+            );
         }
         let (mut current, native_use) = opened.inspect_err(|error| {
             eprintln!("PNDR_RECOVERED_START stage=OPEN_CURRENT class={error}");
@@ -2010,7 +2081,7 @@ impl NativeRecoveredWallet {
         }
         let checkpoint_at = Instant::now();
         #[cfg(feature = "pndr-local-network-candidate")]
-        let held_checkpoint = held_s18.then_some(action.checkpoint);
+        let held_checkpoint = held_exact.then_some(action.checkpoint);
         #[cfg(not(feature = "pndr-local-network-candidate"))]
         let held_checkpoint: Option<Id> = None;
         let checked = if let Some(checkpoint) = held_checkpoint {

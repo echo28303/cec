@@ -32,6 +32,12 @@ EVALUATION_PROFILE = "wallet-gui-s25-installed-recovery-2400s-v1"
 EVALUATION_SECONDS = 2400
 SERVICE_SECONDS = 3600
 TIMING = {"block_seconds": 12, "epoch_blocks": 5, "trust_seconds": 500, "terminal_height": 255}
+# Planning allowances for the selected evaluation, separate from native expiry.
+# Run17 reached Review at +762s, spent 370s in the independent cold process,
+# and demonstrated a 372s same-original restart after a guarded observation.
+EVALUATION_SOURCE_TO_REVIEW_SECONDS = 900
+EVALUATION_REVIEW_TO_JOIN_SECONDS = 900
+EVALUATION_COLD_TAIL_SECONDS = 480
 NATIVE_ARTIFACTS = {
     "node": "cec-node",
     "wallet": "cec-wallet",
@@ -660,8 +666,17 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
         join("stage-retained-funding" if retained_payer else "stage-original-funding")
     check_writer(ROOT / "custody/p/account")
     sign_payer_horizon(owner, history, selected, expected, installation, issuer, setup, retained_payer)
+    funding_action_plan = FUNDING_SECONDS
+    funding_chain_plan = 2 * FUNDING_SECONDS + CLOSURE_SECONDS
+    onward_action_plan = FUNDING_SECONDS
+    onward_chain_plan = FUNDING_SECONDS + CLOSURE_SECONDS
+    if initial_until - origin == EVALUATION_SECONDS:
+        onward_action_plan = EVALUATION_REVIEW_TO_JOIN_SECONDS + EVALUATION_COLD_TAIL_SECONDS
+        onward_chain_plan = onward_action_plan
+        funding_action_plan = EVALUATION_SOURCE_TO_REVIEW_SECONDS + onward_action_plan
+        funding_chain_plan = funding_action_plan
     record_headroom(owner, history, handover, "s25-retained-funding-headroom.json" if retained_payer else "s25-funding-headroom.json",
-                    initial_until, FUNDING_SECONDS, 2 * FUNDING_SECONDS + CLOSURE_SECONDS)
+                    initial_until, funding_action_plan, funding_chain_plan)
     join("resume-fund-source" if retained_payer else "fund-source")
     check_writer(ROOT / "custody/p/account")
     funding_file = ROOT / "peer-incoming-settlement.json"
@@ -745,7 +760,7 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
     recovery = read_json(ROOT / "trust/operational-resume.json")
     record_headroom(owner, history, handover, "s25-onward-headroom.json",
                     min(int(recovery["account"]["required_until"]), int(peer["valid_until"])),
-                    FUNDING_SECONDS, FUNDING_SECONDS + CLOSURE_SECONDS)
+                    onward_action_plan, onward_chain_plan)
     owner.publish(exchange / "onward-approval-enabled.json", {
         "schema": "cec-wallet-gui-s25-onward-approval-enabled-v1", "review_sha256": owner.digest(staged),
         "native_review_sha256": review["native_review_sha256"], "quote_id": review["quote_id"],
