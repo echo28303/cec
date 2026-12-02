@@ -2610,15 +2610,15 @@ fn compose_after_genesis(
         let local = protected.ok_or(Error::PrivateState)?;
         let epoch: [u8; 40] = writer_context.as_slice().try_into().map_err(|_| Error::PrivateState)?;
         let generation = u64::from_be_bytes(epoch[..8].try_into().map_err(|_| Error::PrivateState)?);
-        if writer_epoch.is_some()
-            || if s25::is_restored_owner_root(local.directory()) {
-                local.restored_inputs().is_none()
-                    || service.writer_context.path != local.directory().join("writer-context")
-                    || generation < 2
-            } else {
-                local.restored_inputs().is_some() || generation != 1
-            }
-        {
+        let wrong_writer_epoch = if s25::is_restored_owner_root(local.directory()) {
+            writer_epoch != Some(epoch)
+                || local.restored_inputs().is_none()
+                || service.writer_context.path != local.directory().join("writer-context")
+                || generation < 2
+        } else {
+            writer_epoch.is_some() || local.restored_inputs().is_some() || generation != 1
+        };
+        if wrong_writer_epoch {
             return Err(Error::PrivateState);
         }
         Some(epoch)
