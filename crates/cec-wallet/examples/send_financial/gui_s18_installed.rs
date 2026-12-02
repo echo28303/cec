@@ -697,12 +697,27 @@ fn fund_installed(
             !root().join("peer-incoming-original.json").exists(),
             "reconcile the retained payer original"
         );
-        assert_eq!(admission[..32], sha(&root().join("public-retained/installation.json")));
-        let admitted_owner = cec_core::pndr_wallet_gui_s25_binding::verify_manifest(authorization)
+        let installed = root().join("public-retained/installation.json");
+        assert_eq!(admission[..32], sha(&installed));
+        let installation: Value = serde_json::from_slice(&fs::read(installed).unwrap()).unwrap();
+        let binding =
+            cec_core::pndr_wallet_gui_s25_binding::verify_manifest(authorization).unwrap();
+        let signer = binding.owners[1].owner_key;
+        assert_eq!(installation["admission_public_key"], hex::encode(signer));
+        // The bootstrap permit binds the admission signer. The separate
+        // held admission binds the installed wallet's generated owner.
+        let admitted = root().join("admission");
+        let mut message = b"CEC-ISOLATED-MANAGED-ADMISSION\x01".to_vec();
+        message.extend(&admission[..96]);
+        message.extend(sha(&admitted.join("history-trust")));
+        message.extend(sha(&admitted.join("runtime.json")));
+        let signature =
+            ed25519_dalek::Signature::from_slice(&fs::read(admitted.join("signature")).unwrap())
+                .unwrap();
+        ed25519_dalek::VerifyingKey::from_bytes(&signer)
             .unwrap()
-            .owners[1]
-            .owner_key;
-        assert_eq!(admission[32..64], admitted_owner);
+            .verify_strict(&message, &signature)
+            .unwrap();
     }
     let package = fs::read(root().join("exchange/receiving-share.bin")).unwrap();
     let delivery = payment_input_context(&owner);
