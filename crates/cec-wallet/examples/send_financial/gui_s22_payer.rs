@@ -259,7 +259,7 @@ fn stopped_s25_original(
     assert_eq!(quote.fee, mandate.fee);
     assert!(quote.memo.is_empty() && quote.request_id.is_none() && quote.valid_until <= mandate.required_until);
     let receipt = route.recorded_response_with_client(&client).unwrap().unwrap();
-    assert_eq!(receipt.status, ResponseStatus::Accepted);
+    assert!(matches!(receipt.status, ResponseStatus::Accepted));
     assert!(serde_json::to_vec(&receipt).unwrap() == read("peer-incoming-receipt.json"));
     let disposition = owner.wallet.fixture_guarded_original_disposition(
         &owner.session, Fixture::GuiS25, Role::Payer, mandate.original,
@@ -775,7 +775,7 @@ pub(super) fn resume_s25_funding(env: &SetupEnvironment<'_>, workers: &Workers) 
     let Some(cec_wallet::pndr_api::Response::Operation { operation }) = &observed.contact_payment else {
         panic!("expected the same exact current owner original");
     };
-    assert_eq!(observed.status, ResponseStatus::Observed);
+    assert!(matches!(observed.status, ResponseStatus::Observed));
     assert_eq!(operation.command_id.as_deref(), Some(original.as_str()));
     assert_eq!(operation.original_request_sha256_hex.as_deref(), Some(route.request_sha256_hex()));
     assert!(operation.transaction_id_hex.is_none());
