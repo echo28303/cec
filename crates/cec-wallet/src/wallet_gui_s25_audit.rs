@@ -215,7 +215,7 @@ struct AuditSelection {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoppedOriginal {
-    request_sha256: String,
+    quote_id: String,
     signed_height: u64,
     signed_hash: String,
 }
@@ -467,7 +467,7 @@ fn stopped_original(
     let funding = id(field(source, "funding_candidate")?)?;
     require(
         hex::encode(operation.command) == selection.original
-            && operation.fee_original_hash()? == checked.request_sha256
+            && quote.quote_id == checked.quote_id
             && leg.payment.root_hex == recipient
             && leg.payment.asset_hex == hex::encode(cec_nam::note::NATIVE)
             && leg.payment.amount == 10
@@ -492,7 +492,7 @@ fn stopped_original(
     require(
         hex::encode(replay.native_tip()) == checked.signed_hash
             && successor.height == checked.signed_height + 1
-            && payments.first().is_some_and(|row| *row.payment().tx_id() == funding)
+            && payments.get(0).is_some_and(|row| *row.payment().tx_id() == funding)
             && payments.len() <= 2,
     )?;
     let inclusion = payments.get(1).map(|payment| {
@@ -504,7 +504,7 @@ fn stopped_original(
         Ok::<_, WalletError>(payment.height())
     }).transpose()?;
     Ok(json!({
-        "original": selection.original, "request_sha256": checked.request_sha256,
+        "original": selection.original, "request_sha256": operation.fee_original_hash()?,
         "candidate": outbox.as_ref().map(|row| hex::encode(row.tx)),
         "proof_dispatched": store.pndr_workflow_proof_dispatched(&command)?,
         "initial_protection_established": store.pndr_workflow_initial_protection(&command)?,
