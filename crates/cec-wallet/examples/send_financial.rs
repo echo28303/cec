@@ -1172,10 +1172,12 @@ fn runtime_config_for_role(
         .wallet
         .fixture_service_settings(&owner.session, fixture(), role, workers, required_until)
         .unwrap();
-    settings.writer_context = owner
-        .wallet
-        .fixture_retain_runtime_writer(&owner.session, fixture(), role)
-        .unwrap();
+    if fixture() != Fixture::InstalledWallet {
+        settings.writer_context = owner
+            .wallet
+            .fixture_retain_runtime_writer(&owner.session, fixture(), role)
+            .unwrap();
+    }
     runtime_config_with_settings(owner, env, workers, target, role, &settings)
 }
 
