@@ -1191,8 +1191,13 @@ def run_inside(selection, expected, retained=None, continuation=None):
             need(replay["height"] == height and replay["native_tip_hex"] == history.checkpoint_hash(height)
                  and replay["state_hash_hex"] == history.checkpoint_state(height), "S18_SIGNED_CONTINUATION")
             if setup_reattach:
-                need(replay["operation_count"] == 0 and replay["monetary_records_complete"],
-                     "S25_REATTACH_ZERO_EFFECT_SAME_SIGNED_HISTORY")
+                funded_source = "funded_source_inputs" in retained
+                need(replay["operation_count"] == int(funded_source) and replay["monetary_records_complete"],
+                     "S25_REATTACH_SAME_SIGNED_HISTORY_AND_EFFECTS")
+                if funded_source:
+                    settled = read_json(ROOT / "peer-incoming-settlement.json")
+                    need([(row["transaction"], row["height"]) for row in replay["monetary_records"]]
+                         == [(settled["candidate"], settled["height"])], "S25_REATTACH_SAME_SIGNED_PAYER_ORIGINAL")
             if settled_observation:
                 need(replay["operation_count"] == 2 and replay["monetary_records_complete"]
                      and replay["monetary_records"] == retained["settled_monetary_records"],
@@ -1213,8 +1218,11 @@ def run_inside(selection, expected, retained=None, continuation=None):
         while not handover.tick():
             time.sleep(0.5)
         before = history.monetary_counts()
-        need(before == s07.expected_counters(0) or (paid and before == s07.expected_counters(1)),
-             "S18_CONTINUATION_INITIAL_ADMISSIONS")
+        if setup_reattach and "funded_source_inputs" in retained:
+            need(before == s07.expected_counters(1), "S25_EXACT_RETAINED_PAYER_ADMISSION")
+        else:
+            need(before == s07.expected_counters(0) or (paid and before == s07.expected_counters(1)),
+                 "S18_CONTINUATION_INITIAL_ADMISSIONS")
         ctl.save(lab, record / "monetary-counters-before.json", before)
         if retained is None:
             need(not os.path.lexists(ROOT / "desktop/source"), "S18_INITIAL_INSTALLATION_EMPTY")
