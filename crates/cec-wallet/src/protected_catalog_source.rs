@@ -37,6 +37,7 @@ impl ProtectedSetup {
         self.resume_catalog_continuity_reviewed(mutation, base, current, continuity, || Ok(()))
     }
 
+    #[cfg(all(feature = "pndr-local-network-candidate", target_os = "linux"))]
     pub(crate) fn pending_catalog_mutation(&self) -> Result<Option<Id>> {
         self.vault.pending_payload_mutation().map_err(vault_error)
     }
