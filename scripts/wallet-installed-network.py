@@ -271,7 +271,7 @@ def start(args):
             need(generations and all((entry / "retired.json").is_file() for entry in generations),
                  "INSTALLED_PRIOR_GENERATIONS_MUST_BE_RETIRED")
         else:
-            for name in ("desktop", "public-retained", "admission", "history", "issuer", "exchange", "custody",
+            for name in ("desktop", "public-retained", "admission", "history", "issuer", "exchange",
                          "services", "provider-view/q", "p", "q", "r"):
                 (directory / name).mkdir(mode=0o700, parents=True, exist_ok=True)
             existing.publish(directory / "selection.json", raw, mode=0o400)
