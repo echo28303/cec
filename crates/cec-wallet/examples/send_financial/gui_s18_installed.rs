@@ -809,9 +809,11 @@ fn final_operational_peer_accounting(env: &SetupEnvironment<'_>, original: &str,
     assert!(owner.wallet.runtime_is_finished());
     let actor = owner.request.directory.join("actor.sock");
     assert!(!actor.exists());
-    let client = owner.wallet.runtime_client(
-        &owner.session, &actor, &owner.request.directory.join("runtime-client"),
-    ).unwrap();
+    let client = Arc::new(
+        owner.wallet.runtime_client(
+            &owner.session, &actor, &owner.request.directory.join("runtime-client"),
+        ).unwrap(),
+    );
     let route = owner.network.open_original_with_client(
         &owner.wallet, &owner.session, &owner.account, &client, original,
     ).unwrap();
