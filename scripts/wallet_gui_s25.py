@@ -632,7 +632,7 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
              and authority["recovery_term_valid_until"] == initial_until
              and authority["provider_funded_until"] > origin + SERVICE_SECONDS
              and authority["verified_provider_domains"] == 2
-             and authority["receiver_evidence_sha256"] == owner.digest(ROOT / "admission/receiver-endpoint-evidence-v1"),
+             and authority["receiver_evidence_sha256"] == owner.digest(ROOT / "admission/receiver-endpoint-evidence-initial-v1"),
              "S25_AUTHENTICATED_RECOVERY_TERM_AND_PAIRED_CAPACITY_BEFORE_FUNDING")
     reused_stage = retained_payer and all(name in continuation["retained_payer_inputs"] for name in PAYER_STAGE_FILES)
     if not reused_stage:
