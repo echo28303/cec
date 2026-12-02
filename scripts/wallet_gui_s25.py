@@ -755,24 +755,36 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
         "transaction_id": transaction, "height": height, "successor_height": height + 1,
         "audit_sha256": owner.digest(signed),
     })
-    join("intake", transaction, height, custody="peer-intake")
+    intake = peer_job("intake", transaction, height, custody="peer-intake", output=record)
+    try:
+        warm = exchange / "recovered-warm-joined.json"
+        if not wait_for(warm):
+            return
+        stopped = read_json(warm)
+        need(stopped["actor_socket_absent"] is True and stopped["writer_lock_released"] is True
+             and type(stopped["verified_height"]) is int and stopped["verified_height"] >= height,
+             "S25_JOINED_WARM_WRITER_AT_EXACT_SIGNED_ORIGINAL")
+        cold_pin = independent_pin(stopped["verified_height"] + 1)
+        if cold_pin is None:
+            return
+        # The peer opens separate custody. Its receipt can mature while the
+        # exact joined destination reopens, with both required before audit.
+        publish_operational(owner, selected, peer, setup, cold_pin, "cold")
+        while intake.poll() is None and not stop.exists():
+            pump()
+            time.sleep(0.25)
+        if stop.exists():
+            return
+        owner.wait_join(intake, "intake", pump)
+    finally:
+        if intake.poll() is None:
+            owner.s13_setup.shut_down(intake, peer_image)
     check_writer(ROOT / "custody/p/account")
     receipt = ROOT / "peer-onward-intake.json"
     owner.publish(exchange / "onward-peer-available.json", {
         "schema": "cec-wallet-gui-s25-onward-peer-available-v1", "transaction_id": transaction,
         "amount_atoms": "10", "audit_sha256": owner.digest(receipt),
     })
-    warm = exchange / "recovered-warm-joined.json"
-    if not wait_for(warm):
-        return
-    stopped = read_json(warm)
-    need(stopped["actor_socket_absent"] is True and stopped["writer_lock_released"] is True
-         and type(stopped["verified_height"]) is int and stopped["verified_height"] >= height,
-         "S25_JOINED_WARM_WRITER_AT_EXACT_SIGNED_ORIGINAL")
-    cold_pin = independent_pin(stopped["verified_height"] + 1)
-    if cold_pin is None:
-        return
-    publish_operational(owner, selected, peer, setup, cold_pin, "cold")
     cold_joined = exchange / "recovered-cold-joined.json"
     if not wait_for(cold_joined):
         return
