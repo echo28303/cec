@@ -188,6 +188,7 @@ pub(super) fn run_s25(
         ("gui-s25-protect-peers", []) => {
             protect_peer_until(env, workers, authorization, payer_until());
         }
+        ("gui-s25-preflight-recovery", []) => preflight_s25_recovery(env, authorization),
         ("gui-s25-stage-original-funding", []) => s22::stage_initial_funding(env, authorization),
         ("gui-s25-stage-retained-funding", []) => s22::stage_s25_retained_funding(env, authorization),
         ("gui-s25-fund-source", []) => s22::fund_installed(env, workers, authorization),
@@ -216,6 +217,315 @@ pub(super) fn run_s25(
         ("gui-s25-audit", [incoming, outgoing]) => accounting::audit(env, incoming, outgoing),
         _ => panic!("unsupported S25 peer phase or arguments"),
     }
+}
+
+fn preflight_s25_recovery(env: &SetupEnvironment<'_>, authorization: &Value) {
+    use cec_abci::{
+        pndr_publication::{Authority, Floor, Transport},
+        pndr_transport::{UnixTransport, request_deadline_scope},
+    };
+    use cec_core::{
+        pndr_publication::{Committed, PUBLISH, Pair, Statement},
+        pndr_s28_grant::{
+            ReceiverEndpointExpectations, verify_dpos_receiver_endpoint_evidence,
+            verify_local_archive_authority,
+        },
+        pndr_wallet_gui_s25_binding as s25,
+    };
+    use cec_wallet::pndr_owner_runtime::{
+        ArchiveCodecSettings, OpenMode, OwnerRuntimeConfig, PinnedFile, ReleaseSettings, SCHEMA,
+        s22_funding::INITIAL_ACTION_SECONDS,
+    };
+    use ed25519_dalek::{Signature, VerifyingKey};
+    use zeroize::Zeroizing;
+
+    const MAX_ADMISSION: usize = 262_144;
+    const MAX_RECEIVER_EVIDENCE: usize = 65_536;
+    let run = root();
+    let ledger = env.genesis.ledger();
+    let descriptor = ledger.descriptor();
+    assert!(
+        s25::is_fixture_root(run)
+            && descriptor.dpos_s06_local()
+            && descriptor.network_admission_allowed()
+    );
+    assert!(descriptor.local_pndr_authorization().unwrap().manifest() == authorization);
+    let binding = s25::verify_manifest(authorization).expect("verified S25 bootstrap permit");
+    let provider = &binding.owners[1].endpoint_root;
+    let installed = Path::new(s25::OWNER_ROOT);
+    let coordinator = Path::new(s25::COORDINATOR);
+    assert!(binding.owners[1].owner_root == installed && *provider == run.join("q"));
+    let read = |name: &str, limit| {
+        Zeroizing::new(
+            cec_swap_core::private_io::read_private(&run.join(name), limit)
+                .expect("bounded S25 preflight input"),
+        )
+    };
+    let digest = |bytes: &[u8]| -> Id { Sha256::digest(bytes).into() };
+    let setup = read("w/q/setup-admission", 160);
+    assert!(setup.len() == 160);
+    let [
+        installation_id,
+        owner,
+        original_id,
+        receive_root,
+        change_root,
+    ]: [Id; 5] = std::array::from_fn(|i| setup[i * 32..(i + 1) * 32].try_into().unwrap());
+    assert!(owner != [0; 32] && binding.owners.iter().all(|role| role.owner_key != owner));
+    assert!(receive_root != [0; 32] && change_root != [0; 32] && receive_root != change_root);
+    let original: [u8; 160] = read("w/q/original", 160).as_slice().try_into().unwrap();
+    let context = AccountContext::from_setup(env);
+    let chain = [
+        context.network,
+        context.configuration,
+        context.profile,
+        context.genesis,
+    ];
+    assert!(digest(&original) == original_id && original[..128] == chain.concat());
+
+    let installation = read("public-retained/installation.json", MAX_ADMISSION);
+    let installed_selection: Value = serde_json::from_slice(&installation).unwrap();
+    let bootstrap = read(
+        "public-retained/pndr-local-authorization.json",
+        MAX_ADMISSION,
+    );
+    assert!(cec_core::cj::parse(&bootstrap, MAX_ADMISSION).unwrap() == *authorization);
+    let issuer = binding.owners[1].owner_key;
+    let origin = u64::from_be_bytes(read("funding-origin", 8).as_slice().try_into().unwrap());
+    let valid_until = origin.checked_add(INITIAL_ACTION_SECONDS).unwrap();
+    assert!(
+        digest(&installation) == installation_id
+            && installed_selection["schema"] == "cec-isolated-linux-managed-installation-v2"
+            && installed_selection["bootstrap_permit_sha256"] == hex::encode(digest(&bootstrap))
+            && installed_selection["admission_public_key"] == hex::encode(issuer)
+            && installed_selection["clock_seconds"].as_u64() == Some(origin)
+            && installed_selection["funded_until"].as_u64() == Some(valid_until)
+            && installed_selection["initial_action_seconds"].as_u64()
+                == Some(INITIAL_ACTION_SECONDS)
+    );
+    let signer = VerifyingKey::from_bytes(&issuer).unwrap();
+    let history = read("admission/history-trust", MAX_ADMISSION);
+    let runtime = read("admission/runtime.json", MAX_ADMISSION);
+    let runtime_id = digest(&runtime);
+    let mut message = b"CEC-ISOLATED-MANAGED-ADMISSION\x01".to_vec();
+    message.extend(&setup[..96]);
+    message.extend(digest(&history));
+    message.extend(runtime_id);
+    signer
+        .verify_strict(
+            &message,
+            &Signature::from_slice(&read("admission/signature", 64)).unwrap(),
+        )
+        .expect("issuer signed the exact installed original admission");
+    let admission_id = digest(&message);
+
+    let retained: Value = serde_json::from_slice(&history).unwrap();
+    let live = read("admission/live-authorization.json", MAX_ADMISSION);
+    let mut expected_live = authorization.clone();
+    expected_live["pndr_binding"]["owners"][1]["owner_key_hex"] = json!(hex::encode(owner));
+    assert!(
+        cec_core::cj::parse(&live, MAX_ADMISSION).unwrap() == expected_live
+            && retained["schema"] == s25::HISTORY_SCHEMA
+            && retained["history"]["profile"] == s25::PROFILE
+            && retained["binding"] == expected_live["pndr_binding"]
+            && retained["history"]["local_authorization_b64"] == cec_api::encode(&live)
+    );
+    let runtime: OwnerRuntimeConfig = serde_json::from_slice(&runtime).unwrap();
+    let history_helper = &binding.workers["history_helper"];
+    let [network, config, profile, genesis] = chain.map(hex::encode);
+    assert!(
+        runtime.schema == SCHEMA
+            && runtime.owner_root == installed
+            && matches!(runtime.open_mode, OpenMode::Published)
+            && !runtime.receive_only
+            && runtime.restored_indexed_directory.is_none()
+            && runtime.s22_initial_funding.is_none()
+            && runtime.services.endpoint_root == *provider
+            && matches!(
+                runtime.services.archive_codec,
+                ArchiveCodecSettings::DposI5LocalV1
+            )
+            && runtime.services.clock == run.join("clock")
+            && runtime.services.required_until == valid_until
+            && runtime.services.original.path == installed.join("original")
+            && runtime.services.original.sha256_hex == hex::encode(original_id)
+            && runtime.own_contact_root_hex == hex::encode(receive_root)
+            && runtime.own_change_root_hex == hex::encode(change_root)
+            && runtime.expected.network_hex == network
+            && runtime.expected.config_hex == config
+            && runtime.expected.profile_hex == profile
+            && runtime.expected.genesis_hex == genesis
+            && runtime.history_helper.path == history_helper.path
+            && runtime.history_helper.sha256_hex == hex::encode(history_helper.sha256)
+            && installed_selection["history_helper"]["path"].as_str()
+                == history_helper.path.to_str()
+            && installed_selection["history_helper"]["sha256_hex"]
+                == hex::encode(history_helper.sha256)
+            && retained["history_helper_path"].as_str() == history_helper.path.to_str()
+            && retained["history_helper_sha256_hex"] == hex::encode(history_helper.sha256)
+    );
+    let ReleaseSettings::Local {
+        authorization: live_pin,
+        ..
+    } = &runtime.release
+    else {
+        panic!("expected the signed S25 local release purpose");
+    };
+    assert!(
+        live_pin.path == run.join("admission/live-authorization.json")
+            && live_pin.sha256_hex == hex::encode(digest(&live))
+    );
+
+    let enrollment = read("q/enrollment", 16_384);
+    let kit = read("q/original-recovery-kit", 16_384);
+    let configs = [read("q/sa/config", 16_384), read("q/sb/config", 16_384)];
+    let capacity = cec_core::pndr_publication::Capacity::DposI5LocalV1;
+    assert!(
+        binding.capacity == capacity.identity()
+            && runtime.services.enrollment.path == provider.join("enrollment")
+            && runtime.services.enrollment.sha256_hex == hex::encode(digest(&enrollment))
+    );
+    let full = verify_local_archive_authority(
+        &original,
+        &enrollment,
+        &kit,
+        configs.each_ref().map(|bytes| bytes.as_slice()),
+        binding.capacity,
+    )
+    .expect("both original provider grants and archive configs are authentic");
+    drop(configs);
+
+    let evidence = read(
+        "admission/receiver-endpoint-evidence-initial-v1",
+        MAX_RECEIVER_EVIDENCE,
+    );
+    let sidecar = read("admission/receiver-discovery-initial-v1.json", 8192);
+    let sidecar: Value = serde_json::from_slice(&sidecar).unwrap();
+    let worker: PinnedFile = serde_json::from_value(sidecar["worker"].clone()).unwrap();
+    let expected_worker = &binding.workers["current_discovery"];
+    let expected = ReceiverEndpointExpectations {
+        original,
+        original_kit_digest: digest(&kit),
+        enrollment_digest: digest(&enrollment),
+        evidence_digest: digest(&evidence),
+    };
+    let selected_worker = runtime.services.current_discovery_worker.as_ref().unwrap();
+    assert!(
+        sidecar["schema"] == "cec-gui-s18-receiver-discovery-initial-v1"
+            && sidecar["evidence_sha256"] == hex::encode(expected.evidence_digest)
+            && worker.path == expected_worker.path
+            && worker.sha256_hex == hex::encode(expected_worker.sha256)
+            && selected_worker.path == worker.path
+            && selected_worker.sha256_hex == worker.sha256_hex
+    );
+    checked_pin(&worker);
+    let mut message = b"CEC-GUI-S18-INITIAL-RECEIVER-DISCOVERY\x01".to_vec();
+    message.extend(&setup[..96]);
+    message.extend(admission_id);
+    message.extend(runtime_id);
+    message.extend(expected.evidence_digest);
+    message.extend(expected_worker.sha256);
+    message.extend(digest(worker.path.to_str().unwrap().as_bytes()));
+    let signature = hex::decode(sidecar["signature_hex"].as_str().unwrap()).unwrap();
+    signer
+        .verify_strict(&message, &Signature::from_slice(&signature).unwrap())
+        .expect("issuer signed the exact reduced receiver adjunct");
+    let reduced = verify_dpos_receiver_endpoint_evidence(&evidence, &expected)
+        .expect("the same original is independently admissible with reduced receiver rights");
+    assert!(
+        full.origin == origin
+            && reduced.origin == origin
+            && reduced.max_funded_until == full.max_funded_until
+            && reduced.prepaid == full.prepaid
+            && valid_until < full.max_funded_until
+    );
+
+    // The archive verifier authenticated this exact enrollment before using
+    // its bounded first pair. A live challenge uses only the reduced grants.
+    let pairs = enrollment.strip_prefix(b"PNDRS17EN\x01").unwrap();
+    let length = u32::from_be_bytes(pairs[..4].try_into().unwrap()) as usize;
+    assert!(length <= 4096);
+    let pair = Pair::parse_for_capacity(&pairs[4..4 + length], capacity).unwrap();
+    assert!(pair.original == original);
+    let _deadline = request_deadline_scope(Instant::now() + Duration::from_secs(60));
+    let transport = Arc::new(
+        UnixTransport::new_for_capacity_with_receiver_evidence(
+            coordinator,
+            capacity,
+            cec_abci::pndr_archive::ArchiveCodec::DposI5LocalV1,
+            Arc::from(evidence.as_slice()),
+            expected,
+        )
+        .expect("exact original reduced receiver transport"),
+    );
+    let publication = transport
+        .current_publication()
+        .expect("current paired publication");
+    let statement = Statement::parse_for_capacity(&publication.statement, capacity).unwrap();
+    let committed = Committed::verify(
+        &pair,
+        statement,
+        publication.records.each_ref().map(Vec::as_slice),
+    )
+    .expect("both independent signed publication records");
+    let statement = committed.statement();
+    assert!(statement.kind == PUBLISH && statement.generation == 1);
+    let mut floors = [Floor::genesis(&pair).unwrap(); 2];
+    for record in committed.records() {
+        let entry = record.fields();
+        let floor = &mut floors[usize::from(entry.domain)];
+        if entry.revision > floor.revision {
+            *floor = Floor {
+                revision: entry.revision,
+                cut: record.identity(),
+            };
+        }
+    }
+    assert!(floors.iter().all(|floor| floor.revision > 0));
+    let verifier = &binding.workers["verifier"];
+    let verifier = Arc::new(
+        cec_abci::pndr_archive::Verifier::pin(
+            &verifier.path,
+            verifier.sha256,
+            &run.join("trust"),
+            30,
+        )
+        .expect("selected archive verification role"),
+    );
+    let observer = Authority::connect(
+        pair,
+        statement.generation,
+        statement.session,
+        floors,
+        transport,
+        verifier,
+    )
+    .expect("read-only original paired observation");
+    assert!(
+        observer
+            .verified_current_head()
+            .expect("current challenge signed by both original provider domains")
+            == statement.native.head
+    );
+    let service_now = u64::from_be_bytes(read("clock", 8).as_slice().try_into().unwrap());
+    assert!((origin..valid_until).contains(&service_now) && (origin..valid_until).contains(&now()));
+    save(
+        "s25-pre-funding-recovery-authority.json",
+        &json!({
+            "schema": "cec-wallet-gui-s25-pre-funding-recovery-authority-v1",
+            "installation_sha256": hex::encode(installation_id),
+            "admission_sha256": hex::encode(admission_id),
+            "original_sha256": hex::encode(original_id),
+            "enrollment_sha256": hex::encode(expected.enrollment_digest),
+            "original_kit_sha256": hex::encode(expected.original_kit_digest),
+            "receiver_evidence_sha256": hex::encode(expected.evidence_digest),
+            "funding_origin": origin,
+            "provider_funded_until": full.max_funded_until,
+            "recovery_term_valid_until": valid_until,
+            "verified_provider_domains": 2,
+            "writer_generation": statement.generation,
+        }),
+    );
 }
 
 fn create_recovered_trust(env: &SetupEnvironment<'_>, height: u64, digest: &str) {
