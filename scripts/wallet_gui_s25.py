@@ -46,6 +46,7 @@ RECOVERY_TOOLS = {
 CONTROLLER_ONLY = {"scripts/cec-lab", "scripts/wallet-gui-s18-live.py", "scripts/wallet_gui_s25.py"}
 SETUP_ONLY = {
     "crates/cec-wallet/examples/send_financial/gui_s18_installed.rs",
+    "crates/cec-wallet/examples/send_financial/gui_s18_accounting.rs",
     "crates/cec-wallet/examples/send_financial/fee_fixture.rs",
 }
 RESTORED_COMPILED_INPUTS = {"crates/cec-wallet/src/s03_financial_fixture.rs"}

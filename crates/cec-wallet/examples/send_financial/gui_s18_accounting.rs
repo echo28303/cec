@@ -410,6 +410,10 @@ fn installed_receipts_at_cut(
     let session = &created.session;
     let network = &created.network;
     let account = &created.account;
+    let s25_owner_environment = (schema == S25_SELECTION).then(|| {
+        let protection = install.existing_protection(wallet, session).unwrap();
+        SetupEnvironment { history_blocks: env.history_blocks, ..protection.environment }
+    });
     let actor = request.directory.join("actor.sock");
     assert!(!actor.exists());
     let state = request.directory.join("runtime-client");
@@ -445,10 +449,10 @@ fn installed_receipts_at_cut(
     assert_eq!(snapshot.balances.coverage.spent_notes, 0);
     let cut = snapshot.owner_checkpoint.unwrap();
     assert!(last_payment_height < cut.height && cut.height < signed_height);
-    let source_note = if schema == S25_SELECTION {
+    let source_note = if let Some(owner_env) = &s25_owner_environment {
         let commitment = cec_api::id(funding["recipient_commitment"].as_str().unwrap()).unwrap();
         let note = wallet
-            .fixture_gui_s25_source_note(session, env, cec_api::id(candidate).unwrap(), commitment)
+            .fixture_gui_s25_source_note(session, owner_env, cec_api::id(candidate).unwrap(), commitment)
             .unwrap();
         assert_eq!(note.atoms, INCOMING);
         assert_eq!(note.height, cut.height);
@@ -593,7 +597,7 @@ fn installed_receipts_at_cut(
     });
     if let Some(note) = source_note {
         evidence["funding_output_nullifier"] = json!(hex::encode(note.nullifier));
-        save_s25_recovery_inputs(env, &install, wallet, session);
+        save_s25_recovery_inputs(s25_owner_environment.as_ref().unwrap(), &install, wallet, session);
     }
     drop(client);
     if renewed {
