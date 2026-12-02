@@ -67,6 +67,45 @@ financial approval, reservation or dispatch. See the adjacent wallet checkout
 for the ordinary trusted launcher and native Create, Protect, recovery save,
 Receive, Start and exact payment controls.
 
+### Independent initial funding
+
+Select `funding_authorized: true` only for the funded synthetic instance.
+After signed admission, protect the independent payer and verify the current
+package copied from the installed wallet's ordinary Receive page. Use the
+digest of the exact copied bytes in both native payer phases.
+
+```sh
+python3 -B scripts/wallet-installed-network.py peer \
+  --base "$BASE" --instance "$INSTANCE" --generation "$GENERATION" \
+  --phase installed-stage-fund "$SHARE_SHA256"
+# Wait for the successful stage and funding-mandate-signed.json.
+python3 -B scripts/wallet-installed-network.py peer \
+  --base "$BASE" --instance "$INSTANCE" --generation "$GENERATION" \
+  --phase installed-fund "$SHARE_SHA256"
+```
+
+The first phase stages one exact unapproved original through native custody.
+The independently appointed issuer signs the exact scope, package, original,
+principal, fee and initial workflow term. The payer's protected service kit
+and its longer receiving term stay intact. The second phase opens the staged
+original's exact native Review and waits for separate consent. Check the
+actual review, signed mandate, required workflow cutoff and quote before
+supplying the composite digest.
+
+```sh
+python3 -B scripts/wallet-installed-network.py approve-funding \
+  --base "$BASE" --instance "$INSTANCE" --generation "$GENERATION" \
+  --approval-sha256 "$APPROVAL_SHA256"
+```
+
+Retain the exact original and its reservation if a guard stops the approved
+work. Check that original through native custody and independently signed
+history before making another decision. The unfunded instance selects
+`funding_authorized: false`. Its exact enrollment replay and crossed-instance
+refusal use the separate `replay-enrollment` operation.
+
+### Stop and reopen
+
 ```sh
 python3 -B scripts/wallet-installed-network.py stop \
   --base "$BASE" --instance "$INSTANCE" --generation "$GENERATION"
@@ -75,10 +114,12 @@ python3 -B scripts/wallet-installed-network.py retire \
 ```
 
 Stop only after the ordinary wallet joins and any exact peer operation has
-reconciled. Retire validates the stopped-generation evidence before removing
-its owned ephemeral backing. To recover, use the original selected bytes and
-instance with `start --resume` and a fresh generation, and reproject the
-protected wallet's original through the explicit stopped-owner command.
+reconciled. Retire commits a durable removal intent from the exact stopped and
+runtime receipts before removing its owned ephemeral backing. An interrupted
+retirement can safely finalize against the same evidence. To recover, use the
+original selected bytes and instance with `start --resume` and a fresh
+generation. Wait for `peer-restaged.json`, then run the explicit stopped-owner
+`reproject-owner` command to reproject the protected wallet's original.
 Reopen and authenticate in the ordinary wallet. Confirm Health Start under
 the same still-valid authorization, acquire fresh current facts and query the
 exact retained original. An unavailable or expired authorization leaves

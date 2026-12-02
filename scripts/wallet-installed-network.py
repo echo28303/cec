@@ -25,7 +25,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from cec_artifacts import Store, fsync_dir, lease, need, write_json
+from cec_artifacts import Store, encoded, fsync_dir, lease, need, write_json
 
 sys.dont_write_bytecode = True
 s18 = __import__("wallet-gui-s18-live")
@@ -50,8 +50,14 @@ GENERATION = re.compile(r"[0-9a-f]{32}")
 AMOUNTS = {"funding_atoms": 50, "funding_fee_atoms": 1, "onward_atoms": 10,
            "onward_fee_atoms": 1, "onward_change_atoms": 39}
 HELD_BOUNDARY = "Tauri IPC response after native handling, before renderer callback"
+FUNDING_STAGE = "s22-initial-funding-mandate.json"
+FUNDING_BODY = "s22-initial-funding-mandate.body"
+FUNDING_SIGNATURE = "s22-initial-funding-mandate.signature"
+FUNDING_READY = "funding-mandate-signed.json"
+FUNDING_APPROVAL_TAG = b"CEC-WALLET-INSTALLED-PEER-APPROVAL\x01"
 PEER_PHASES = {
     "gui-s18-protect-peer": (),
+    "installed-stage-fund": (SHA,),
     "installed-fund": (SHA,),
     "gui-s18-read-peer-original": (ORIGINAL, SHA),
     "gui-s18-intake": (SHA, re.compile(r"[1-9][0-9]{0,3}")),
@@ -105,6 +111,7 @@ def checked_selection(raw, instance):
     need(selected["schema"] == SELECTION and selected["fixture"] == str(ROOT)
          and selected["instance_id_hex"] == instance and selected["funded_seconds"] == 3600
          and selected["initial_action_seconds"] == 1800 and selected["amounts"] == AMOUNTS
+         and type(selected["funding_authorized"]) is bool
          and type(selected["successor_seconds"]) is int
          and 0 < selected["successor_seconds"] < 3600 - 1800
          and set(selected["workers"]) == WORKERS, "INSTALLED_SELECTED_PROFILE")
@@ -394,20 +401,23 @@ class Network:
         self.factor_reads = {}
 
     def run_issuer(self, name, *args, label=None, scope="issuer", wait=True):
+        if wait and self.pin_process is not None:
+            self.wait(self.pin_process, "INSTALLED_INDEPENDENT_PIN_ISSUANCE", observe=False)
+            self.pin_process = None
         process = closed_child(["/usr/bin/python3", "-B", ISSUER, name, *args],
                                self.state, label or f"issuer-{name}", scope=scope)
         if wait:
-            self.wait(process, f"INSTALLED_{name.upper()}")
+            self.wait(process, f"INSTALLED_{name.upper()}", update_pin=False)
         return process
 
     def peer_job(self, phase, *args, label=None, scope="peer", stdin=subprocess.DEVNULL):
         return closed_child([self.peer, ROOT / "selection.json", "--phase", phase, *args],
                             self.state, label or f"peer-{phase}", scope=scope, stdin=stdin)
 
-    def wait(self, process, label, *, observe=True):
+    def wait(self, process, label, *, observe=True, update_pin=True):
         while process.poll() is None:
             if observe and self.consensus_active:
-                self.tick()
+                self.tick(pin=update_pin)
             time.sleep(0.2)
         need(process.returncode == 0, label)
 
@@ -520,6 +530,10 @@ class Network:
         })
         if self.resume:
             self.owner_peer("installed-stage-retained", factor)
+            write_json(self.state / "peer-restaged.json", {
+                "selection_sha256": self.expected, "generation": self.state.name,
+                "log_sha256": digest(self.state / "peer-installed-stage-retained.log"),
+            })
         self.prepared = True
 
     def write_clock(self):
@@ -637,7 +651,7 @@ class Network:
         args[args.index("--instance-id") + 1] = crossed
         process = self.run_issuer("admit", *args, label="issuer-refused-crossing", wait=False)
         while process.poll() is None:
-            self.tick()
+            self.tick(pin=False)
             time.sleep(0.05)
         need(process.returncode != 0 and "INDEPENDENT_ISSUER_OR_INSTANCE_MISMATCH" in (
             self.state / "issuer-refused-crossing.log").read_text(), "INSTALLED_CROSSED_ENROLLMENT_REFUSAL")
@@ -783,6 +797,34 @@ class Network:
         need(factor.endswith(b"\n") and 2 <= len(factor) <= 1025, "INSTALLED_OWNER_FACTOR")
         return bytearray(factor)
 
+    def sign_funding_mandate(self, request, result):
+        data = read(request)
+        share, = data["arguments"]
+        proof = self.state / "provider-horizon.log"
+        staged = ROOT / FUNDING_STAGE
+        body = ROOT / FUNDING_BODY
+        self.authority.tick()
+        need(self.history.monetary_counts() == s18.s07.expected_counters(0), "INSTALLED_PREMANDATE_ZERO_ADMISSIONS")
+        with lease(ROOT / "custody/p/account/keyring/writer.lock"):
+            need(not (ROOT / "custody/p/account/actor.sock").is_socket(),
+                 "INSTALLED_STAGED_PAYER_NOT_JOINED")
+            self.run_issuer("authorize-initial-funding", *self.issuer_trust,
+                            "--generation", self.state.name, "--share-sha256", share,
+                            "--request-sha256", digest(request), "--result-sha256", digest(result),
+                            "--stage-sha256", digest(staged), "--body-sha256", digest(body),
+                            "--provider-proof-sha256", digest(proof))
+        signature_sha = (self.state / "issuer-authorize-initial-funding.log").read_text().strip()
+        mandate = read(staged)["mandate"]
+        need(SHA.fullmatch(signature_sha) and signature_sha == digest(ROOT / FUNDING_SIGNATURE),
+             "INSTALLED_SIGNED_MANDATE_SIGNATURE")
+        write_json(self.state / FUNDING_READY, {
+            "schema": "cec-wallet-installed-signed-funding-v1",
+            "selection_sha256": self.expected, "generation": self.state.name,
+            "installation_sha256": self.descriptor_sha, "recipient_package_sha256": share,
+            "mandate_sha256": digest(body), "mandate_signature_sha256": signature_sha,
+            "original": bytes(mandate["original"]).hex(), "workflow_valid_until": mandate["required_until"],
+        })
+
     def dispatch_peer(self, *, allow_new=True):
         if self.peer_process is not None:
             request, process = self.peer_process
@@ -793,19 +835,19 @@ class Network:
                     process.stdin = None
                 if request.stem == "installed-fund" and permit.is_file() and process.stdin is not None:
                     approval = read(permit)
-                    review = ROOT / "peer-incoming-review.json"
-                    mandate = read(ROOT / "installed-peer-approval-request.json")
-                    need(approval["selection_sha256"] == self.expected and approval["generation"] == self.state.name
-                         and approval["review_sha256"] == mandate["native_review_sha256"] == digest(review)
-                         and (mandate["principal"], mandate["fee"]) == (50, 1)
-                         and int(time.time()) < mandate["expires"], "INSTALLED_EXACT_PEER_REVIEW_APPROVAL")
-                    send_input(process, (approval["review_sha256"] + "\n").encode())
+                    mandate = funding_approval(ROOT, self.state, self.expected)
+                    need(approval == {"selection_sha256": self.expected, "generation": self.state.name,
+                                      **mandate}, "INSTALLED_EXACT_PEER_REVIEW_APPROVAL")
+                    send_input(process, (approval["approval_sha256"] + "\n").encode())
                 return
-            write_json(self.state / f"{request.stem}-result.json", {
+            result = self.state / f"{request.stem}-result.json"
+            write_json(result, {
                 "selection_sha256": self.expected, "request_sha256": digest(request),
                 "status": "PASS" if process.returncode == 0 else "FAIL", "exit": process.returncode,
             })
             self.peer_process = None
+            if allow_new and request.stem == "installed-stage-fund" and process.returncode == 0:
+                self.sign_funding_mandate(request, result)
         if not allow_new:
             return
         for request in self.requests.glob("*.json"):
@@ -819,10 +861,13 @@ class Network:
             arguments = value.get("arguments", [])
             need(value["generation"] == self.state.name, "INSTALLED_PEER_GENERATION")
             if phase == "installed-reproject-owner":
-                need(self.resume, "INSTALLED_REPROJECTION_REQUIRES_RESTART")
+                need(self.resume and (self.state / "peer-restaged.json").is_file(),
+                     "INSTALLED_REPROJECTION_REQUIRES_RESTAGED_PEERS")
             else:
                 need(valid_phase(phase, arguments) and (self.state / "admitted.json").is_file(),
                      "INSTALLED_PEER_ADMITTED_PHASE")
+                if phase in ("installed-stage-fund", "installed-fund"):
+                    check_funding_phase(ROOT, self.state, self.selected, self.expected, phase, arguments[0])
             owned_q = phase in ("installed-reproject-owner", "installed-accounting", "installed-audit-empty-owner")
             if owned_q:
                 arguments = [self.descriptor_sha, self.issuer, self.selected["instance_id_hex"], *arguments]
@@ -1008,6 +1053,58 @@ def valid_phase(phase, values):
         grammar.fullmatch(value) for grammar, value in zip(PEER_PHASES[phase], values, strict=True))
 
 
+def check_funding_phase(directory, state, selected, expected, phase, share):
+    bringup = read(state / "bringup.json")
+    need(selected["funding_authorized"] is True and not bringup["recreated"]
+         and bringup["wallet_term_start"] <= int(time.time()) < bringup["wallet_term_end"]
+         and not (directory / "peer-incoming-original.json").exists(),
+         "INSTALLED_INITIAL_FUNDING_SCOPE")
+    pinned_file(directory / "exchange/receiving-share.bin", share, 32768)
+    if phase == "installed-stage-fund":
+        need((state / "gui-s18-protect-peer-result.json").is_file()
+             and read(state / "gui-s18-protect-peer-result.json")["status"] == "PASS"
+             and (state / "provider-horizon.log").is_file(), "INSTALLED_INITIAL_PAYER_NOT_PROTECTED")
+    else:
+        ready = signed_funding(directory, state, expected)
+        need(ready["recipient_package_sha256"] == share, "INSTALLED_FUNDING_SHARE_CHANGED")
+
+
+def signed_funding(directory, state, expected):
+    need((state / FUNDING_READY).is_file(), "INSTALLED_SIGNED_MANDATE_REQUIRED")
+    ready = read(state / FUNDING_READY)
+    need(ready["schema"] == "cec-wallet-installed-signed-funding-v1"
+         and ready["selection_sha256"] == expected and ready["generation"] == state.name
+         and ready["installation_sha256"] == read(state / "bringup.json")["installation_sha256"]
+         and ready["workflow_valid_until"] == read(state / "bringup.json")["wallet_term_end"]
+         and SHA.fullmatch(ready["mandate_sha256"]) and SHA.fullmatch(ready["mandate_signature_sha256"])
+         and ORIGINAL.fullmatch(ready["original"])
+         and ready["mandate_sha256"] == digest(directory / FUNDING_BODY)
+         and ready["mandate_signature_sha256"] == digest(directory / FUNDING_SIGNATURE),
+         "INSTALLED_SIGNED_MANDATE_CHANGED")
+    return ready
+
+
+def funding_approval(directory, state, expected):
+    mandate = read(directory / "installed-peer-approval-request.json")
+    ready = signed_funding(directory, state, expected)
+    fields = ("installation_sha256", "mandate_sha256", "mandate_signature_sha256",
+              "recipient_package_sha256", "original", "workflow_valid_until")
+    review = digest(directory / "peer-incoming-review.json")
+    approval = hashlib.sha256(
+        FUNDING_APPROVAL_TAG + bytes.fromhex(review) + bytes.fromhex(ready["mandate_sha256"])
+        + bytes.fromhex(ready["mandate_signature_sha256"]) + ready["workflow_valid_until"].to_bytes(8, "big")
+    ).hexdigest()
+    need(mandate["schema"] == "cec-wallet-installed-peer-approval-request-v1"
+         and mandate["selection_sha256"] == expected
+         and all(mandate[field] == ready[field] for field in fields)
+         and mandate["native_review_sha256"] == review and mandate["approval_sha256"] == approval
+         and (mandate["principal"], mandate["fee"]) == (50, 1)
+         and int(time.time()) < mandate["expires"] <= ready["workflow_valid_until"],
+         "INSTALLED_EXACT_PEER_REVIEW_APPROVAL")
+    return {"approval_sha256": approval, "native_review_sha256": review,
+            **{field: ready[field] for field in fields}}
+
+
 def request(args):
     directory, state, memory = layout(args.base, args.instance, args.generation)
     private_dir(state)
@@ -1029,18 +1126,25 @@ def request(args):
     if phase == "peer":
         phase = args.phase
         need(valid_phase(phase, args.arguments), "INSTALLED_PEER_PHASE_ARGUMENTS")
+        need((state / "admitted.json").is_file(), "INSTALLED_PEER_ADMITTED_PHASE")
+        if phase in ("installed-stage-fund", "installed-fund"):
+            selected = json.loads(pinned_file(directory / "selection.json", expected))
+            check_funding_phase(directory, state, selected, expected, phase, args.arguments[0])
         data["arguments"] = args.arguments
         if phase not in PUBLIC_PEER_PHASES:
             factor = private_factor("Protected owner password: ")
     elif phase == "approve-funding":
-        mandate = read(directory / "installed-peer-approval-request.json")
-        need(SHA.fullmatch(args.review_sha256) and args.review_sha256 == mandate["native_review_sha256"]
-             and int(time.time()) < mandate["expires"]
+        mandate = funding_approval(directory, state, expected)
+        need(SHA.fullmatch(args.approval_sha256) and args.approval_sha256 == mandate["approval_sha256"]
              and (state / "requests/installed-fund.json").is_file()
-             and not (state / "installed-fund-result.json").exists(), "INSTALLED_PEER_REVIEW_DIGEST")
-        data["review_sha256"] = args.review_sha256
+             and not (state / "installed-fund-result.json").exists(), "INSTALLED_PEER_APPROVAL_DIGEST")
+        data.update(mandate)
     elif phase == "reproject-owner":
-        need(read(state / "bringup.json")["recreated"], "INSTALLED_REPROJECTION_REQUIRES_RESTART")
+        need(read(state / "bringup.json")["recreated"] and (state / "peer-restaged.json").is_file(),
+             "INSTALLED_REPROJECTION_REQUIRES_RESTAGED_PEERS")
+        restaged = read(state / "peer-restaged.json")
+        need(restaged["selection_sha256"] == expected and restaged["generation"] == args.generation,
+             "INSTALLED_RESTAGED_PEER_GENERATION")
         phase = "installed-reproject-owner"
         factor = private_factor("Installed wallet password: ")
     elif phase == "observe-onward":
@@ -1088,8 +1192,12 @@ def request(args):
 def retire(args):
     directory, state, memory = layout(args.base, args.instance, args.generation)
     private_dir(state)
+    # The issuer publisher uses a unique private staging file and an atomic
+    # no-replace rename. An interrupted publish cannot leave a second link.
+    publish = __import__("wallet-installed-services").publish
     with lease(directory / "services.lock"):
-        stopped = read(state / "stopped.json")
+        stopped_bytes = existing.owner_file(state / "stopped.json", 1 << 20)
+        stopped = json.loads(stopped_bytes)
         need(stopped["schema"] == "cec-wallet-installed-stop-v1" and stopped["owner_writers_joined"]
              and stopped["native"]["status"] == "STOPPED" and stopped["native"]["history_preserved"],
              "INSTALLED_GUARDED_RETIREMENT")
@@ -1100,18 +1208,49 @@ def retire(args):
             observed = None
         need(observed is None or observed["start_ticks"] != namespace["start_ticks"]
              or observed["boot_id"] != namespace["boot_id"], "INSTALLED_NAMESPACE_STILL_LIVE")
-        receipt = read(state / "runtime.json")
-        actual = private_dir(memory).stat()
-        need(receipt["root"] == str(memory) and receipt["device"] == actual.st_dev and receipt["inode"] == actual.st_ino
+        runtime_bytes = existing.owner_file(state / "runtime.json", 1 << 20)
+        receipt = json.loads(runtime_bytes)
+        need(receipt["schema"] == "cec-wallet-installed-runtime-v1" and receipt["root"] == str(memory)
              and receipt["instance_id_hex"] == args.instance and receipt["generation"] == args.generation,
              "INSTALLED_EXACT_EPHEMERAL_BACKING")
-        need(not any(path.is_socket() for path in memory.rglob("*")), "INSTALLED_EPHEMERAL_SOCKET_REMAINS")
-        need(shutil.rmtree.avoids_symlink_attacks, "INSTALLED_SAFE_PRIVATE_RETIREMENT")
-        shutil.rmtree(memory)
-        write_json(state / "retired.json", {
-            "schema": "cec-wallet-installed-retired-runtime-v1", "runtime_sha256": digest(state / "runtime.json"),
-            "stopped_sha256": digest(state / "stopped.json"),
-        })
+        hashes = {"runtime_sha256": hashlib.sha256(runtime_bytes).hexdigest(),
+                  "stopped_sha256": hashlib.sha256(stopped_bytes).hexdigest()}
+        intent_path = state / "retirement-intent.json"
+        intent = {"schema": "cec-wallet-installed-retirement-intent-v1", **hashes}
+        retired_path = state / "retired.json"
+        retired = {"schema": "cec-wallet-installed-retired-runtime-v1", **hashes}
+
+        intent_exists = os.path.lexists(intent_path)
+        if intent_exists:
+            need(existing.owner_file(intent_path, 1024) == encoded(intent), "INSTALLED_RETIREMENT_INTENT_CHANGED")
+        try:
+            backing = memory.lstat()
+        except FileNotFoundError:
+            backing = None
+        if backing is None:
+            need(intent_exists, "INSTALLED_RETIREMENT_INTENT_REQUIRED")
+            # Removal may have completed before the final receipt was written.
+            # The durable intent permits only this original retirement.
+            if os.path.lexists(retired_path):
+                need(existing.owner_file(retired_path, 1024) == encoded(retired),
+                     "INSTALLED_RETIREMENT_RECEIPT_CHANGED")
+                fsync_dir(state)
+                return
+        else:
+            need(not os.path.lexists(retired_path), "INSTALLED_RETIRED_BACKING_REAPPEARED")
+            private_dir(memory)
+            identity = (receipt["device"], receipt["inode"])
+            need((backing.st_dev, backing.st_ino) == identity, "INSTALLED_EXACT_EPHEMERAL_BACKING")
+            need(not any(path.is_socket() for path in memory.rglob("*")), "INSTALLED_EPHEMERAL_SOCKET_REMAINS")
+            need(shutil.rmtree.avoids_symlink_attacks, "INSTALLED_SAFE_PRIVATE_RETIREMENT")
+            if intent_exists:
+                fsync_dir(state)
+            else:
+                publish(intent_path, encoded(intent))
+            current = private_dir(memory).lstat()
+            need((current.st_dev, current.st_ino) == identity, "INSTALLED_EXACT_EPHEMERAL_BACKING")
+            shutil.rmtree(memory)
+        publish(retired_path, encoded(retired))
 
 
 def main():
@@ -1132,7 +1271,7 @@ def main():
             child.add_argument("--phase", choices=PEER_PHASES, required=True)
             child.add_argument("arguments", nargs="*")
         if command == "approve-funding":
-            child.add_argument("--review-sha256", required=True)
+            child.add_argument("--approval-sha256", required=True)
         if command == "observe-onward":
             child.add_argument("--held", type=Path, required=True)
             child.add_argument("--held-sha256", required=True)

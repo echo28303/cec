@@ -12,6 +12,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import signal
 import stat
@@ -43,6 +44,14 @@ READER_FILE = "receiver-discovery-initial-v1.json"
 EVIDENCE_FILE = "receiver-endpoint-evidence-initial-v1"
 FUNDING_FILE = "provider-funding-v1.json"
 FUNDING_SCHEMA = "cec-wallet-installed-provider-funding-v1"
+INITIAL_FUNDING_TAG = b"CEC-GUI-S22-INITIAL-FUNDING\x01"
+INITIAL_FUNDING_BODY = "s22-initial-funding-mandate.body"
+INITIAL_FUNDING_SIGNATURE = "s22-initial-funding-mandate.signature"
+INITIAL_FUNDING_FIELDS = (
+    "schema", "selection", "installation", "p_owner", "p_original", "q_destination", "q_root",
+    "q_package", "q_signed", "q_bundle", "q_policy", "p_change_signed", "p_change_bundle",
+    "p_change_policy", "context", "original", "origin", "required_until", "payer_until", "principal", "fee",
+)
 CAPSULE_HEADER = b"age-encryption.org/v1\n"
 ADMISSION_FILES = ("live-authorization.json", "history-trust", "runtime.json", EVIDENCE_FILE,
                    READER_FILE, FUNDING_FILE, "signature")
@@ -741,6 +750,117 @@ def publish_pin(root, args, selected, permit, key, bundle):
     return args.pin_sha256
 
 
+def initial_funding_id(value, size=32):
+    need(type(value) is list and len(value) == size
+         and all(type(part) is int and 0 <= part <= 255 for part in value)
+         and any(value), "INVALID_NATIVE_INITIAL_FUNDING_ID")
+    return bytes(value)
+
+
+def authorize_initial_funding(root, args, selected, permit, key, bundle):
+    selection = decode(selected_bytes(root / "selection.json", args.workers_sha256))
+    origin, until = selected["clock_seconds"], selected["funded_until"]
+    payer_until = origin + 3600
+    need(selection["schema"] == "cec-wallet-installed-local-selection-v1"
+         and selection["fixture"] == str(root)
+         and selection["instance_id_hex"] == args.instance_id
+         and selection["funding_authorized"] is True
+         and selection["initial_action_seconds"] == selected["initial_action_seconds"] == 1800
+         and (selection["funded_seconds"], selection["amounts"]["funding_atoms"],
+              selection["amounts"]["funding_fee_atoms"]) == (3600, 50, 1)
+         and origin <= int(time.time()) < until < payer_until
+         and not exact_present(root / "peer-incoming-original.json"), "INITIAL_FUNDING_SCOPE")
+
+    need(re.fullmatch(r"[0-9a-f]{32}", args.generation), "INITIAL_FUNDING_GENERATION")
+    state = private_dir(root / "services" / args.generation)
+    request = decode(selected_bytes(state / "requests/installed-stage-fund.json", args.request_sha256, 8192))
+    result = decode(selected_bytes(state / "installed-stage-fund-result.json", args.result_sha256, 8192))
+    need(request == {"selection_sha256": args.workers_sha256, "generation": args.generation,
+                     "arguments": [args.share_sha256]}
+         and result == {"selection_sha256": args.workers_sha256, "request_sha256": args.request_sha256,
+                        "status": "PASS", "exit": 0}, "INITIAL_FUNDING_NATIVE_STAGE_REQUIRED")
+
+    observation = decode(selected_bytes(root / "s22-initial-funding-mandate.json", args.stage_sha256, 65536))
+    body = selected_bytes(root / INITIAL_FUNDING_BODY, args.body_sha256, 32768)
+    need(body.startswith(INITIAL_FUNDING_TAG), "INITIAL_FUNDING_BODY_TAG")
+    mandate = decode(body[len(INITIAL_FUNDING_TAG):])
+    need(set(mandate) == set(INITIAL_FUNDING_FIELDS)
+         and body == INITIAL_FUNDING_TAG + json.dumps(
+             {field: mandate[field] for field in INITIAL_FUNDING_FIELDS}, separators=(",", ":")).encode()
+         and set(observation) == {"schema", "draft", "revision", "body_sha256", "mandate"}
+         and observation["schema"] == "cec-wallet-gui-s22-staged-funding-v1"
+         and observation["body_sha256"] == args.body_sha256 and mandate == observation["mandate"]
+         and mandate["schema"] == "cec-wallet-gui-s22-initial-funding-v1",
+         "INITIAL_FUNDING_CANONICAL_NATIVE_MANDATE")
+    identity(observation["draft"])
+    identity(observation["revision"])
+    for field in INITIAL_FUNDING_FIELDS[1:14]:
+        initial_funding_id(mandate[field])
+    initial_funding_id(mandate["original"], 16)
+    need(type(mandate["context"]) is list and len(mandate["context"]) == 4
+         and all(type(mandate[name]) is int and 0 < mandate[name] < (1 << 64)
+                 for name in ("origin", "required_until", "payer_until", "principal", "fee")),
+         "INVALID_NATIVE_INITIAL_FUNDING_TERMS")
+
+    context = [identity(permit[name]) for name in
+               ("network_id_hex", "config_hash_hex", "proof_profile_id_hex", "genesis_hash_hex")]
+    setup, _ = check_setup(root, args.selection_sha256, permit)
+    live = decode(bundle["live-authorization.json"])
+    owners = permit["pndr_binding"]["owners"]
+    payer = owner_file(root / "w/p/original", 160)
+    peer = decode(owner_file(root / "peer-receiving.json", 65536))
+    share = selected_bytes(root / "exchange/receiving-share.bin", args.share_sha256, 32768)
+    signed_bundle = share[18:]
+    need(len(signed_bundle) > 0 and share.startswith(b"CECSHARE\x01\x01")
+         and int.from_bytes(share[10:14], "big") == len(signed_bundle) and share[14:18] == bytes(4)
+         and signed_bundle.startswith(b"PNDRS08B\x02")
+         and digest(signed_bundle) == initial_funding_id(mandate["q_signed"]), "INITIAL_FUNDING_EXACT_COPIED_PACKAGE")
+    need(setup == bundle["setup"] and owner_file(root / "admission/signature", 64) == bundle["signature"]
+         and initial_funding_id(mandate["selection"]) == identity(args.workers_sha256)
+         and initial_funding_id(mandate["installation"]) == identity(args.selection_sha256)
+         and initial_funding_id(mandate["p_owner"]) == identity(owners[0]["owner_key_hex"])
+         == identity(live["pndr_binding"]["owners"][0]["owner_key_hex"]) == identity(peer["destination"])
+         and owners[0]["owner_root"] == str(root / "custody/p/account")
+         and len(payer) == 160 and payer[:128] == b"".join(context)
+         and initial_funding_id(mandate["p_original"]) == digest(payer)
+         and initial_funding_id(mandate["q_destination"]) == setup[32:64]
+         == identity(live["pndr_binding"]["owners"][1]["owner_key_hex"])
+         and initial_funding_id(mandate["q_root"]) == setup[96:128]
+         and initial_funding_id(mandate["q_package"]) == identity(args.share_sha256)
+         and [initial_funding_id(part) for part in mandate["context"]] == context
+         and (mandate["origin"], mandate["required_until"], mandate["payer_until"],
+              mandate["principal"], mandate["fee"]) == (origin, until, payer_until, 50, 1)
+         and peer["valid_until"] == payer_until, "INITIAL_FUNDING_OWNER_CONTEXT_OR_TERMS")
+
+    horizon = decode(selected_bytes(state / "provider-horizon.log", args.provider_proof_sha256, 8192))
+    funded = decode(bundle[FUNDING_FILE])
+    need(horizon["schema"] == "cec-wallet-gui-s20-provider-horizon-v1"
+         and horizon["capacity_id_hex"] == permit["pndr_binding"]["capacity_id_hex"]
+         and horizon["origin"] == funded["origin"] == origin
+         and horizon["q"]["max_funded_until"] == funded["funded_until"]
+         and horizon["q"]["prepaid"] == funded["prepaid"]
+         and horizon["min_max_funded_until"] == min(horizon[role]["max_funded_until"] for role in ("p", "q"))
+         and payer_until < horizon["min_max_funded_until"]
+         and all(len(horizon[role]["prepaid"]) == 2
+                 and all(type(amount) is int and amount > 0 for amount in horizon[role]["prepaid"])
+                 for role in ("p", "q")), "INITIAL_FUNDING_PROVIDER_CEILING")
+
+    # Retain the same signed native original through a lost issuer reply.
+    # The mandate narrows one workflow and never issues financial approval.
+    retained = root / "issuer/initial-funding"
+    projected = root / INITIAL_FUNDING_SIGNATURE
+    if exact_present(retained):
+        record = read_bundle(retained, (INITIAL_FUNDING_BODY, INITIAL_FUNDING_SIGNATURE))
+        need(record[INITIAL_FUNDING_BODY] == body, "CONFLICTING_INITIAL_FUNDING_ORIGINAL")
+        proof = signature(key, body, record[INITIAL_FUNDING_SIGNATURE])
+    else:
+        need(not exact_present(projected), "UNOWNED_INITIAL_FUNDING_SIGNATURE")
+        proof = signature(key, body)
+        store_bundle(retained, {INITIAL_FUNDING_BODY: body, INITIAL_FUNDING_SIGNATURE: proof})
+    retain(projected, proof)
+    return digest(proof).hex()
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -753,7 +873,8 @@ def parse_args():
     reopen = commands.add_parser("reproject", help="project the already signed enrollment and any first successor")
     pin = commands.add_parser("pin", help="publish the selected independent, current signed header cut")
     successor = commands.add_parser("renew", help="commit the one funded same-owner successor")
-    for command in (issue, reopen, pin, successor):
+    funding = commands.add_parser("authorize-initial-funding", help="sign one exact staged and unapproved funding original")
+    for command in (issue, reopen, pin, successor, funding):
         command.add_argument("--selection-sha256", required=True)
         command.add_argument("--issuer-public-key", required=True)
         command.add_argument("--instance-id", required=True)
@@ -767,6 +888,9 @@ def parse_args():
     successor.add_argument("--funding-audit", required=True, type=Path)
     successor.add_argument("--provider-proof", required=True, type=Path)
     successor.add_argument("--provider-proof-sha256", required=True)
+    for option in ("generation", "share-sha256", "request-sha256", "result-sha256", "stage-sha256",
+                   "body-sha256", "provider-proof-sha256"):
+        funding.add_argument("--" + option, required=True)
     return parser.parse_args()
 
 
@@ -794,6 +918,8 @@ def main():
                     print(digest(admission_message(bundle["setup"], bundle)).hex())
                 elif args.command == "pin":
                     print(publish_pin(root, args, selected, permit, key, bundle))
+                elif args.command == "authorize-initial-funding":
+                    print(authorize_initial_funding(root, args, selected, permit, key, bundle))
                 else:
                     print(renew(root, args, selected, permit, key, bundle, reader))
     except Refused as error:
