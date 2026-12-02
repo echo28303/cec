@@ -305,38 +305,6 @@ def retained_payer_inputs(owner, main):
             "prior_preproof_log_sha256": owner.digest(proof_log)}
 
 
-FUNDED_SOURCE_FILES = (
-    *PAYER_PREPROOF_INPUTS, "peer-incoming-continuation-intent.json", "peer-incoming-continuation-receipt.json",
-    "peer-incoming-settlement.json", "s25-source-stopped-accounting.json", "exchange/funded.json",
-    "exchange/source-funding-joined.json", "exchange/source-audit-request.json", "exchange/source-audited.json",
-)
-
-
-def funded_source_inputs(owner, main):
-    exchange = main / "exchange"
-    need(not any((exchange / name).exists() for name in (
-        "source-backup-joined.json", "recovered-fence-joined.json", "onward-review-staged.json", "held-acknowledgement.json")),
-        "S25_JOINED_ORIGINAL_SOURCE_BEFORE_NEW_RECOVERY_ACTIONS")
-    original = read_json(main / "peer-incoming-original.json")
-    continued = read_json(main / "peer-incoming-continuation-intent.json")
-    settled = read_json(main / "peer-incoming-settlement.json")
-    funded = read_json(exchange / "funded.json")
-    audited = read_json(exchange / "source-audited.json")
-    native = read_json(main / "s25-source-stopped-accounting.json")
-    joined = read_json(exchange / "source-funding-joined.json")
-    need(original["original"] == continued["original"] == settled["original"]
-         and original["request_sha256"] == continued["request_sha256"] == settled["request_sha256"]
-         and settled["candidate"] == funded["candidate"] == audited["candidate"] == native["funding_candidate"]
-         == joined["funding"]["candidate"] and (settled["principal"], settled["fee"]) == (50, 1)
-         and funded["audit_sha256"] == owner.digest(main / "peer-incoming-settlement.json")
-         and audited["audit_sha256"] == owner.digest(main / "s25-source-stopped-accounting.json")
-         and joined["actor_socket_absent"] is True and joined["writer_lock_released"] is True
-         and native["retained_payment_approvals"] == native["reserved_atoms"] == 0
-         and native["held_atoms"] == 50 and audited["complete_and_empty"] is True,
-         "S25_SAME_SIGNED_FUNDED_ORIGINAL_AND_JOINED_SOURCE_AUDIT")
-    return {name: owner.digest(main / name) for name in FUNDED_SOURCE_FILES}
-
-
 def resume_setup(owner, args):
     backing = args.backing.resolve(strict=True)
     need(backing.parent == owner.SOURCE / ".local" and BACKING.fullmatch(backing.name)
@@ -353,17 +321,12 @@ def resume_setup(owner, args):
     need(is_selected(selected) and selected["qualification"]["backing"] == str(backing),
          "S25_EXACT_RETAINED_INSTALLER_SELECTION")
     stop = read_json(previous / "joined.json")
-    effects = int(args.funded_source)
     need(stop["provider_exit"] == 0 and not stop["sockets_remaining"]
          and stop["native_stop_sha256"] == owner.digest(previous / "native-stop.log")
-         and read_json(previous / "monetary-counters-after.json") == owner.s07.expected_counters(effects),
-         "S25_EXACT_SIGNED_EFFECTS_AND_JOINED_REATTACHMENT")
-    payer, funded, stop_sha = None, None, None
-    if args.funded_source:
-        check_writer(main / "custody/p/account")
-        funded = funded_source_inputs(owner, main)
-        stop_sha = owner.digest(main / "exchange/stop")
-    elif args.retained_payer:
+         and read_json(previous / "monetary-counters-after.json") == owner.s07.expected_counters(0),
+         "S25_ZERO_SIGNED_EFFECT_AND_JOINED_PAYER_REATTACHMENT")
+    payer = None
+    if args.retained_payer:
         check_writer(main / "custody/p/account")
         payer = retained_payer_inputs(owner, main)
     else:
@@ -375,8 +338,7 @@ def resume_setup(owner, args):
     head, tree = (args.helper_build / "cec-source.txt").read_text().splitlines()
     need(owner.git("rev-parse", head + "^{tree}") == tree
          and owner.git("merge-base", head, "HEAD") == head
-         and set(owner.git("diff", "--name-only", head, "HEAD").splitlines()) <=
-             CONTROLLER_ONLY | {"docs/wallet-keys/GUI-HANDOFF.md"}
+         and set(owner.git("diff", "--name-only", head, "HEAD").splitlines()) <= CONTROLLER_ONLY
          and not owner.git("status", "--porcelain", "--untracked-files=no"), "S25_EXACT_REATTACHMENT_HELPER_SOURCE")
     role = owner.build_roles(store, args.helper_build / "compiler.jsonl", args.helper_build,
                              {"send_financial": "setup"}, fixture=True)["setup"]
@@ -404,12 +366,9 @@ def resume_setup(owner, args):
         "native_run_id": read_json(main / "native/manifest.json")["run_id"],
         "peer_executable": helper, "compiled_source": {"head": head, "tree": tree}, "compiled_role": role,
         **({"retained_payer_inputs": payer} if payer is not None else {}),
-        **({"funded_source_inputs": funded, "prior_stop_request_sha256": stop_sha} if funded is not None else {}),
     }
     need(owner.digest(image) == helper["sha256_hex"], "S25_EXACT_REATTACHMENT_FROZEN_HELPER")
     write_json(record / "selection.json", receipt)
-    if funded is not None:
-        (main / "exchange/stop").rename(record / "prior-stop-request.json")
     return owner.launch_namespace(backing, main, memory, selected, mounted["selection_sha256"], record=record)
 
 
@@ -421,18 +380,12 @@ def verify_reattach(owner, retained, expected, name):
          and retained["original_stopped_sha256"] == owner.digest(previous / "joined.json")
          and retained["original_service_sha256"] == owner.provider_snapshot(ROOT, ROOT)
          and retained["original_q_admission_sha256"] == owner.admission_snapshot(ROOT, ROOT)
-         and read_json(previous / "monetary-counters-after.json") == owner.s07.expected_counters(int("funded_source_inputs" in retained))
+         and read_json(previous / "monetary-counters-after.json") == owner.s07.expected_counters(0)
          and helper.is_file() and owner.digest(helper) == retained["peer_executable"]["sha256_hex"],
          "S25_REATTACHMENT_BINDS_ORIGINAL_STOPPED_WRITER_AND_PEERS")
     if "retained_payer_inputs" in retained:
         need(retained["retained_payer_inputs"] == retained_payer_inputs(owner, ROOT),
              "S25_SAME_PREPROOF_ORIGINAL_AND_RECEIVING_PACKAGE_AFTER_REATTACHMENT")
-        check_writer(ROOT / "custody/p/account")
-    if "funded_source_inputs" in retained:
-        need(retained["funded_source_inputs"] == funded_source_inputs(owner, ROOT)
-             and retained["prior_stop_request_sha256"] == owner.digest(ROOT / name / "prior-stop-request.json"),
-             "S25_SAME_JOINED_FUNDED_SOURCE_AFTER_REATTACHMENT")
-        check_writer(ROOT / "desktop/source/account")
         check_writer(ROOT / "custody/p/account")
     return helper
 
@@ -667,64 +620,58 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
                 owner.s13_setup.shut_down(child, peer_image)
 
     retained_payer = continuation is not None and "retained_payer_inputs" in continuation
-    continuing_funded = continuation is not None and "funded_source_inputs" in continuation
+    if not retained_payer:
+        join("protect-peers")
+    peer = read_json(ROOT / "peer-receiving.json")
     origin, initial_until = initial_installation(owner, selected, installation)
+    owner.stable_publish(exchange / "source-financial-ready.json", owner.canonical({
+        "schema": "cec-wallet-gui-s25-source-financial-ready-v1", "selection_sha256": expected,
+        "peer_receiving_sha256": owner.digest(ROOT / "peer-receiving.json"),
+        "original_term": initial_until, "recovery_provider_ceiling": origin + SERVICE_SECONDS,
+    }))
+    share = exchange / "receiving-share.bin"
+    if not wait_for(share):
+        return
+    need((ROOT / "peer-incoming-original.json").exists() == retained_payer
+         and history.monetary_counts() == owner.s07.expected_counters(0), "S25_ONE_ORIGINAL_FUNDING")
+    reused_stage = retained_payer and all(name in continuation["retained_payer_inputs"] for name in PAYER_STAGE_FILES)
+    if not reused_stage:
+        join("stage-retained-funding" if retained_payer else "stage-original-funding")
+    check_writer(ROOT / "custody/p/account")
+    sign_payer_horizon(owner, history, expected, installation, issuer, setup, retained_payer)
+    record_headroom(owner, history, handover, "s25-retained-funding-headroom.json" if retained_payer else "s25-funding-headroom.json",
+                    initial_until, FUNDING_SECONDS, 2 * FUNDING_SECONDS + CLOSURE_SECONDS)
+    join("resume-fund-source" if retained_payer else "fund-source")
+    check_writer(ROOT / "custody/p/account")
     funding_file = ROOT / "peer-incoming-settlement.json"
+    funding = read_json(funding_file)
+    need(funding["principal"] == 50 and funding["fee"] == 1 and funding["signed_successor"] == funding["height"] + 1
+         and history.monetary_counts() == owner.s07.expected_counters(1), "S25_AUTHENTICATED_SINGLE_FUNDING")
+    owner.publish(exchange / "funded.json", {
+        "schema": "cec-wallet-gui-s18-funded-v1", "candidate": funding["candidate"],
+        "height": funding["height"], "output_index": funding["output_index"], "principal": "50", "fee": "1",
+        "installed_initial_atoms": "0", "onward_principal": "10", "onward_fee": "1",
+        "audit_sha256": owner.digest(funding_file), "peer_receiving": peer,
+    })
+    request = exchange / "source-audit-request.json"
+    if not wait_for(request):
+        return
+    source_join = read_json(request)
+    need(source_join["funding"]["candidate"] == funding["candidate"]
+         and source_join["actor_socket_absent"] is True and source_join["writer_lock_released"] is True,
+         "S25_ACTUAL_STOPPED_SOURCE")
+    check_writer(ROOT / "desktop/source/account")
+    while history.last <= source_join["funding"].get("verified_height", funding["signed_successor"]) + 2:
+        if stop.exists():
+            return
+        pump()
+        time.sleep(0.25)
+    join("source-audit", history.last - 1, history.checkpoint_hash(history.last - 1), custody="installed")
     source_audit = ROOT / "s25-source-stopped-accounting.json"
-    if continuing_funded:
-        peer = read_json(ROOT / "peer-receiving.json")
-        funding = read_json(funding_file)
-        need(history.monetary_counts() == owner.s07.expected_counters(1), "S25_EXACT_RETAINED_SIGNED_FUNDING")
-    else:
-        if not retained_payer:
-            join("protect-peers")
-        peer = read_json(ROOT / "peer-receiving.json")
-        owner.stable_publish(exchange / "source-financial-ready.json", owner.canonical({
-            "schema": "cec-wallet-gui-s25-source-financial-ready-v1", "selection_sha256": expected,
-            "peer_receiving_sha256": owner.digest(ROOT / "peer-receiving.json"),
-            "original_term": initial_until, "recovery_provider_ceiling": origin + SERVICE_SECONDS,
-        }))
-        share = exchange / "receiving-share.bin"
-        if not wait_for(share):
-            return
-        need((ROOT / "peer-incoming-original.json").exists() == retained_payer
-             and history.monetary_counts() == owner.s07.expected_counters(0), "S25_ONE_ORIGINAL_FUNDING")
-        reused_stage = retained_payer and all(name in continuation["retained_payer_inputs"] for name in PAYER_STAGE_FILES)
-        if not reused_stage:
-            join("stage-retained-funding" if retained_payer else "stage-original-funding")
-        check_writer(ROOT / "custody/p/account")
-        sign_payer_horizon(owner, history, expected, installation, issuer, setup, retained_payer)
-        record_headroom(owner, history, handover, "s25-retained-funding-headroom.json" if retained_payer else "s25-funding-headroom.json",
-                        initial_until, FUNDING_SECONDS, 2 * FUNDING_SECONDS + CLOSURE_SECONDS)
-        join("resume-fund-source" if retained_payer else "fund-source")
-        check_writer(ROOT / "custody/p/account")
-        funding = read_json(funding_file)
-        need(funding["principal"] == 50 and funding["fee"] == 1 and funding["signed_successor"] == funding["height"] + 1
-             and history.monetary_counts() == owner.s07.expected_counters(1), "S25_AUTHENTICATED_SINGLE_FUNDING")
-        owner.publish(exchange / "funded.json", {
-            "schema": "cec-wallet-gui-s18-funded-v1", "candidate": funding["candidate"],
-            "height": funding["height"], "output_index": funding["output_index"], "principal": "50", "fee": "1",
-            "installed_initial_atoms": "0", "onward_principal": "10", "onward_fee": "1",
-            "audit_sha256": owner.digest(funding_file), "peer_receiving": peer,
-        })
-        request = exchange / "source-audit-request.json"
-        if not wait_for(request):
-            return
-        source_join = read_json(request)
-        need(source_join["funding"]["candidate"] == funding["candidate"]
-             and source_join["actor_socket_absent"] is True and source_join["writer_lock_released"] is True,
-             "S25_ACTUAL_STOPPED_SOURCE")
-        check_writer(ROOT / "desktop/source/account")
-        while history.last <= source_join["funding"].get("verified_height", funding["signed_successor"]) + 2:
-            if stop.exists():
-                return
-            pump()
-            time.sleep(0.25)
-        join("source-audit", history.last - 1, history.checkpoint_hash(history.last - 1), custody="installed")
-        owner.publish(exchange / "source-audited.json", {
-            "schema": "cec-wallet-gui-s25-source-audited-v1", "candidate": funding["candidate"],
-            "complete_and_empty": True, "available_atoms": "50", "reserved_atoms": "0", "audit_sha256": owner.digest(source_audit),
-        })
+    owner.publish(exchange / "source-audited.json", {
+        "schema": "cec-wallet-gui-s25-source-audited-v1", "candidate": funding["candidate"],
+        "complete_and_empty": True, "available_atoms": "50", "reserved_atoms": "0", "audit_sha256": owner.digest(source_audit),
+    })
     backup_joined = exchange / "source-backup-joined.json"
     if not wait_for(backup_joined):
         return
@@ -775,17 +722,9 @@ def run_journey(owner, selected, expected, ctl, lab, runner, history, handover,
          and history.last + 2 < TIMING["terminal_height"]
          and history.monetary_counts() == owner.s07.expected_counters(1), "S25_EXACT_ONWARD_REVIEW_AND_HEADROOM")
     recovery = read_json(ROOT / "trust/operational-resume.json")
-    action_seconds = FUNDING_SECONDS
-    if continuing_funded:
-        # Time the same local one-note proof and protection from the actual
-        # continuation result through the independent signed successor audit.
-        continued_at = (ROOT / "peer-incoming-continuation-receipt.json").stat().st_mtime_ns
-        elapsed_ns = funding_file.stat().st_mtime_ns - continued_at
-        need(elapsed_ns > 0, "S25_ACTUAL_SIGNED_ONE_NOTE_FUNDING_TIMING")
-        action_seconds = (elapsed_ns + 999_999_999) // 1_000_000_000 + 2 * TIMING["block_seconds"]
     record_headroom(owner, history, handover, "s25-onward-headroom.json",
                     min(int(recovery["account"]["required_until"]), int(peer["valid_until"])),
-                    action_seconds, action_seconds + CLOSURE_SECONDS)
+                    FUNDING_SECONDS, FUNDING_SECONDS + CLOSURE_SECONDS)
     owner.publish(exchange / "onward-approval-enabled.json", {
         "schema": "cec-wallet-gui-s25-onward-approval-enabled-v1", "review_sha256": owner.digest(staged),
         "native_review_sha256": review["native_review_sha256"], "quote_id": review["quote_id"],
@@ -903,6 +842,4 @@ def add_commands(commands):
     reattach.add_argument("backing", type=Path)
     reattach.add_argument("name")
     reattach.add_argument("--helper-build", type=Path, required=True)
-    phase = reattach.add_mutually_exclusive_group()
-    phase.add_argument("--retained-payer", action="store_true")
-    phase.add_argument("--funded-source", action="store_true")
+    reattach.add_argument("--retained-payer", action="store_true")
