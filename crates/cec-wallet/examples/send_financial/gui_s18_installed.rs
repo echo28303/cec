@@ -513,9 +513,35 @@ fn protect_peer_until(
         .wallet
         .fixture_service_settings(&owner.session, fixture(), Role::Payer, workers, until)
         .unwrap();
+    let signed_observer = (fixture() == Fixture::GuiS25).then(|| {
+        let binding = cec_core::pndr_wallet_gui_s25_binding::verify_manifest(authorization).unwrap();
+        let helper = &binding.workers["history_helper"];
+        let pin = cec_wallet::pndr_owner_runtime::PinnedFile {
+            path: helper.path.clone(),
+            sha256_hex: hex::encode(helper.sha256),
+        };
+        checked_pin(&pin);
+        assert_eq!(sha(env.history_helper), helper.sha256);
+        pin.path
+    });
+    // Keep the original Create/open observer alias while retaining portable
+    // history under the distinct path appointed by the signed S25 permit.
+    let history_environment = signed_observer.as_deref().map(|observer| SetupEnvironment {
+        genesis: env.genesis.clone(),
+        history_helper: observer,
+        engine_genesis: env.engine_genesis,
+        history_blocks: env.history_blocks,
+        original_height: env.original_height,
+        archive_worker: ArchiveWorkerPin {
+            path: env.archive_worker.path.clone(),
+            sha256: env.archive_worker.sha256,
+        },
+    });
     let history = owner
         .wallet
-        .fixture_retain_history(&owner.session, fixture(), Role::Payer, env, workers, keys)
+        .fixture_retain_history(
+            &owner.session, fixture(), Role::Payer, history_environment.as_ref().unwrap_or(env), workers, keys,
+        )
         .unwrap();
     let enrollment = owner
         .setup

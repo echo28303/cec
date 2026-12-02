@@ -2290,32 +2290,11 @@ impl NativeWallet {
         let trust = env.genesis.initialization_trust();
         if fixture.is_dpos_financial_fixture() {
             let binding = &authorization.manifest()["pndr_binding"];
-            let helper_digest: Id =
-                Sha256::digest(fs::read(env.history_helper).map_err(|_| WalletError::Io)?).into();
-            let (schema, profile, history_helper_path) = if fixture == Fixture::GuiS25 {
-                let checked = s25::verify_manifest(authorization.manifest())
-                    .map_err(|_| WalletError::Network)?;
-                let helper = &checked.workers["history_helper"];
-                // The exact Create/open record binds the peer's original
-                // observer alias. Portable history appoints the immutable
-                // signed worker instead, after authenticating both files.
-                require(
-                    env.history_helper.as_os_str()
-                        == fixture.root().join("native/bin/cec-engine-observer").as_os_str()
-                        && helper_digest == helper.sha256,
-                )?;
-                let pin = PinnedFile {
-                    path: helper.path.clone(),
-                    sha256_hex: hex::encode(helper.sha256),
-                };
-                pin.worker().map_err(|_| WalletError::Artifact)?;
-                (s25::HISTORY_SCHEMA, s25::PROFILE, pin.path)
+            let (schema, profile) = if fixture == Fixture::GuiS25 {
+                s25::verify_manifest(authorization.manifest()).map_err(|_| WalletError::Network)?;
+                (s25::HISTORY_SCHEMA, s25::PROFILE)
             } else {
-                (
-                    DPOS_S06_HISTORY_SOURCE_SCHEMA,
-                    "dpos-s06-local-v3",
-                    env.history_helper.to_path_buf(),
-                )
+                (DPOS_S06_HISTORY_SOURCE_SCHEMA, "dpos-s06-local-v3")
             };
             let address = authorization.manifest()["nodes"][0]["api_address"]
                 .as_str()
@@ -2341,8 +2320,10 @@ impl NativeWallet {
                             .map_err(|_| WalletError::Artifact)?,
                     ),
                 },
-                history_helper_path,
-                history_helper_sha256_hex: hex::encode(helper_digest),
+                history_helper_path: env.history_helper.into(),
+                history_helper_sha256_hex: hex::encode(Sha256::digest(
+                    fs::read(env.history_helper).map_err(|_| WalletError::Io)?,
+                )),
                 binding: binding.clone(),
             };
             let raw = serde_json::to_vec(&source).map_err(|_| WalletError::Artifact)?;
