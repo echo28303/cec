@@ -280,13 +280,14 @@ PAYER_PREPROOF_INPUTS = (
 )
 
 
-def retained_payer_inputs(owner, main, previous):
+def retained_payer_inputs(owner, main):
     need(all((main / name).is_file() for name in PAYER_PREPROOF_INPUTS)
-         and not any((main / name).exists() for name in ("peer-incoming-settlement.json", "exchange/funded.json",
+         and not any((main / name).exists() for name in ("peer-incoming-settlement.json", "peer-incoming-continuation-intent.json",
+                     "peer-incoming-continuation-receipt.json", "exchange/funded.json",
                      "exchange/source-audit-request.json", "exchange/stop")), "S25_EXACT_UNSETTLED_PAYER_ORIGINAL")
     original = read_json(main / "peer-incoming-original.json")
     receipt = read_json(main / "peer-incoming-receipt.json")
-    proof_log = previous / "peer-fund-source.log"
+    proof_log = main / "peer-fund-source.log"
     log = owner.owner_file(proof_log, 1 << 20)
     need(re.fullmatch("[0-9a-f]{32}", original["original"])
          and re.fullmatch("[0-9a-f]{64}", original["request_sha256"])
@@ -322,7 +323,7 @@ def resume_setup(owner, args):
     payer = None
     if args.retained_payer:
         check_writer(main / "custody/p/account")
-        payer = retained_payer_inputs(owner, main, previous)
+        payer = retained_payer_inputs(owner, main)
     else:
         need(not any((main / name).exists() for name in (*PAYER_PREPROOF_INPUTS, "exchange/funded.json", "exchange/stop")),
              "S25_ONLY_UNADMITTED_SETUP_REATTACHMENT")
@@ -376,7 +377,7 @@ def verify_reattach(owner, retained, expected, name):
          and helper.is_file() and owner.digest(helper) == retained["peer_executable"]["sha256_hex"],
          "S25_REATTACHMENT_BINDS_ORIGINAL_STOPPED_WRITER_AND_PEERS")
     if "retained_payer_inputs" in retained:
-        need(retained["retained_payer_inputs"] == retained_payer_inputs(owner, ROOT, previous),
+        need(retained["retained_payer_inputs"] == retained_payer_inputs(owner, ROOT),
              "S25_SAME_PREPROOF_ORIGINAL_AND_RECEIVING_PACKAGE_AFTER_REATTACHMENT")
         check_writer(ROOT / "custody/p/account")
     return helper

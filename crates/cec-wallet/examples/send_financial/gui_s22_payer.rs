@@ -42,8 +42,16 @@ fn read(path: &str) -> Vec<u8> {
 
 fn selected_until() -> (u64, u64, u64) {
     let selection: Value = load("selection.json");
-    validate_selection_qualification(&selection["qualification"]).unwrap();
+    let mode = &selection["qualification"];
     let (origin, q_until) = original_action_interval();
+    if fixture() == Fixture::GuiS25 {
+        assert_eq!(mode["schema"], S25_SELECTION);
+        assert_eq!(mode["initial_action_seconds"], 1800);
+        assert_eq!(mode["payer_action_seconds"], PAYER_ACTION_SECONDS);
+        assert_eq!(q_until - origin, 1800);
+    } else {
+        validate_selection_qualification(mode).unwrap();
+    }
     (origin, q_until, origin.checked_add(PAYER_ACTION_SECONDS).unwrap())
 }
 
