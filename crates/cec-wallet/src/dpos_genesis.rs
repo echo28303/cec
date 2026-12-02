@@ -3370,7 +3370,10 @@ mod p3 {
             let reserve = owner(5);
             let run = Path::new(cec_core::pndr_wallet_gui_s25_binding::RUN_ROOT);
             let allocations = allocation_plan(run, &owners, reserve, None).unwrap();
-            assert!(allocations.iter().all(|row| row.owner != owners[1]));
+            // Preparation replaces the four bond rows with exact independent
+            // pool keys. The unopened installed q has no liquid allocation.
+            assert!(allocations.iter().all(|row| row.owner != owners[1]
+                || (row.asset == NATIVE && ORDINALS.contains(&row.ordinal))));
             assert_eq!(
                 allocations.iter()
                     .filter(|row| row.asset == NATIVE && row.owner == owners[0] && !ORDINALS.contains(&row.ordinal))

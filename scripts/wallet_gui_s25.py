@@ -43,6 +43,7 @@ RECOVERY_TOOLS = {
     "scopes": "35a7ad289a46d813b1ac43db55ec7486f9290166f42309f3eec48f25a119fc46",
 }
 CONTROLLER_ONLY = {"scripts/cec-lab", "scripts/wallet-gui-s18-live.py", "scripts/wallet_gui_s25.py"}
+GENESIS_TEST_SOURCE = "crates/cec-wallet/src/dpos_genesis.rs"
 
 
 def is_selected(selection):
@@ -100,7 +101,20 @@ def check_compiled_source(owner, source):
     need(owner.git("rev-parse", head + "^{tree}") == tree and owner.git("merge-base", head, "HEAD") == head,
          "S25_EXACT_COMPILED_SOURCE_ANCESTOR")
     changed = set(owner.git("diff", "--name-only", head, "HEAD").splitlines())
-    need(changed <= CONTROLLER_ONLY, "S25_ONLY_REVIEWED_CONTROLLER_SUCCESSORS_REUSE_COMPILED_BYTES")
+    touched = changed - CONTROLLER_ONLY
+    if not touched:
+        return {}
+    need(touched == {GENESIS_TEST_SOURCE}, "S25_ONLY_REVIEWED_CONTROLLER_OR_TEST_SUCCESSORS")
+    old = subprocess.check_output(["git", "show", f"{head}:{GENESIS_TEST_SOURCE}"], cwd=owner.SOURCE)
+    source_bytes = (owner.SOURCE / GENESIS_TEST_SOURCE).read_bytes()
+    marker = b"        fn gui_s25_genesis_funds_only_independent_payer_and_never_installed_q() {"
+    def outside_test(data):
+        prefix, test = data.split(marker, 1)
+        _, after = test.split(b"        #[test]", 1)
+        return prefix, after
+
+    need(outside_test(old) == outside_test(source_bytes), "S25_ONLY_GENESIS_REGRESSION_TEST_CHANGED")
+    return {GENESIS_TEST_SOURCE: owner.git_file_digest(head, GENESIS_TEST_SOURCE)}
 
 
 def check_selection(owner, selected, build):
@@ -175,9 +189,10 @@ def seal(owner, args):
         directory = Path(slots[role])
         compiled_head, compiled_tree = (directory / "cec-source.txt").read_text().splitlines()
         compiled_source = {"head": compiled_head, "tree": compiled_tree}
-        check_compiled_source(owner, compiled_source)
+        verified_test_changes = check_compiled_source(owner, compiled_source)
         frozen[role] = owner.build_roles(store, directory / "compiler.jsonl", directory,
-                                         {artifact: role}, fixture=role == "setup")[role]
+                                         {artifact: role}, fixture=role == "setup",
+                                         compiled_test_inputs=verified_test_changes)[role]
         frozen[role]["compiled_source"] = compiled_source
     def pin(role):
         sha = frozen[role]["binary_sha256"]

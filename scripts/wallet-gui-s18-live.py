@@ -111,7 +111,7 @@ def file_pin(path):
     return {"path": str(path), "sha256_hex": digest(path)}
 
 
-def build_roles(store, rows, directory, names, *, fixture=False, historic_source=None):
+def build_roles(store, rows, directory, names, *, fixture=False, historic_source=None, compiled_test_inputs=None):
     found = {}
     for name, role in names.items():
         raw = rows.read_bytes()
@@ -146,6 +146,8 @@ def build_roles(store, rows, directory, names, *, fixture=False, historic_source
                     inputs[relative] = digest(SOURCE / relative)
                     need(inputs[relative] == git_file_digest(historic_source, relative),
                          f"S19_SETUP_COMPILER_INPUT {relative}")
+                elif relative in (compiled_test_inputs or {}):
+                    inputs[relative] = compiled_test_inputs[relative]
                 else:
                     need(path.stat().st_mtime_ns <= dep_time, f"S18_INPUT_CHANGED_AFTER_BUILD {role} {path.name}")
                     inputs[relative] = digest(path)
