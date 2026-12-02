@@ -257,6 +257,10 @@ def recovered_auditor(owner, selected, selection):
                   selected["initial_receiver_worker"], selected["qualification"]["receiver_archive_opener"],
                   *selected["qualification"]["recovery_tools"].values()]
     files += sorted({Path(pin["path"]) for pin in worker_set})
+    parents = {parent for path in [*files, ROOT / "desktop/destination", scratch, output]
+               for parent in path.parents if parent != ROOT and parent.is_relative_to(ROOT)}
+    for parent in sorted(parents, key=lambda path: (len(path.parts), path)):
+        command += ["--perms", "0700", "--dir", str(parent)]
     for path in files:
         command += ["--ro-bind", str(path), str(path)]
     for path in (scratch, output):
