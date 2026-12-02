@@ -462,7 +462,10 @@ def recovered_auditor(owner, selected, selection, peer_image):
     command += ["--ro-bind", str(live_authorization), str(native / "pndr-local-authorization.json")]
     for path in (scratch, output):
         command += ["--bind", str(path), str(path)]
-    command += ["--bind", str(ROOT / "recovered-backing/destination"), str(ROOT / "desktop/destination")]
+    destination_parent = ROOT / "recovered-backing"
+    need({path.name for path in destination_parent.iterdir()} == {"destination"},
+         "S25_STOPPED_AUDIT_EXACT_DESTINATION_PARENT_ONLY")
+    command += ["--bind", str(destination_parent), str(ROOT / "desktop")]
     # The helper writes its evidence in the isolated root. Bind a fresh output
     # directory at a separate path and move the one checked record out with a
     # local shell after the owning read completes.

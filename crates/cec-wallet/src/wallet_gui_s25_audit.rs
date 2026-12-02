@@ -557,6 +557,7 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
             && operational["receiver_endpoint_evidence"].is_null()
             && operational["receiver_archive_opener"].is_null(),
     )?;
+    mark("operational");
     let restore = id(field(&operational, "restore_operation_hex")?)?;
     let source = object(
         &root.join("s25-source-stopped-accounting.json"),
@@ -576,6 +577,7 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
         &selection.source_writer_sha256,
     )?)
     .map_err(refused)?;
+    mark("source_bindings");
     let scratch = trust.join("recovered-audit-scratch");
     setup::private_directory(&scratch)?;
     let worker = &binding.workers["archive"];
@@ -594,14 +596,20 @@ pub fn gui_s25_recovered_audit(env: &SetupEnvironment<'_>, selected_sha256: &str
     )
     .map_err(refused)?;
     let password = read(&trust.join("recovered-audit-password"), 4096)?;
+    mark("offline_inputs");
     let destination = Path::new(s25::RESTORED_OWNER_ROOT);
     let staged_path = destination.parent().ok_or(WalletError::Artifact)?;
     let (opening, slot) = RestoreOpening::begin_existing(staged_path)?;
+    mark("opening");
     let credential = || Credential::Password {
         slot,
         password: &password,
     };
-    let staged = opening.open_password(slot, &password, &checker, &helpers)?;
+    let signed_context = env.genesis.ledger().context();
+    let staged = opening
+        .with_context([signed_context.network, signed_context.config, signed_context.profile, env.genesis.ledger().genesis_hash()])?
+        .open_password(slot, &password, &checker, &helpers)?;
+    mark("opened");
     require(staged.source_identity()?.ciphertext_digest == id(&selection.saved_package_sha256)?)?;
     mark("staged");
     let (directory, vault, parent, origin) = staged.promotion_material(&credential())?;
